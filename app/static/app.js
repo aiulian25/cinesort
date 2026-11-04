@@ -2761,6 +2761,16 @@ async function showBrowseDialog(startPath, opts = {}) {
     const rootsInfo = await getBrowseRoots();
     const shortcuts = rootsInfo.shortcuts || [];
     const mediaExts = new Set(rootsInfo.media_extensions || []);
+    // Nothing mounted: there is no folder to open on, and guessing one only
+    // produces a 404. Say what is missing instead — the server supplies the
+    // sentence because it knows which roots it would have accepted.
+    if (!shortcuts.length && !startPath && rootsInfo.note) {
+        modalBody.innerHTML = `<p class="browse-error">${esc(rootsInfo.note)}</p>
+            <div style="display:flex;justify-content:flex-end;margin-top:12px">
+                <button class="glass-btn" onclick="R.closeModal()">Close</button></div>`;
+        openModal();
+        return;
+    }
     if (!startPath) startPath = rootsInfo.default_path || "/mnt";
 
     // State persists across navigation (selection is no longer cleared on cd).

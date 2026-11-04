@@ -30,6 +30,7 @@ import app.main as main                                          # noqa: E402
 from app.core.detector import (                                  # noqa: E402
     AUDIO_EXTENSIONS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS,
 )
+from app.core import scope                                   # noqa: E402
 from app.core.scope import BROWSE_ROOTS_VAR                      # noqa: E402
 
 SLOW_LISTING_SECONDS = 0.4
@@ -195,3 +196,60 @@ def test_a_slow_listing_leaves_the_event_loop_free(root, monkeypatch):
 
     assert ticks > 1, f"the loop only ran {ticks} time(s) during the listing"
     assert names(payload) == ["one.mkv"]
+
+
+# ── nothing mounted: a real answer, not a 500 ────────────────────────────
+
+@pytest.fixture
+def nothing_mounted(monkeypatch, tmp_path):
+    """A host with no media volume — which is most CI machines, and any
+    deployment before the first `-v` is added."""
+    monkeypatch.setattr(scope, "MOUNT_PARENTS", (str(tmp_path / "absent"),))
+    monkeypatch.setattr(scope, "MOUNT_TABLE", str(tmp_path / "absent-either"))
+    monkeypatch.delenv(scope.BROWSE_ROOTS_VAR, raising=False)
+    assert scope.browse_roots() == []
+
+
+def test_the_roots_endpoint_answers_when_nothing_is_mounted(client, nothing_mounted):
+    """An empty root list became possible when roots stopped being the
+    conventional parents and started being what is mounted. Both browse
+    endpoints indexed roots[0] unconditionally, so a host with no library
+    answered 500 — and every test that merely READ this endpoint failed with
+    IndexError, which is how CI caught it on a machine with no /mnt."""
+    body = client.get("/api/browse-roots").json()
+
+    assert body["shortcuts"] == []
+    assert body["default_path"] == ""
+    assert "No media library is mounted" in body["note"]
+    # The media-extension contract still has to be served: it is what the
+    # "media only" filter is built from, and it does not depend on a mount.
+    assert body["media_extensions"]
+
+
+def test_browsing_with_nothing_mounted_says_so(client, nothing_mounted):
+    response = client.get("/api/browse")
+
+    assert response.status_code == 404
+    assert "No media library is mounted" in response.json()["detail"]
+
+
+def test_browsing_a_named_path_with_nothing_mounted_says_so(client, nothing_mounted):
+    response = client.get("/api/browse", params={"path": "/tmp"})
+
+    assert response.status_code == 404
+    assert "CINESORT_BROWSE_ROOTS" in response.json()["detail"]
+
+
+def test_a_note_is_absent_once_something_is_mounted(client, monkeypatch, tmp_path):
+    """The note is for the empty case only — it must not nag a working one."""
+    library = tmp_path / "mnt" / "disk1" / "media"
+    library.mkdir(parents=True)
+    monkeypatch.setattr(scope, "MOUNT_PARENTS", (str(tmp_path / "mnt"),))
+    monkeypatch.setattr(scope, "MOUNT_TABLE", str(tmp_path / "mounts"))
+    (tmp_path / "mounts").write_text(f"/dev/sdb1 {library} ext4 rw 0 0\n")
+    monkeypatch.delenv(scope.BROWSE_ROOTS_VAR, raising=False)
+
+    body = client.get("/api/browse-roots").json()
+
+    assert body["default_path"] == str(library)
+    assert body["note"] == ""

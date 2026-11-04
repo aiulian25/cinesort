@@ -842,10 +842,21 @@ async def get_browse_roots():
         {"name": r.name or str(r), "path": str(r)}
         for r in roots if r.exists()
     ]
-    default_path = shortcuts[0]["path"] if shortcuts else str(roots[0])
+    # An EMPTY root list is a real answer now, not an impossible one: the
+    # roots are what is mounted, and nothing has to be. It used to be
+    # impossible — the conventional parents were always roots — so both
+    # browse endpoints indexed roots[0] unconditionally and a host with no
+    # mounted library answered 500 instead of "there is nothing to browse".
+    default_path = shortcuts[0]["path"] if shortcuts else ""
     return {
         "default_path": default_path,
         "shortcuts": shortcuts,
+        # Said once, here, so the browser can explain itself rather than open
+        # on nothing: this is the one state where it has no starting point.
+        "note": ("" if shortcuts else
+                 "No media library is mounted. Mount one under /mnt or /media "
+                 "(e.g. /mnt/disk1/media), or set CINESORT_BROWSE_ROOTS to the "
+                 "folders CineSort may browse."),
         # Audio belongs here: the scanner accepts it (see _scan_dir_sync) and
         # matches it through MusicBrainz, so leaving it out of the contract
         # made "Media only" hide files the very next click would have taken.
@@ -858,6 +869,14 @@ async def browse_directory(path: str = Query("")):
     """Browse directories on the server. Returns list of subdirectories and files."""
     try:
         roots = browse_roots()
+        if not roots:
+            # Nothing mounted and nothing configured. Answering "not found"
+            # with the reason beats a 500, and beats inventing a root.
+            raise HTTPException(
+                status_code=404,
+                detail="No media library is mounted. Mount one under /mnt or "
+                       "/media (e.g. /mnt/disk1/media), or set "
+                       "CINESORT_BROWSE_ROOTS to the folders CineSort may browse.")
         default_root = next((r for r in roots if r.exists()), roots[0])
 
         # resolve() also collapses symlinks, so a symlink pointing outside the

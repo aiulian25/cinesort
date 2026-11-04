@@ -1,0 +1,261 @@
+"""Comparing two candidates — FEAT-003 (the backend half).
+
+A list of cards answers "which of these looks right". It does not answer
+"what is actually different between these two", which is the whole of a
+remake or a same-named reboot.
+
+The risk here is not the HTTP: it is that two providers describe a show
+differently, and a comparison that papered over that would be worse than no
+comparison. So every provider is reduced to ONE shape, a field a provider
+does not carry comes back None (to be labelled, not blanked), and one
+candidate failing still leaves the other side on screen.
+"""
+
+import sys
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from conftest import LOOPBACK_BASE_URL                      # noqa: E402
+
+import app.main as main                                     # noqa: E402
+from app.api.tvmaze import TVMazeShow                       # noqa: E402
+
+TMDB_SHOW = {
+    "id": 1396, "name": "Breaking Bad", "original_name": "Breaking Bad",
+    "first_air_date": "2008-01-20", "overview": "A chemistry teacher…",
+    "status": "Ended", "genres": [{"name": "Drama"}, {"name": "Crime"}],
+    "number_of_seasons": 5, "number_of_episodes": 62, "poster_path": "/x.jpg",
+}
+
+
+@pytest.fixture
+def client():
+    return TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+
+
+@pytest.fixture(autouse=True)
+def no_cache(monkeypatch):
+    """The 15-minute provider cache is process-wide; these tests are not."""
+    monkeypatch.setattr(main, "cached", lambda key, factory: factory())
+
+
+def compare(client, kind, *candidates):
+    response = client.post("/api/compare",
+                           json={"kind": kind, "candidates": list(candidates)})
+    assert response.status_code == 200, response.text
+    return response.json()["records"]
+
+
+# ── one shape, whatever answered ─────────────────────────────────────────
+
+def test_a_tmdb_series_is_reduced_to_the_comparison_shape(client, monkeypatch):
+    async def details(show_id):
+        return TMDB_SHOW
+
+    async def external(show_id):
+        return {"imdb_id": "tt0903747"}
+
+    monkeypatch.setattr(main.tmdb, "get_tv_details", details)
+    monkeypatch.setattr(main.tmdb, "get_tv_external_ids", external)
+
+    [record] = compare(client, "tv", {"id": 1396, "source": "tmdb"})
+
+    assert record["title"] == "Breaking Bad"
+    assert record["original_title"] == "Breaking Bad"
+    assert record["year"] == 2008
+    assert record["status"] == "Ended"
+    assert record["genres"] == ["Drama", "Crime"]
+    assert (record["seasons"], record["episodes"]) == (5, 62)
+    assert record["imdb_id"] == "tt0903747"
+    assert record["provenance"] == {"provider": "tmdb", "endpoint": "/tv/1396"}
+
+
+def test_a_tvmaze_series_is_reduced_to_the_same_shape(client, monkeypatch):
+    class Episode:
+        def __init__(self, season):
+            self.season = season
+
+    async def show(show_id):
+        return TVMazeShow(id=169, name="Breaking Bad", year=2008,
+                          summary="A chemistry teacher…", status="Ended",
+                          genres=["Drama", "Crime"], imdb_id="tt0903747")
+
+    async def episodes(show_id):
+        return [Episode(season) for season in (1, 1, 2, 2, 3)]
+
+    monkeypatch.setattr(main.tvmaze, "get_show", show)
+    monkeypatch.setattr(main.tvmaze, "get_episodes", episodes)
+
+    [record] = compare(client, "tv", {"id": 169, "source": "tvmaze"})
+
+    assert record["title"] == "Breaking Bad"
+    assert (record["seasons"], record["episodes"]) == (3, 5)
+    assert record["provenance"]["endpoint"] == "/shows/169"
+
+
+def test_a_field_a_provider_does_not_publish_is_none_not_an_echo(client, monkeypatch):
+    """TVmaze serves one name per show. Echoing it into "original title"
+    would claim the two agree about something neither was asked."""
+    async def show(show_id):
+        return TVMazeShow(id=169, name="Breaking Bad", year=2008)
+
+    async def episodes(show_id):
+        return []
+
+    monkeypatch.setattr(main.tvmaze, "get_show", show)
+    monkeypatch.setattr(main.tvmaze, "get_episodes", episodes)
+
+    [record] = compare(client, "tv", {"id": 169, "source": "tvmaze"})
+
+    assert record["original_title"] is None
+    assert record["status"] is None
+
+
+def test_episode_coverage_is_none_when_the_list_could_not_be_read(client, monkeypatch):
+    """None means "we do not know", which is not the same as zero episodes."""
+    async def show(show_id):
+        return TVMazeShow(id=169, name="Breaking Bad")
+
+    async def episodes(show_id):
+        raise RuntimeError("tvmaze is having a bad day")
+
+    monkeypatch.setattr(main.tvmaze, "get_show", show)
+    monkeypatch.setattr(main.tvmaze, "get_episodes", episodes)
+
+    [record] = compare(client, "tv", {"id": 169, "source": "tvmaze"})
+
+    assert record["seasons"] is None and record["episodes"] is None
+    assert record["title"] == "Breaking Bad"
+
+
+def test_a_tvmaze_summary_is_stripped_of_its_markup(client, monkeypatch):
+    """TVmaze serves HTML. Escaped into a table cell it reads as "<p><b>…",
+    which is safe and unreadable — the same stripping every other synopsis in
+    the app goes through."""
+    async def show(show_id):
+        return TVMazeShow(id=169, name="Breaking Bad",
+                          summary="<p><b>Breaking Bad</b> follows Walter White.</p>")
+
+    async def episodes(show_id):
+        return []
+
+    monkeypatch.setattr(main.tvmaze, "get_show", show)
+    monkeypatch.setattr(main.tvmaze, "get_episodes", episodes)
+
+    [record] = compare(client, "tv", {"id": 169, "source": "tvmaze"})
+
+    assert record["overview"] == "Breaking Bad follows Walter White."
+    assert "<" not in record["overview"]
+
+
+def test_an_overview_is_capped_rather_than_pasted_whole(client, monkeypatch):
+    async def show(show_id):
+        return TVMazeShow(id=169, name="Show", summary="x" * 2000)
+
+    async def episodes(show_id):
+        return []
+
+    monkeypatch.setattr(main.tvmaze, "get_show", show)
+    monkeypatch.setattr(main.tvmaze, "get_episodes", episodes)
+
+    [record] = compare(client, "tv", {"id": 169, "source": "tvmaze"})
+
+    assert len(record["overview"]) == 300
+
+
+def test_a_movie_carries_no_episode_coverage_at_all(client, monkeypatch):
+    async def details(movie_id):
+        return {"id": 27205, "title": "Inception", "original_title": "Inception",
+                "release_date": "2010-07-16", "overview": "A thief…",
+                "status": "Released", "genres": [{"name": "Action"}],
+                "imdb_id": "tt1375666"}
+
+    monkeypatch.setattr(main.tmdb, "get_movie_details", details)
+
+    [record] = compare(client, "movie", {"id": 27205, "source": "tmdb"})
+
+    assert record["year"] == 2010
+    assert record["seasons"] is None and record["episodes"] is None
+    assert record["provenance"]["endpoint"] == "/movie/27205"
+
+
+# ── two at once ──────────────────────────────────────────────────────────
+
+def test_two_candidates_come_back_in_the_order_they_were_asked(client, monkeypatch):
+    async def details(show_id):
+        return dict(TMDB_SHOW, id=show_id, name=f"Show {show_id}")
+
+    async def external(show_id):
+        return {}
+
+    monkeypatch.setattr(main.tmdb, "get_tv_details", details)
+    monkeypatch.setattr(main.tmdb, "get_tv_external_ids", external)
+
+    records = compare(client, "tv", {"id": 1, "source": "tmdb"}, {"id": 2, "source": "tmdb"})
+
+    assert [r["title"] for r in records] == ["Show 1", "Show 2"]
+
+
+def test_one_candidate_failing_still_shows_the_other(client, monkeypatch):
+    """Half an answer is exactly what the user opened this to resolve."""
+    async def details(show_id):
+        if show_id == 2:
+            raise RuntimeError("that record is gone")
+        return dict(TMDB_SHOW, id=show_id)
+
+    async def external(show_id):
+        return {}
+
+    monkeypatch.setattr(main.tmdb, "get_tv_details", details)
+    monkeypatch.setattr(main.tmdb, "get_tv_external_ids", external)
+
+    first, second = compare(client, "tv", {"id": 1, "source": "tmdb"},
+                            {"id": 2, "source": "tmdb"})
+
+    assert first["title"] == "Breaking Bad"
+    assert "error" in second and "gone" in second["error"]
+
+
+def test_an_api_key_never_reaches_a_comparison_error(client, monkeypatch):
+    """The same redaction every provider path uses: a failing URL must not
+    put the user's key into a dialog."""
+    async def details(show_id):
+        raise RuntimeError("401 for https://api.themoviedb.org/3/tv/1?api_key=secret-key-value")
+
+    async def external(show_id):
+        return {}
+
+    monkeypatch.setattr(main.tmdb, "get_tv_details", details)
+    monkeypatch.setattr(main.tmdb, "get_tv_external_ids", external)
+
+    [record] = compare(client, "tv", {"id": 1, "source": "tmdb"})
+
+    assert "secret-key-value" not in record["error"]
+
+
+# ── what may be asked ────────────────────────────────────────────────────
+
+def test_more_than_two_candidates_is_refused(client):
+    response = client.post("/api/compare", json={"kind": "tv", "candidates": [
+        {"id": 1, "source": "tmdb"}, {"id": 2, "source": "tmdb"}, {"id": 3, "source": "tmdb"}]})
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("candidate", [
+    {"id": 1}, {"source": "tmdb"}, {"id": 1, "source": "netflix"},
+    {"id": "", "source": "tmdb"}, "not an object",
+])
+def test_a_candidate_that_is_not_one_is_refused(client, candidate):
+    response = client.post("/api/compare",
+                           json={"kind": "tv", "candidates": [candidate]})
+    assert response.status_code == 422
+
+
+def test_a_kind_that_is_not_tv_or_movie_is_refused(client):
+    response = client.post("/api/compare",
+                           json={"kind": "music", "candidates": [{"id": 1, "source": "tmdb"}]})
+    assert response.status_code == 422

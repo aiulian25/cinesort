@@ -42,14 +42,28 @@ RUN apt-get update && \
     && rm -rf /var/lib/apt/lists/*
 
 # NOT installed here: libchromaprint-tools (fpcalc), the local half of
-# acoustic identification (FEAT-011). Measured on this tree, adding it takes
-# the image from 276 MB to 481 MB — it pulls the FFmpeg decoding libraries —
-# and the feature is an opt-in fallback that also needs an AcoustID API key
-# the user registers themselves. Charging every user 205 MB for something
-# off by default is the wrong default; CineSort detects fpcalc at runtime and
-# says what is missing. To add it, build a one-line derived image (see
-# "Identify from audio" in README.md) or mount a binary and point
-# CINESORT_FPCALC at it.
+# acoustic identification (FEAT-011). It was measured in full before being
+# refused, and all three costs are paid by every user for a feature that is
+# off by default and needs an AcoustID key they register themselves:
+#
+#   * 204 MB of image (measured: 284 MB -> 488 MB). Debian's fpcalc links the
+#     FFmpeg decoding libraries dynamically, which is 109 packages.
+#   * GPL-2+ binaries in an otherwise MIT image. Verified rather than assumed:
+#     the shipped libavcodec.so.61 records --enable-gpl in its build
+#     configuration. Anyone redistributing the image would redistribute those
+#     with it.
+#   * 85 more HIGH/CRITICAL CVEs, none of them fixed upstream (49 -> 134,
+#     measured with trivy). They are in libavcodec/libavformat/libavutil —
+#     media-codec parsers, reading files the user points them at.
+#
+# Upstream's 5 MB static fpcalc avoids the size but not the licence: it links
+# FFmpeg statically, which adds a relinking obligation a distro package does
+# not have.
+#
+# So CineSort detects fpcalc at runtime and says exactly what is missing. To
+# add it, build a one-line derived image (see "Identify from audio" in
+# README.md) or mount a binary and point CINESORT_FPCALC at it. Same reasoning
+# keeps ffmpeg itself out: that one takes the image to 895 MB.
 
 # Create application directory
 WORKDIR /app
@@ -121,8 +135,15 @@ EXPOSE 8888
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
     CMD curl -f http://localhost:${CINESORT_PORT:-8888}/api/health || exit 1
 
-# Volume for persistent data
-VOLUME ["/data", "/media"]
+# Only /data, which is state this image owns and must persist. /media is NOT
+# declared: a VOLUME there makes Docker create an anonymous volume at /media on
+# every run even when nobody mounted anything, which leaves dangling volumes
+# behind and — because the kernel then reports /media as a mountpoint — made
+# the whole parent a browsable root again instead of the library the user
+# actually mounted under it (app/core/scope.py). The directory is created
+# above, so `-v /srv/tv:/media/tv` still works, and mounting your library AT
+# /media still makes /media your root, because then you did mount it.
+VOLUME ["/data"]
 
 # Set entrypoint
 ENTRYPOINT ["docker-entrypoint.sh"]

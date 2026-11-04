@@ -32,9 +32,13 @@ from typing import Iterable, Optional
 SCOPE_FLAG = "CINESORT_SCOPE_TO_BROWSE_ROOTS"
 BROWSE_ROOTS_VAR = "CINESORT_BROWSE_ROOTS"
 
-# Mounted volumes, which is what a container has. Extended per deployment by
-# BROWSE_ROOTS_VAR, never by the end user.
-DEFAULT_ROOTS = ("/mnt", "/media")
+# Where mounted volumes conventionally appear. These are the places to LOOK
+# for roots — never roots themselves. Handing out "/mnt" as a root allowed
+# everything under it, including every other volume on the host; what anyone
+# actually asked for is the thing they mounted, e.g. /mnt/disk1/media.
+MOUNT_PARENTS = ("/mnt", "/media")
+
+MOUNT_TABLE = "/proc/mounts"
 
 
 class OutsideRoots(ValueError):
@@ -42,24 +46,108 @@ class OutsideRoots(ValueError):
     request validators and the CLI keep reporting it the way they already do."""
 
 
+def _unescape_mount_field(field: str) -> str:
+    """/proc/mounts octal-escapes space, tab, newline and backslash, so a
+    volume mounted at "/mnt/My Disk" is written "/mnt/My\\040Disk"."""
+    for escape, character in (("\\040", " "), ("\\011", "\t"),
+                              ("\\012", "\n"), ("\\134", "\\")):
+        field = field.replace(escape, character)
+    return field
+
+
+def mounted_under(parents: Optional[Iterable[str]] = None) -> list[Path]:
+    """Every mountpoint at or under `parents`, read from the kernel.
+
+    This is what "what the user mounted" means, at whatever depth they
+    mounted it: a container started with `-v /host/media:/mnt/disk1/media`
+    gets /mnt/disk1/media, not /mnt. Unreadable or absent mount table (not
+    Linux) yields nothing, and the caller falls back.
+    """
+    try:
+        table = Path(MOUNT_TABLE).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+
+    # Read at call time, not bound as a default: the module globals are the
+    # seam a test (and a future deployment override) moves.
+    bases = [Path(parent) for parent in (parents or MOUNT_PARENTS)]
+    found: list[Path] = []
+    for line in table.splitlines():
+        fields = line.split(" ")
+        if len(fields) < 2:
+            continue
+        point = Path(_unescape_mount_field(fields[1]))
+        if any(point == base or base in point.parents for base in bases):
+            found.append(point)
+    return found
+
+
+def _mount_candidates() -> list[Path]:
+    """The roots to offer when nobody has configured any.
+
+    Two sources, because a media library is not always a mount: the
+    mountpoints the kernel reports, and the immediate children of the
+    conventional parents (a plain /mnt/media directory on the root
+    filesystem is the same intent, expressed without a mount). The parents
+    themselves are deliberately absent — that is the breadth this replaced.
+    """
+    mounts = mounted_under()
+    candidates = list(mounts)
+    for parent in MOUNT_PARENTS:
+        try:
+            with os.scandir(parent) as entries:
+                for entry in entries:
+                    try:
+                        if not entry.is_dir():
+                            continue
+                    except OSError:
+                        continue
+                    child = Path(entry.path)
+                    # The kernel's answer wins; plain directories fill only
+                    # the gaps. A directory that CONTAINS a mount is not the
+                    # root (the mount is: /mnt/disk1 beside the mounted
+                    # /mnt/disk1/media would widen the boundary straight back
+                    # past the library), and one INSIDE a mount is already
+                    # covered by it (mounting a whole library at /media must
+                    # not list every folder in it beside /media).
+                    covered = any(child == point
+                                  or child in point.parents
+                                  or point in child.parents
+                                  for point in mounts)
+                    if covered:
+                        continue
+                    candidates.append(child)
+        except OSError:
+            continue        # parent absent or unreadable: nothing to offer
+    return candidates
+
+
 def browse_roots() -> list[Path]:
     """Directories the server-side HTML file browser is allowed to expose, and
     — when the scope flag is set — the only ones CineSort will touch at all.
 
-    Admins can extend the list via the CINESORT_BROWSE_ROOTS environment
-    variable (os.pathsep-separated, e.g. "/srv/media:/data/tv"). This is a
-    deployment-layer setting controlled by whoever runs the container or host,
-    never by the end user, so it does not weaken the boundary.
+    A root is a mounted volume or a media directory, never the conventional
+    parent it sits in: /mnt/disk1/media, not /mnt. Scoping to /mnt meant
+    scoping to every other volume on the host as well, which is not what
+    mounting one library asks for.
+
+    CINESORT_BROWSE_ROOTS (os.pathsep-separated, e.g. "/srv/media:/data/tv")
+    REPLACES the discovered list rather than extending it: an admin who names
+    the roots has said what the boundary is, and adding to their answer would
+    widen it behind their back. It is a deployment-layer setting controlled by
+    whoever runs the container or host, never by the end user.
 
     Note: desktop builds (deb/AppImage) use the native OS picker instead of
     this browser, so they reach $HOME and any mount through OS permissions
     without needing this allow-list widened.
     """
-    roots = [Path(p) for p in DEFAULT_ROOTS]
-    for part in os.environ.get(BROWSE_ROOTS_VAR, "").split(os.pathsep):
-        part = part.strip()
-        if part:
-            roots.append(Path(part))
+    configured = [part.strip() for part
+                  in os.environ.get(BROWSE_ROOTS_VAR, "").split(os.pathsep)]
+    configured = [Path(part) for part in configured if part]
+    # Discovered roots are sorted: the kernel's mount order is not stable 
+    # across restarts, and it decides which root the browser opens on. An 
+    # admin's own list keeps the order they wrote it in.
+    roots = configured or sorted(_mount_candidates())
     # De-duplicate while preserving order
     seen: set[str] = set()
     unique: list[Path] = []

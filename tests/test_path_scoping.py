@@ -389,3 +389,140 @@ def test_the_api_answers_403_wherever_the_refusal_happens(library, tmp_path, mon
     assert response.status_code == 403
     assert "restricted to the configured roots" in response.json()["detail"]
     assert not (outside / "movie.mkv").exists()
+
+
+# ── what counts as a root: the mount, not the place mounts appear ─────────
+
+def test_the_conventional_parents_are_not_themselves_roots(monkeypatch, tmp_path):
+    """"/mnt" as a root allowed everything under it — every other volume on
+    the host, not the one library that was mounted. What anyone asked for is
+    the thing they mounted, e.g. /mnt/disk1/media."""
+    library = tmp_path / "mnt" / "disk1" / "media"
+    library.mkdir(parents=True)
+    monkeypatch.setattr(scope, "MOUNT_PARENTS", (str(tmp_path / "mnt"),))
+    monkeypatch.setattr(scope, "MOUNT_TABLE", str(tmp_path / "mounts"))
+    (tmp_path / "mounts").write_text(f"/dev/sdb1 {library} ext4 rw 0 0\n")
+    monkeypatch.delenv(scope.BROWSE_ROOTS_VAR, raising=False)
+    monkeypatch.setenv(scope.SCOPE_FLAG, "1")
+
+    assert [str(root) for root in scope.browse_roots()] == [str(library)]
+    assert scope.permits(library / "show" / "ep.mkv")
+    assert not scope.permits(tmp_path / "mnt")
+    assert not scope.permits(tmp_path / "mnt" / "other-volume")
+
+
+def test_a_mount_is_found_at_whatever_depth_it_was_mounted(monkeypatch, tmp_path):
+    parent = tmp_path / "mnt"
+    (parent / "a").mkdir(parents=True)
+    (parent / "deep" / "b" / "media").mkdir(parents=True)
+    monkeypatch.setattr(scope, "MOUNT_PARENTS", (str(parent),))
+    monkeypatch.setattr(scope, "MOUNT_TABLE", str(tmp_path / "mounts"))
+    (tmp_path / "mounts").write_text(
+        f"/dev/sdb1 {parent / 'a'} ext4 rw 0 0\n"
+        f"//nas/media {parent / 'deep' / 'b' / 'media'} cifs rw 0 0\n"
+        "/dev/sdc1 /somewhere/else ext4 rw 0 0\n")
+
+    found = {str(point) for point in scope.mounted_under()}
+    assert found == {str(parent / "a"), str(parent / "deep" / "b" / "media")}
+
+
+def test_a_mountpoint_with_a_space_is_read_correctly(monkeypatch, tmp_path):
+    """/proc/mounts octal-escapes spaces, so "My Disk" arrives as "My\\040Disk"."""
+    parent = tmp_path / "mnt"
+    (parent / "My Disk").mkdir(parents=True)
+    monkeypatch.setattr(scope, "MOUNT_PARENTS", (str(parent),))
+    monkeypatch.setattr(scope, "MOUNT_TABLE", str(tmp_path / "mounts"))
+    (tmp_path / "mounts").write_text(f"/dev/sdb1 {parent}/My\\040Disk ext4 rw 0 0\n")
+
+    assert [str(point) for point in scope.mounted_under()] == [str(parent / "My Disk")]
+
+
+def test_a_media_directory_that_is_not_a_mount_still_counts(monkeypatch, tmp_path):
+    """A library on the root filesystem is the same intent, expressed without
+    a mount — but its PARENT still is not a root."""
+    parent = tmp_path / "mnt"
+    (parent / "media").mkdir(parents=True)
+    monkeypatch.setattr(scope, "MOUNT_PARENTS", (str(parent),))
+    monkeypatch.setattr(scope, "MOUNT_TABLE", str(tmp_path / "absent"))
+    monkeypatch.delenv(scope.BROWSE_ROOTS_VAR, raising=False)
+    monkeypatch.setenv(scope.SCOPE_FLAG, "1")
+
+    assert [str(root) for root in scope.browse_roots()] == [str(parent / "media")]
+    assert not scope.permits(parent)
+
+
+def test_configured_roots_replace_the_discovered_ones(monkeypatch, tmp_path):
+    """An admin who names the roots has said what the boundary is; adding the
+    discovered mounts to their answer would widen it behind their back."""
+    parent = tmp_path / "mnt"
+    (parent / "disk1").mkdir(parents=True)
+    chosen = tmp_path / "srv" / "media"
+    chosen.mkdir(parents=True)
+    monkeypatch.setattr(scope, "MOUNT_PARENTS", (str(parent),))
+    monkeypatch.setattr(scope, "MOUNT_TABLE", str(tmp_path / "mounts"))
+    (tmp_path / "mounts").write_text(f"/dev/sdb1 {parent / 'disk1'} ext4 rw 0 0\n")
+    monkeypatch.setenv(scope.BROWSE_ROOTS_VAR, str(chosen))
+    monkeypatch.setenv(scope.SCOPE_FLAG, "1")
+
+    assert [str(root) for root in scope.browse_roots()] == [str(chosen)]
+    assert scope.permits(chosen / "tv")
+    assert not scope.permits(parent / "disk1")
+
+
+def test_nothing_mounted_means_nothing_is_allowed(monkeypatch, tmp_path):
+    """Fail closed. An empty root list used to be impossible because the
+    parents were always roots; now it means "no library is mounted", and
+    inventing one would be the opposite of what the flag is for."""
+    monkeypatch.setattr(scope, "MOUNT_PARENTS", (str(tmp_path / "absent"),))
+    monkeypatch.setattr(scope, "MOUNT_TABLE", str(tmp_path / "absent-too"))
+    monkeypatch.delenv(scope.BROWSE_ROOTS_VAR, raising=False)
+    monkeypatch.setenv(scope.SCOPE_FLAG, "1")
+
+    assert scope.browse_roots() == []
+    assert not scope.permits(tmp_path)
+
+
+def test_a_mounted_parent_is_a_root_because_it_was_mounted(monkeypatch, tmp_path):
+    """The rule is "what you mounted", so mounting the whole parent as one
+    volume makes it the root — that IS what was mounted. What must not happen
+    is the parent becoming a root when nobody mounted it: the image used to
+    declare VOLUME /media, so Docker created an anonymous volume there on
+    every run and the kernel reported /media as a mountpoint whether or not
+    the user had asked for anything."""
+    parent = tmp_path / "media"
+    (parent / "tv").mkdir(parents=True)
+    monkeypatch.setattr(scope, "MOUNT_PARENTS", (str(parent),))
+    monkeypatch.setattr(scope, "MOUNT_TABLE", str(tmp_path / "mounts"))
+    (tmp_path / "mounts").write_text(f"/dev/sdb1 {parent} ext4 rw 0 0\n")
+    monkeypatch.delenv(scope.BROWSE_ROOTS_VAR, raising=False)
+    monkeypatch.setenv(scope.SCOPE_FLAG, "1")
+
+    assert [str(root) for root in scope.browse_roots()] == [str(parent)]
+    assert scope.permits(parent / "tv" / "ep.mkv")
+
+
+def test_the_image_does_not_declare_a_volume_for_the_media_parent():
+    """Guards the Dockerfile change that makes the test above meaningful in
+    the deployment that matters: a VOLUME on the parent reinstates it as a
+    root for everyone, mounted or not."""
+    dockerfile = (Path(__file__).resolve().parent.parent / "Dockerfile").read_text()
+    volume = next(line for line in dockerfile.splitlines()
+                  if line.startswith("VOLUME"))
+    assert "/media" not in volume, volume
+    assert "/data" in volume
+
+
+def test_discovered_roots_come_back_in_a_stable_order(monkeypatch, tmp_path):
+    """The kernel's mount order is not stable across restarts, and the first
+    root is the folder the browser opens on."""
+    parent = tmp_path / "mnt"
+    for name in ("zulu", "alpha", "mike"):
+        (parent / name).mkdir(parents=True)
+    monkeypatch.setattr(scope, "MOUNT_PARENTS", (str(parent),))
+    monkeypatch.setattr(scope, "MOUNT_TABLE", str(tmp_path / "mounts"))
+    (tmp_path / "mounts").write_text(
+        f"/dev/sdb1 {parent / 'zulu'} ext4 rw 0 0\n"
+        f"/dev/sdc1 {parent / 'alpha'} ext4 rw 0 0\n")
+    monkeypatch.delenv(scope.BROWSE_ROOTS_VAR, raising=False)
+
+    assert [root.name for root in scope.browse_roots()] == ["alpha", "mike", "zulu"]

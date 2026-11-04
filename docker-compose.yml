@@ -53,7 +53,8 @@ services:
       # - CINESORT_ALLOWED_ORIGINS=https://cinesort.example.com
 
       # Optional hardening: confine scanning, renaming and watch rules to the
-      # browsable roots (/mnt, /media, plus CINESORT_BROWSE_ROOTS) instead of
+      # browsable roots (your mounted libraries, or CINESORT_BROWSE_ROOTS
+      # when you set it) instead of
       # anywhere the container user can reach. Recommended for any instance
       # reachable beyond 127.0.0.1, token or not.
       # - CINESORT_SCOPE_TO_BROWSE_ROOTS=1

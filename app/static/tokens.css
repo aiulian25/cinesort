@@ -17,7 +17,7 @@
     /* Text */
     --txt: #f4f4f5;
     --txt2: #a1a1aa;
-    --txt3: #6d6d76;
+    --txt3: #8c8c97;
 
     /* Brand / primary action */
     --accent: #2563eb;
@@ -49,7 +49,7 @@
     --glass: var(--surface-1);     /* legacy alias — panels are opaque now */
     --glass-hover: var(--surface-2);
     --glass-active: var(--surface-3);
-    --row-dim: #55555e;
+    --row-dim: #7f7f8c;
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, .45);
     --shadow-md: 0 4px 14px rgba(0, 0, 0, .45);
     --shadow-lg: 0 14px 36px rgba(0, 0, 0, .55);
@@ -76,7 +76,7 @@
 
     --txt: #18181b;
     --txt2: #55555e;
-    --txt3: #8b8b95;
+    --txt3: #67676e;
 
     --accent: #2563eb;
     --accent-hover: #1d4fd7;
@@ -101,7 +101,7 @@
     --scrim: rgba(20, 24, 40, .32);
     --menu-bg: #ffffff;
     --input-bg: #f1f1f3;
-    --row-dim: #a6a6af;
+    --row-dim: #6e6e74;
     --shadow-sm: 0 1px 2px rgba(24, 24, 27, .06);
     --shadow-md: 0 6px 16px rgba(24, 24, 27, .08);
     --shadow-lg: 0 12px 32px rgba(24, 24, 27, .14);

@@ -1,0 +1,407 @@
+/* Keyboard and screen-reader semantics, against the production IIFE.
+ *
+ * The overlays looked modal and were not: Tab walked out of them into the
+ * page behind, where the Rename button is, and the document shortcuts still
+ * acted on the rows underneath. Focus never came back on close. The status
+ * line was not announced at all, and remapping a match was drag-and-drop with
+ * no keyboard equivalent. The contrast block reads the real token file, so a
+ * token edited back below the threshold fails here rather than in somebody's
+ * eyes. */
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+const STATIC_DIR = path.resolve(__dirname, '../../app/static');
+
+class Element {
+    constructor(tagName = 'DIV') {
+        this.tagName = tagName;
+        this.value = ''; this.textContent = ''; this._html = '';
+        this.disabled = false; this.checked = false; this.dataset = {};
+        this.style = {}; this.options = []; this.listeners = new Map();
+        this.children = []; this.parent = null; this.attributes = {};
+        this.focused = false;
+        const classes = new Set(['hidden']);
+        this._classes = classes;
+        this.classList = {
+            add: (...names) => names.forEach(n => classes.add(n)),
+            remove: (...names) => names.forEach(n => classes.delete(n)),
+            contains: name => classes.has(name),
+            toggle: (name, on = !classes.has(name)) => on ? classes.add(name) : classes.delete(name),
+        };
+    }
+    get innerHTML() { return this._html; }
+    /* Only what these tests need from parsing: the focusable controls a
+     * dialog body declares, in document order, with their ids. */
+    set innerHTML(html) {
+        this._html = html;
+        this.children = [...html.matchAll(/<(button|input|select|textarea)\b([^>]*)>/g)]
+            .map(([, tag, attrs]) => {
+                const el = new Element(tag.toUpperCase());
+                const id = attrs.match(/id="([^"]+)"/);
+                if (id) { el.id = id[1]; this.ownerIds?.set(id[1], el); }
+                const cls = attrs.match(/class="([^"]+)"/);
+                if (cls) cls[1].split(/\s+/).forEach(name => el.classList.add(name));
+                el.classList.remove('hidden');
+                if (/\bdisabled\b/.test(attrs)) el.disabled = true;
+                el.parent = this;
+                el.ownerDocument = this.ownerDocument;   // focus() needs it
+                el.ownerIds = this.ownerIds;
+                return el;
+            });
+    }
+    addEventListener(type, cb) {
+        this.listeners.set(type, [...(this.listeners.get(type) || []), cb]);
+    }
+    dispatch(type, props = {}) {
+        return Promise.all((this.listeners.get(type) || []).map(cb => cb({
+            target: this, preventDefault() {}, stopPropagation() {}, ...props,
+        })));
+    }
+    setAttribute(name, value) { this.attributes[name] = value; }
+    getAttribute(name) { return this.attributes[name] ?? null; }
+    querySelector(selector) {
+        if (selector.startsWith('.glass-panel')) return this.panel || null;
+        return this.children.find(c => c.classList.contains(selector.replace(/^\./, ''))) || null;
+    }
+    querySelectorAll() { return this.children; }
+    contains(el) { return el === this || this.children.includes(el); }
+    closest() { return null; }
+    append(...kids) { kids.forEach(kid => this.appendChild(kid)); }
+    appendChild(kid) {
+        kid.parent = this;
+        kid.ownerDocument = kid.ownerDocument || this.ownerDocument;
+        kid.ownerIds = kid.ownerIds || this.ownerIds;
+        this.children.push(kid);
+        return kid;
+    }
+    focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
+    select() {}
+    scrollIntoView() {}
+    remove() {}
+}
+
+function app() {
+    const elements = new Map(), timeouts = new Map();
+    const requests = [];
+    let clockId = 0, handler = () => new Promise(() => {});
+    const ids = new Map();
+    const el = id => {
+        if (!elements.has(id)) {
+            const made = new Element();
+            made.id = id;
+            elements.set(id, made);
+            ids.set(id, made);
+        }
+        return elements.get(id);
+    };
+    const document = Object.assign(new Element(), {
+        body: new Element(), documentElement: new Element(),
+        getElementById: id => ids.get(id) || el(id),
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        createElement: tag => new Element(tag.toUpperCase()),
+        activeElement: null,
+    });
+    const link = node => { node.ownerDocument = document; node.ownerIds = ids; return node; };
+    link(document); link(document.body); link(document.documentElement);
+    const sandbox = {
+        document, console, URLSearchParams, structuredClone,
+        location: { hash: '', search: '', pathname: '/' },
+        history: { replaceState() {} }, navigator: {},
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        matchMedia: () => ({ matches: false, addEventListener() {} }),
+        setTimeout: cb => { const id = ++clockId; timeouts.set(id, cb); return id; },
+        clearTimeout: id => timeouts.delete(id),
+        setInterval: () => ++clockId, clearInterval() {},
+        requestAnimationFrame: cb => cb(), addEventListener() {},
+        getSelection: () => ({ toString: () => '' }),
+        fetch: async (url, options = {}) => {
+            const req = { url, method: options.method || 'GET',
+                          body: options.body ? JSON.parse(options.body) : null };
+            requests.push(req);
+            const { status = 200, body = {} } = (await handler(req)) || {};
+            return { ok: status < 400, status, statusText: `status ${status}`, json: async () => body };
+        },
+    };
+    sandbox.window = sandbox;
+    // Every element the app reaches has to answer document/ids for focus().
+    const makeElement = Element;
+    const context = vm.createContext(sandbox);
+    vm.runInContext(fs.readFileSync(path.join(STATIC_DIR, 'escape.js'), 'utf8'), context);
+    const source = fs.readFileSync(path.join(STATIC_DIR, 'app.js'), 'utf8');
+    const end = source.lastIndexOf('})();');
+    vm.runInContext(source.slice(0, end) + `
+        window.fixture = {
+            openModal, closeModal, openDialog, closeDialog, dialogIsOpen,
+            announce, status, statusDone, statusHide, confirmDialog,
+            moveRowFocus, keyboardRemap, remapRows, focusRow,
+            dialogs() { return openDialogs; },
+            focusedRow() { return focusedIdx; },
+            remapSource() { return remapSource; },
+            setRows(files, matches, selected) {
+                scannedFiles = files; matchResults = matches;
+                selectedSet = new Set(selected); renderLeft(); renderRight(); updateFooter();
+            },
+            removedCount() { return scannedFiles.length; },
+            matches() { return matchResults; },
+        };
+    ` + source.slice(end), context);
+    // Patch up the elements the harness created lazily so focus() works.
+    for (const node of ids.values()) link(node);
+    const original = document.createElement;
+    document.createElement = tag => link(original(tag));
+
+    return { ...context.fixture, el, ids, document, timeouts, requests,
+        route: fn => { handler = fn; },
+        key(key, props = {}) {
+            const event = { key, preventDefault() {}, stopPropagation() {}, target: document.body, ...props };
+            return Promise.all((document.listeners.get('keydown') || []).map(cb => cb(event)));
+        },
+        async tick() {
+            for (const [id, cb] of [...timeouts]) { timeouts.delete(id); cb(); }
+            await flush();
+        },
+        rows(names = ['a', 'b', 'c']) {
+            const files = names.map(n => ({ path: `/media/${n}.mkv`, filename: `${n}.mkv`, media_type: 'series', episode: 1 }));
+            const matches = files.map((f, i) => ({ original: f.path, matched: true, score: 1,
+                metadata: { title: `T${i}`, media_type: 'series' }, season: 1, episode: i + 1,
+                new_path: `/media/new-${f.filename}`, new_name: `new-${f.filename}` }));
+            context.fixture.setRows(files, matches, [0, 1, 2]);
+            return { files, matches };
+        },
+    };
+}
+
+/* A dialog body the way the app writes one: two focusable controls. */
+const DIALOG_BODY = `<button class="glass-btn" id="first">First</button>
+                     <button class="glass-btn" id="second">Second</button>`;
+
+function openedModal(a) {
+    const overlay = a.el('modal-overlay');
+    const panel = new Element();
+    panel.ownerDocument = a.document;
+    panel.ownerIds = a.ids;
+    panel.innerHTML = DIALOG_BODY;
+    panel.classList.remove('hidden');
+    overlay.panel = panel;
+    a.openModal();
+    return { overlay, panel };
+}
+
+// ── modal semantics ──────────────────────────────────────────────────────
+
+test('an opened dialog names itself and says it is modal', () => {
+    const a = app();
+    const { panel } = openedModal(a);
+
+    assert.equal(panel.getAttribute('role'), 'dialog');
+    assert.equal(panel.getAttribute('aria-modal'), 'true');
+    assert.equal(panel.getAttribute('aria-labelledby'), 'modal-title');
+});
+
+test('opening moves focus into the dialog and closing gives it back', () => {
+    const a = app();
+    const opener = a.el('btn-history');
+    opener.focus();
+    assert.equal(a.document.activeElement, opener);
+
+    const { panel } = openedModal(a);
+    assert.equal(a.document.activeElement, panel.children[0]);
+
+    a.closeModal();
+    assert.equal(a.document.activeElement, opener);
+    assert.equal(a.dialogIsOpen(), false);
+});
+
+test('re-rendering a dialog body does not steal the way back', () => {
+    const a = app();
+    const opener = a.el('btn-settings');
+    opener.focus();
+    const { overlay, panel } = openedModal(a);
+    panel.children[1].focus();
+
+    a.openModal();              // the browse dialog redraws itself this way
+
+    assert.equal(a.dialogs().length, 1);
+    a.closeModal();
+    assert.equal(a.document.activeElement, opener, 'focus returned to the opener, not into the dialog');
+    assert.equal(overlay.classList.contains('hidden'), true);
+});
+
+test('Tab cycles inside the dialog instead of reaching the page behind', async () => {
+    const a = app();
+    const { panel } = openedModal(a);
+    const [first, second] = panel.children;
+
+    second.focus();
+    await a.key('Tab');
+    assert.equal(a.document.activeElement, first, 'Tab wrapped from the last control to the first');
+
+    await a.key('Tab', { shiftKey: true });
+    assert.equal(a.document.activeElement, second, 'Shift+Tab wrapped backwards');
+});
+
+test('a dialog owns the keyboard: Delete and F2 do not reach the rows behind it', async () => {
+    const a = app();
+    a.rows();
+    a.focusRow(0);
+    openedModal(a);
+
+    await a.key('Delete');
+    await a.key('F2');
+
+    assert.equal(a.removedCount(), 3, 'no row was removed while the dialog was open');
+});
+
+test('typing Delete in a text field does not remove the selected files', async () => {
+    const a = app();
+    a.rows();
+    a.el('template').tagName = 'INPUT';
+    a.el('template').focus();
+
+    await a.key('Delete');
+
+    assert.equal(a.removedCount(), 3);
+});
+
+// ── announcements ────────────────────────────────────────────────────────
+
+test('a status message is announced once, not once per progress tick', () => {
+    const a = app();
+    const live = a.el('status-live');
+
+    a.status('Scanning… 120 items · 30 media files');
+    assert.match(live.textContent, /Scanning/);
+
+    live.textContent = '';
+    a.status('Scanning… 1,240 items · 312 media files');
+    assert.equal(live.textContent, '', 'the same wording with new numbers is not re-announced');
+
+    a.status('Matching 312 files…');
+    assert.match(live.textContent, /Matching/, 'different wording is announced');
+});
+
+test('a repeated message is announced again after the status bar clears', () => {
+    const a = app();
+    const live = a.el('status-live');
+
+    a.status('Scan complete');
+    a.statusHide();
+    assert.equal(live.textContent, '');
+
+    a.status('Scan complete');
+    assert.equal(live.textContent, 'Scan complete');
+});
+
+// ── keyboard remap ───────────────────────────────────────────────────────
+
+test('arrows move the row focus with nothing focused to begin with', async () => {
+    const a = app();
+    a.rows();
+
+    await a.key('ArrowDown');
+    assert.equal(a.focusedRow(), 0);
+
+    await a.key('ArrowDown');
+    assert.equal(a.focusedRow(), 1);
+
+    await a.key('ArrowUp');
+    assert.equal(a.focusedRow(), 0);
+});
+
+test('M on two rows swaps their matches, like dragging one onto the other', async () => {
+    const a = app();
+    a.rows();
+    a.route(req => (req.url === '/api/plan'
+        ? { body: { template: '{n}', conflicts: [], rows: [] } }
+        : { body: {} }));
+
+    const before = a.matches().map(m => m.metadata.title);
+
+    await a.key('ArrowDown');            // row 0
+    await a.key('m');
+    assert.equal(a.remapSource(), 0);
+
+    await a.key('ArrowDown');            // row 1
+    await a.key('m');
+    await flush();
+
+    const after = a.matches().map(m => m.metadata.title);
+    assert.equal(a.remapSource(), null);
+    assert.deepEqual([after[0], after[1]], [before[1], before[0]]);
+});
+
+test('Escape cancels a pending remap before it closes anything', async () => {
+    const a = app();
+    a.rows();
+
+    await a.key('ArrowDown');
+    await a.key('m');
+    assert.equal(a.remapSource(), 0);
+
+    await a.key('Escape');
+    assert.equal(a.remapSource(), null);
+});
+
+// ── contrast, from the real token file ───────────────────────────────────
+
+const MINIMUM_CONTRAST = 4.5;
+
+const channel = value => {
+    const c = value / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+};
+const luminance = hex => {
+    const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+    return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
+};
+const contrast = (fg, bg) => {
+    const [hi, lo] = [luminance(fg), luminance(bg)].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+};
+
+function themes() {
+    const css = fs.readFileSync(path.join(STATIC_DIR, 'tokens.css'), 'utf8');
+    const [dark, light] = css.split(':root[data-theme="light"]');
+    const read = block => Object.fromEntries(
+        [...block.matchAll(/(--[\w-]+):\s*(#[0-9a-fA-F]{6})/g)].map(([, name, value]) => [name, value]));
+    return { dark: read(dark), light: read(light) };
+}
+
+/* Each readable text token against every surface it is actually drawn on. */
+const READABLE = [
+    ['--txt', ['--surface-1', '--surface-2', '--canvas']],
+    ['--txt2', ['--surface-1', '--surface-2', '--canvas']],
+    ['--txt3', ['--surface-1', '--surface-2', '--surface-3', '--canvas']],
+    ['--row-dim', ['--surface-1', '--canvas']],
+    ['--green', ['--surface-1']],
+    ['--amber', ['--surface-1']],
+    ['--red', ['--surface-1']],
+    ['--info', ['--surface-1']],
+];
+
+for (const [name, theme] of Object.entries(themes())) {
+    for (const [token, backgrounds] of READABLE) {
+        test(`${name}: ${token} is readable on ${backgrounds.join(', ')}`, () => {
+            for (const background of backgrounds) {
+                const ratio = contrast(theme[token], theme[background]);
+                assert.ok(ratio >= MINIMUM_CONTRAST,
+                    `${token} ${theme[token]} on ${background} ${theme[background]} is ${ratio.toFixed(2)}:1`);
+            }
+        });
+    }
+}
+
+test('an unchecked row stays readable rather than reading as disabled', () => {
+    const { dark, light } = themes();
+    for (const theme of [dark, light]) {
+        const dim = contrast(theme['--row-dim'], theme['--surface-1']);
+        const normal = contrast(theme['--txt'], theme['--surface-1']);
+        assert.ok(dim >= MINIMUM_CONTRAST, `row-dim is ${dim.toFixed(2)}:1`);
+        assert.ok(dim < normal, 'a dimmed row is still visibly dimmer than a selected one');
+    }
+});

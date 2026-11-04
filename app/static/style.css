@@ -410,7 +410,7 @@ button, .seg-btn, svg { user-select: none; }
     padding: 20px;
 }
 .drop-zone p { font-size: 13px; }
-.drop-hint { font-size: 11.5px; opacity: .6; }
+.drop-hint { font-size: 11.5px; color: var(--txt3); }
 .drop-zone.drag-hover {
     background: var(--accent-t);
     border: 2px dashed var(--accent);
@@ -770,6 +770,11 @@ body.dragging-over .pane-left { box-shadow: inset 0 0 0 2px var(--accent-t); }
     scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent;
 }
 .browse-empty { padding: 20px; text-align: center; color: var(--txt3); font-size: 11.5px; }
+.browse-partial {
+    margin: 0 0 6px; padding: 6px 9px; border-radius: 6px;
+    background: var(--amber-t); border: 1px solid var(--amber);
+    color: var(--txt2); font-size: 11px; line-height: 1.45;
+}
 .browse-error {
     color: var(--red); font-size: 11.5px; padding: 8px;
     background: var(--red-t); border-radius: 6px; margin-bottom: 8px;
@@ -800,6 +805,47 @@ body.dragging-over .pane-left { box-shadow: inset 0 0 0 2px var(--accent-t); }
 .confirm-msg { font-size: 13px; color: var(--txt); line-height: 1.5; }
 .confirm-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .confirm-actions .glass-btn { min-width: 88px; justify-content: center; }
+
+/* Announced but not shown: the live region carries the status text for a
+   screen reader while the visible line stays where it is. */
+.sr-only {
+    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+
+/* The row marked with M, waiting for its remap partner. */
+/* A row that is present in the review but cannot be executed — a resumed
+   file that moved or changed, or a plan that went stale under it. */
+.tag.tag-held { color: var(--amber); background: var(--amber-t); }
+
+/* The capacity forecast strip above the New names list (FEAT-006). */
+.capacity-bar {
+    display: flex; align-items: center; gap: 8px;
+    padding: 5px 10px; margin-bottom: 6px;
+    font-size: 11px; color: var(--txt2);
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-xs);
+}
+.capacity-bar.tight { color: var(--amber); border-color: var(--amber); background: var(--amber-t); }
+
+/* Candidate comparison (FEAT-003). Two columns side by side on a wide modal;
+   the same table reads as stacked pairs once there is no room for two. */
+.cmp-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+.cmp-table th { text-align: left; padding: 4px 8px 8px 0; color: var(--txt); font-weight: 600; }
+.cmp-table td { padding: 4px 8px 4px 0; vertical-align: top; color: var(--txt); }
+.cmp-table tr + tr td { border-top: 1px solid var(--border); }
+.cmp-table .cmp-label { color: var(--txt3); white-space: nowrap; width: 1%; }
+.cmp-table tr.cmp-same td { color: var(--txt2); }
+.cmp-pick { margin-right: 4px; }
+
+@media (max-width: 680px) {
+    .cmp-table, .cmp-table tr, .cmp-table td, .cmp-table th { display: block; width: auto; }
+    .cmp-table .cmp-label { padding-top: 8px; }
+    .cmp-table td { padding-left: 10px; }
+}
+
+.row-item.row-remap-src {
+    outline: 2px dashed var(--accent); outline-offset: -2px;
+}
 
 /* ─── Accessibility: visible focus for keyboard users ─────────── */
 .glass-btn:focus-visible, .glass-input:focus-visible, .glass-select:focus-visible,

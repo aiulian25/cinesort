@@ -126,8 +126,18 @@
             <!-- Insert-token palette moved to Settings → Template tokens
                  (density pass): it was a set-once reference, not a per-file
                  control. Presets + live preview now share this single row. -->
+            <!-- A profile is the whole bundle (action, destination, template,
+                 source, threshold) under a name. Template-only presets stay
+                 exactly where they were — they answer a smaller question. -->
             <div class="template-row">
-                <span class="row-label presets-label" style="margin-left:0">Presets:</span>
+                <span class="row-label presets-label" style="margin-left:0">Profile:</span>
+                <select id="profile-select" class="glass-select" style="width:150px"
+                        title="Apply a saved bundle of settings">
+                    <option value="">None</option>
+                </select>
+                <button class="glass-btn" id="profile-manage" style="padding:4px 10px;font-size:11px"
+                        title="Save, replace or remove profiles">Manage…</button>
+                <span class="row-label presets-label">Presets:</span>
                 <div class="template-presets">
                     <button class="preset-btn" data-template="{name}/Season {s}/{name} - {s00e00} - {title}" title="TV Series (organise into folders)">TV</button>
                     <button class="preset-btn" data-template="{name} ({year})/{name} ({year}){partN}" title="Movie (organise into folder; split CD1/CD2 releases become - Part 1/- Part 2)">Film</button>
@@ -158,6 +168,12 @@
                 </svg>
                 Browse
             </button>
+            <!-- Look without planning: what is in this folder and what
+                 looks wrong with it. Opens no media file. -->
+            <button id="btn-inventory" class="glass-btn" title="Read-only: what is in this folder and what looks wrong with it">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 5h18M3 12h18M3 19h12"/></svg>
+                Inventory
+            </button>
             <button id="btn-scan" class="glass-btn">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.6-6.3"/><path d="M21 3v6h-6"/></svg>
                 Scan
@@ -173,11 +189,26 @@
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6 9 17l-5-5"/></svg>
                 <span class="btn-label">Rename</span>
             </button>
+            <!-- A review is the expensive part — the corrections, the remaps,
+                 the selection. These two let it survive a closed tab. Resume
+                 fills the review and acts on nothing. -->
+            <button id="btn-save-review" class="glass-btn" title="Save this review to resume later" disabled>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg>
+                Save review
+            </button>
+            <button id="btn-resume-review" class="glass-btn" title="Resume a saved review, or export/import a plan">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 2.6-6.4"/><path d="M3 3v6h6"/></svg>
+                Reviews
+            </button>
         </section>
 
         <!-- ═══ Status ═══ -->
+        <!-- The visible line is written on every progress tick, so the
+             announcement lives in its own element (app.js: announce()) and
+             only hears a message whose wording changed. -->
+        <div id="status-live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
         <div id="status-bar" class="statusbar hidden">
-            <span id="status-text"></span>
+            <span id="status-text" aria-hidden="true"></span>
             <button id="status-cancel" class="glass-btn hidden" title="Stop the current scan or match">Cancel</button>
             <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
         </div>
@@ -219,10 +250,17 @@
                         <button id="bulk-matched" class="glass-btn bulk-btn hidden" title="Select every matched row (replaces the current selection)">Matched</button>
                         <button id="bulk-high" class="glass-btn bulk-btn hidden" title="Select only matches at/above the review threshold (replaces the current selection)">High only</button>
                         <button id="bulk-clear-unmatched" class="glass-btn bulk-btn hidden" title="Deselect rows without a match — matched selections stay">Clear unmatched</button>
+                        <button id="bulk-identical" class="glass-btn bulk-btn hidden" title="Read the files and find which are byte-identical. Nothing is deleted.">Identical files</button>
                         <span class="stat stat-hi hidden" id="stat-high"></span>
                         <span class="stat stat-review hidden" id="stat-review"></span>
                         <button id="btn-review" class="glass-btn bulk-btn hidden" title="Jump to the first match that needs review">Review</button>
                     </div>
+                </div>
+                <!-- What this batch would write, and what is free where it
+                     lands. Hidden until there is a plan to describe. -->
+                <div id="capacity-bar" class="capacity-bar hidden">
+                    <span id="capacity-summary"></span>
+                    <button class="linklike" id="capacity-details" hidden>per destination</button>
                 </div>
                 <div class="pane-list" id="right-list" role="listbox" aria-label="New names">
                     <div class="empty-right">
@@ -253,6 +291,8 @@
         </div>
     </div>
 
+    <!-- Escaping policy first: app.js uses esc()/safeUrl() while it parses. -->
+    <script src="/static/escape.js"></script>
     <script src="/static/app.js"></script>
 </body>
 </html>

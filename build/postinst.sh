@@ -9,12 +9,15 @@ set -e
 #   1. Discovers the Python version the venv expects (from lib/pythonX.Y/).
 #   2. Looks for that exact version on the system.
 #   3. If found, rewrites the symlinks and pyvenv.cfg — no network access needed.
-#   4. If NOT found, finds any Python 3.9+ and rebuilds the venv from the
-#      bundled requirements.txt so the app works regardless of what Python
-#      version is installed.
+#   4. If NOT found, it stops there and says so. It used to rebuild the venv
+#      here, which meant running pip as ROOT against the network during a
+#      package install: a package manager's post-install is the wrong place to
+#      resolve dependencies, and a half-finished one left /opt in a state the
+#      app then had to detect. The app repairs its own runtime on first launch
+#      instead — unprivileged, in the user's home, retried on every launch
+#      until it works (electron/runtime.js).
 
 VENV=/opt/CineSort/resources/venv
-REQ=/opt/CineSort/resources/requirements.txt
 
 # --- helpers ------------------------------------------------------------------
 find_venv_python_version() {
@@ -77,14 +80,6 @@ fix_venv_symlinks() {
     fi
 }
 
-rebuild_venv() {
-    local py_path="$1"
-    echo "CineSort postinst: rebuilding venv with $py_path — this may take a moment..."
-    "$py_path" -m venv --clear "$VENV"
-    "$VENV/bin/pip" install --quiet -r "$REQ"
-    echo "CineSort postinst: venv ready."
-}
-
 # --- main logic ---------------------------------------------------------------
 if [ -d "$VENV" ]; then
     VENV_VER=$(find_venv_python_version || true)
@@ -99,12 +94,18 @@ if [ -d "$VENV" ]; then
         SYS_MINOR="$("$SYS_PY" -c 'import sys; print(str(sys.version_info.major)+"."+str(sys.version_info.minor))')"
 
         if [ "$SYS_MINOR" = "$VENV_VER" ]; then
-            # Exact match — just fix symlinks (fast, no network).
+            # Exact match — just fix symlinks (fast, no network, no install).
             echo "CineSort postinst: fixing venv symlinks for Python $SYS_MINOR..."
             fix_venv_symlinks "$SYS_PY" "$SYS_MINOR"
         else
-            # Version mismatch — rebuild venv so C extensions match the system Python.
-            rebuild_venv "$SYS_PY"
+            # Version mismatch: the bundled C extensions are built for Python
+            # $VENV_VER and cannot be reused under $SYS_MINOR. Deliberately NOT
+            # rebuilt here — that is a network pip install as root. The app
+            # does it on first launch, in the user's own home.
+            echo "CineSort postinst: the bundled Python environment is built for" \
+                 "$VENV_VER and this system has $SYS_MINOR."
+            echo "                   CineSort will build its own environment on first" \
+                 "launch (one-time, needs an internet connection)."
         fi
     fi
 fi
@@ -114,20 +115,32 @@ fi
 # Preferred approach: make chrome-sandbox setuid root so the full Chromium
 # sandbox works without --no-sandbox. This is safer than disabling the sandbox.
 CHROME_SANDBOX=/opt/CineSort/chrome-sandbox
+SANDBOX_READY=no
 if [ -f "$CHROME_SANDBOX" ]; then
   chown root "$CHROME_SANDBOX" 2>/dev/null || true
   chmod 4755 "$CHROME_SANDBOX" 2>/dev/null || true
+  # Did it actually take? A non-root install, a read-only /opt or a filesystem
+  # mounted nosuid all leave it unprivileged, and then the sandbox launch fails
+  # and drag-and-drop stops returning paths. The setuid bit is the portable
+  # signal; ownership is whatever the chown above managed, and the app checks
+  # both at startup anyway (electron/security.js).
+  [ -u "$CHROME_SANDBOX" ] && SANDBOX_READY=yes
 fi
 
-# Belt-and-suspenders: also patch the desktop entry with --no-sandbox so that
-# the app still works even if the chown/chmod above was skipped (e.g. non-root
-# install). The sed uses a flexible pattern that survives electron-builder
-# changing the Exec= format across versions.
+# The fallback, and ONLY as a fallback: --no-sandbox in the desktop entry used
+# to be added unconditionally, which disabled the sandbox the two commands
+# above had just set up correctly. Now it is added only when they did not take,
+# so a normal install runs sandboxed and a constrained one still runs.
 DESKTOP=/usr/share/applications/cinesort.desktop
 if [ -f "$DESKTOP" ]; then
-  # Rewrite any Exec= line that contains the cinesort binary but lacks
-  # --no-sandbox. Works regardless of whether %U or other args are present.
-  if ! grep -q -- '--no-sandbox' "$DESKTOP"; then
+  if [ "$SANDBOX_READY" = "yes" ]; then
+    echo "CineSort postinst: chrome-sandbox is setuid root — keeping the Chromium sandbox on."
+    # Remove the flag a previous version of this script may have added.
+    sed -i 's|^\(Exec=.*cinesort\) --no-sandbox|\1|' "$DESKTOP"
+  elif ! grep -q -- '--no-sandbox' "$DESKTOP"; then
+    echo "CineSort postinst: chrome-sandbox could not be made setuid root — launching with --no-sandbox."
+    # Rewrite any Exec= line that contains the cinesort binary but lacks
+    # --no-sandbox. Works regardless of whether %U or other args are present.
     sed -i 's|^\(Exec=.*cinesort\)\(.*\)$|\1 --no-sandbox\2|' "$DESKTOP"
   fi
 fi
@@ -142,8 +155,25 @@ if [ -x /opt/CineSort/resources/venv/bin/python3 ]; then
   cat > "$CLI_BIN" <<'CLI_EOF'
 #!/bin/sh
 # CineSort headless CLI — installed by the cinesort package.
+#
+# The interpreter is CHOSEN, not assumed. This used to exec the bundled venv
+# unconditionally, so on a machine where that venv cannot run the app — a
+# different Python minor version, or an arm64 install carrying the build
+# machine's x86_64 extensions — the window worked (it had rebuilt a runtime in
+# the user's home) and the CLI died on an ImportError. Same order and same
+# check as the app: the user-local rebuild first, because it only exists when
+# the bundled one could not be used, and each candidate must import what the
+# backend imports before it is used. Mirrors electron/runtime.js.
 cd /opt/CineSort/resources/app || exit 1
-exec /opt/CineSort/resources/venv/bin/python3 -m app.cli "$@"
+for py in "$HOME/.local/share/cinesort/venv/bin/python3" \
+          /opt/CineSort/resources/venv/bin/python3; do
+  [ -x "$py" ] || continue
+  "$py" -c 'import pydantic_core, uvicorn, httpx, fastapi' 2>/dev/null || continue
+  exec "$py" -m app.cli "$@"
+done
+echo "cinesort-cli: no usable Python runtime." >&2
+echo "Launch the CineSort app once so it can build its runtime, then retry." >&2
+exit 1
 CLI_EOF
   chmod 755 "$CLI_BIN"
 fi

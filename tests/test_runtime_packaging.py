@@ -1,0 +1,169 @@
+"""The Python runtime a desktop package ships, and who resolves it — FIX-016.
+
+The shell's runtime decisions live in `electron/runtime.js` and run under
+`node --test`; they are executed from here so one command covers both halves.
+What this file checks on its own is the packaging contract they depend on: the
+dependency set is pinned (an unpinned one makes the fingerprint and every
+repair meaningless), the build declares what the bundled runtime actually is,
+and the GUI and the CLI resolve it the same way instead of the CLI assuming
+the packaged venv — which is how an arm64 install ended up with a working
+window and a broken `cinesort-cli`.
+"""
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+JS_TESTS = ROOT / "tests" / "electron" / "runtime.test.js"
+RUNTIME_JS = ROOT / "electron" / "runtime.js"
+MAIN_JS = ROOT / "electron" / "main.js"
+POSTINST = ROOT / "build" / "postinst.sh"
+REQUIREMENTS = ROOT / "requirements.txt"
+PACKAGE_JSON = ROOT / "package.json"
+
+# Everything the backend imports at startup. The shell probes exactly this set
+# before it will use a runtime; the CLI shim has to probe the same one.
+REQUIRED_IMPORTS = ("pydantic_core", "uvicorn", "httpx", "fastapi")
+
+
+def test_the_runtime_rules_actually_run():
+    """electron/runtime.js's suite, executed — not read."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed; run `node --test` where it is")
+
+    result = subprocess.run([node, "--test", str(JS_TESTS)],
+                            capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "# fail 0" in result.stdout
+
+
+# ── the dependency set is an input, so it has to be exact ────────────────
+
+def requirement_lines():
+    return [line.strip() for line in REQUIREMENTS.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")]
+
+
+def test_every_production_dependency_is_pinned():
+    """A range cannot be fingerprinted and cannot be reproduced: two machines
+    "satisfying" it may hold different code, and a repair built from it is not
+    the environment the app was tested against."""
+    assert requirement_lines(), "requirements.txt lists nothing"
+    for line in requirement_lines():
+        assert re.match(r"^[A-Za-z0-9._-]+(\[[a-z0-9,-]+\])?==[0-9][0-9A-Za-z.+-]*$", line), line
+
+
+def test_the_pins_are_what_this_tree_runs():
+    """A pin nobody checks is a comment. These are the versions the suite
+    passes against, so a bump that forgets the bundled venv is caught here."""
+    import importlib.metadata as metadata
+    for line in requirement_lines():
+        name, version = line.split("==")
+        name = name.split("[")[0]
+        assert metadata.version(name) == version, f"{name} installed != pinned {version}"
+
+
+# ── the build declares what it is shipping ───────────────────────────────
+
+def test_the_build_describes_its_bundled_runtime():
+    config = json.loads(PACKAGE_JSON.read_text(encoding="utf-8"))["build"]
+    assert config["beforePack"] == "build/before-pack.js"
+    assert (ROOT / "build" / "before-pack.js").is_file()
+    # The manifest is written into .venv, which is copied wholesale, so the
+    # package carries the description with the runtime it describes.
+    bundled = [entry for entry in config["extraResources"] if entry["from"] == ".venv"]
+    assert bundled and bundled[0]["to"] == "venv"
+    assert bundled[0]["filter"] == ["**/*"]
+
+
+def test_the_hook_records_the_architecture_actually_bundled(tmp_path):
+    """Run the hook against a venv whose extensions say aarch64 while the
+    target is x64: it must record what is THERE, and say so."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+
+    venv = tmp_path / ".venv"
+    packages = venv / "lib" / "python3.14" / "site-packages" / "pydantic_core"
+    packages.mkdir(parents=True)
+    (packages / "_pydantic_core.cpython-314-aarch64-linux-gnu.so").write_bytes(b"")
+    (tmp_path / "requirements.txt").write_text("fastapi==0.141.1\n", encoding="utf-8")
+    # The hook resolves .venv and requirements.txt relative to its own
+    # directory, so it runs from a copy of build/ beside this fixture.
+    build = tmp_path / "build"
+    build.mkdir()
+    shutil.copy(ROOT / "build" / "before-pack.js", build / "before-pack.js")
+    electron = tmp_path / "electron"
+    electron.mkdir()
+    shutil.copy(RUNTIME_JS, electron / "runtime.js")
+
+    result = subprocess.run(
+        [node, "-e", "require('./build/before-pack.js').default({arch: 1})"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    manifest = json.loads((venv / "cinesort-runtime.json").read_text(encoding="utf-8"))
+    assert manifest["arch"] == "arm64"          # what is on disk
+    assert manifest["builtFor"] == "x64"        # what was being packaged
+    assert manifest["python"] == {"major": 3, "minor": 14}
+    assert "aarch64" in result.stderr + result.stdout     # and it warns
+
+
+# ── one resolver, no divergence ──────────────────────────────────────────
+
+def test_the_cli_passthrough_asks_the_shared_resolver():
+    """`--cli` used to take the packaged venv whenever that file existed."""
+    source = MAIN_JS.read_text(encoding="utf-8")
+    cli_block = source[:source.index("// ── Linux sandbox")]
+
+    assert "resolveExistingRuntime" in cli_block
+    assert 'require("./runtime.js")' in cli_block
+    # The old shortcut is gone: no hand-built path into resources/venv.
+    assert '"venv", "bin", "python3"' not in cli_block
+
+
+def test_the_packaged_cli_shim_probes_the_same_imports():
+    """The shim is generated by the packaging layer, so it cannot call
+    runtime.js — but it must make the same decision in the same order."""
+    shim = POSTINST.read_text(encoding="utf-8")
+    probe = next(line for line in shim.splitlines() if "import pydantic_core" in line)
+    for module in REQUIRED_IMPORTS:
+        assert module in probe, f"{module} is not in the shim's probe"
+
+    # The user-local runtime is tried first, for the same reason the app tries
+    # it first: it only exists when the bundled one could not be used.
+    user_venv = shim.index('$HOME/.local/share/cinesort/venv/bin/python3')
+    packaged = shim.index("/opt/CineSort/resources/venv/bin/python3", user_venv)
+    assert user_venv < packaged
+    assert "no usable Python runtime" in shim
+
+
+def test_the_shim_and_the_app_agree_on_where_a_repair_lives():
+    """Two literals that have to match, in two languages."""
+    assert '".local", "share", "cinesort", "venv"' in RUNTIME_JS.read_text(encoding="utf-8")
+    assert '$HOME/.local/share/cinesort/venv' in POSTINST.read_text(encoding="utf-8")
+
+
+def test_the_post_install_never_runs_pip_as_root():
+    """It used to rebuild the venv from the network during `dpkg --configure`.
+    The app repairs its own runtime instead, unprivileged and retryable."""
+    # Commands only: the script explains in prose why it no longer does this,
+    # and a comment is not an install.
+    commands = "\n".join(line for line in POSTINST.read_text(encoding="utf-8").splitlines()
+                          if not line.lstrip().startswith("#"))
+    assert "pip install" not in commands
+    assert "venv --clear" not in commands
+    shim = POSTINST.read_text(encoding="utf-8")
+    # The no-network symlink repair is still there — that is what the
+    # post-install can legitimately do.
+    assert "fix_venv_symlinks" in shim
+    assert "first" in shim and "launch" in shim        # and it says what will happen

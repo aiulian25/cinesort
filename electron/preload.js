@@ -28,15 +28,29 @@ contextBridge.exposeInMainWorld("electronAPI", {
         }
     },
     // One-click update download (Settings). The main process picks the right
-    // deb/rpm/AppImage for this install, verifies size + sha256, saves to
-    // ~/Downloads and reveals it. Resolves {ok, name, file, pkgType} or
-    // {ok:false, error}. Takes no arguments by design — the renderer cannot
-    // influence what is downloaded or from where.
+    // deb/rpm/AppImage for this install, requires a published size AND sha256
+    // and verifies both, and stages the file in its private updates directory.
+    // Takes no arguments by design — the renderer cannot influence what is
+    // downloaded or from where.
+    //
+    // Every update call resolves to a STRUCTURED state, so the UI never has to
+    // infer what happened from an error string:
+    //   {ok:true,  state:"downloaded",      name, file, pkgType, latest, canInstall}
+    //   {ok:false, state:"busy"|"none"|"unavailable"|"failed", error}
+    // "unavailable" is also what a release whose assets carry no checksum
+    // produces — the error says so rather than pretending none was published
+    // for this platform.
     downloadUpdate: () => ipcRenderer.invoke("update:download"),
     // Install the update downloadUpdate() verified. deb/rpm go through the
     // system package manager under polkit authorization; AppImage is replaced
-    // in place. Takes no arguments by design — the main process only installs
-    // the file it downloaded itself, re-hashed immediately before install.
+    // in place, keeping the previous executable until the new one starts.
+    // Takes no arguments by design — the main process only installs the file
+    // it downloaded itself, re-hashed immediately before install. States:
+    //   {ok:true,  state:"installed"}                     deb/rpm done
+    //   {ok:true,  state:"restart-pending", backup}       AppImage replaced
+    //   {ok:false, state:"cancelled",  retryable:true}    polkit dismissed
+    //   {ok:false, state:"failed",     retryable:true}    nothing was changed
+    //   {ok:false, state:"busy"|"none"}
     installUpdate: () => ipcRenderer.invoke("update:install"),
     // Download progress callback. Payload is {pct, transferred, total} from
     // current mains, or a bare 0-100 number from older ones — the UI handles
@@ -55,6 +69,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
     },
     // Perform the restart a pending update requires. Takes no arguments —
     // the main process decided relaunch-vs-AppImage-spawn at install time;
-    // the button only expresses consent.
+    // the button only expresses consent. States:
+    //   {ok:true,  state:"restarting"}
+    //   {ok:false, state:"restart-failed", restored, error}   old build is back
+    //   {ok:false, state:"none"}
     restartApp: () => ipcRenderer.invoke("update:restart"),
 });

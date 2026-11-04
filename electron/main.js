@@ -1,10 +1,14 @@
-const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell, Tray, clipboard } = require("electron");
-const { spawn, spawnSync, execFileSync } = require("child_process");
+const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, session, shell, Tray, clipboard } = require("electron");
+const { spawn, execFileSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
 const http = require("http");
 const net = require("net");
+const crypto = require("crypto");
+const { instanceId, isOwnBackendHealth, isTrustedUrl,
+        sandboxStatus } = require("./security.js");
+const runtime = require("./runtime.js");
 
 // ── Headless CLI passthrough ─────────────────────────────────────────────────
 // `CineSort.AppImage --cli match ~/Downloads` runs the SAME app/cli.py every
@@ -17,22 +21,32 @@ const net = require("net");
     const cliAt = process.argv.indexOf("--cli");
     if (cliAt !== -1) {
         const { spawnSync } = require("child_process");
-        const packagedVenv = path.join(process.resourcesPath || "", "venv", "bin", "python3");
-        const devVenv = path.join(__dirname, "..", ".venv", "bin", "python3");
-        const python = fs.existsSync(packagedVenv) ? packagedVenv : devVenv;
+        const { resolveExistingRuntime } = require("./runtime.js");
         const cwd = fs.existsSync(path.join(process.resourcesPath || "", "app", "app", "main.py"))
             ? path.join(process.resourcesPath, "app")
             : path.join(__dirname, "..");
 
-        if (!fs.existsSync(python)) {
+        // The SAME ordered, verified answer the window uses. It used to take
+        // the packaged venv whenever that file existed, so on a machine whose
+        // bundled runtime was the wrong architecture — exactly the machine
+        // that has a working user-local rebuild — the GUI worked and the CLI
+        // died on an import error.
+        const resolved = resolveExistingRuntime({
+            resourcesPath: process.resourcesPath || "",
+            projectRoot: path.join(__dirname, ".."),
+        });
+        if (!resolved || !resolved.python) {
             // No repair attempt: rebuilding a venv is a multi-minute side
             // effect nobody asked a one-line command for.
+            const why = resolved && resolved.problems
+                ? `\n  ${resolved.problems.join("\n  ")}\n` : " none was found.\n";
             process.stderr.write(
-                `CineSort: bundled Python not found at ${python}.\n` +
+                `CineSort: no usable Python runtime —${why}` +
                 "Launch the app once so it can repair its runtime, then retry.\n");
             process.exit(1);
         }
-        const { status } = spawnSync(python, ["-m", "app.cli", ...process.argv.slice(cliAt + 1)],
+        const { status } = spawnSync(resolved.python,
+            ["-m", "app.cli", ...process.argv.slice(cliAt + 1)],
             { cwd, stdio: "inherit" });
         process.exit(status === null ? 1 : status);
     }
@@ -41,14 +55,25 @@ const net = require("net");
 // ── Linux sandbox & Wayland fix ───────────────────────────────────────────────
 // Must be called BEFORE app.whenReady().
 // On Linux, chrome-sandbox needs to be setuid root for the renderer sandbox to
-// work. Most distributions (and deb/AppImage installs) don't configure this,
-// so the sandbox launch fails and webUtils.getPathForFile() — used by drag-and-
-// drop — returns empty paths. Disabling the OS-level sandbox here restores DnD
-// while contextIsolation + contextBridge remain in effect for JS isolation.
+// work. When it is not, the sandbox launch FAILS and webUtils.getPathForFile()
+// — used by drag-and-drop — returns empty paths, so the app has to run without
+// it. That used to be assumed rather than checked, which meant the deb and rpm
+// installs disabled a sandbox their own postinst had correctly set up. Now the
+// capability decides, and the fallback says why in the log. Force the old
+// behaviour with CINESORT_NO_SANDBOX=1 if a distribution needs it.
 //
 if (process.platform === "linux") {
-    app.commandLine.appendSwitch("no-sandbox");
-    app.commandLine.appendSwitch("disable-gpu-sandbox");
+    const sandbox = sandboxStatus({
+        execPath: process.execPath, platform: process.platform,
+        argv: process.argv, env: process.env,
+    });
+    if (sandbox.usable) {
+        console.log(`[main] Chromium sandbox: ON (${sandbox.reason})`);
+    } else {
+        console.log(`[main] Chromium sandbox: OFF (${sandbox.reason})`);
+        app.commandLine.appendSwitch("no-sandbox");
+        app.commandLine.appendSwitch("disable-gpu-sandbox");
+    }
 
     // ── Display backend: native Wayland when the session is Wayland ────────────
     // Drag-and-drop FROM a native-Wayland file manager (Nautilus, Dolphin ≥ 23,
@@ -97,6 +122,21 @@ if (process.platform === "linux") {
 }
 // ─────────────────────────────────────────────────────────────────────────────
 
+// ── One instance ─────────────────────────────────────────────────────────────
+// A second launch used to start a second backend, with a second watch loop
+// polling the same folders and a second set of writers on the same history
+// file. Nothing in the app made that visible: the user saw two windows and
+// assumed one of them was harmless. The lock is taken before anything is
+// spawned, and the second process hands its launch to the first instead.
+//
+// Placed after the --cli passthrough above on purpose: a headless
+// `cinesort --cli …` must not be refused because a window is open.
+if (!app.requestSingleInstanceLock()) {
+    console.log("[main] Another CineSort is already running — handing over to it.");
+    app.quit();
+    process.exit(0);
+}
+
 let pyProc = null;
 let mainWindow = null;
 // Preferred port, but resolved to an actually-free port at launch (see
@@ -104,6 +144,113 @@ let mainWindow = null;
 // (e.g. a not-fully-closed window or a stranded Python child) made every future
 // launch fail with "address already in use" → the app appeared to "not launch".
 let PORT = 47299;
+
+// ── Per-launch capability for this window's own backend ──────────────────────
+// The backend is an authority over the user's files, and binding to 127.0.0.1
+// only means "no other machine" — every other process and every page the user
+// visits can still reach it. This secret is generated fresh each launch, passed
+// to the Python child in its environment, and attached to requests from this
+// app's session by attachBackendToken(). It is deliberately never exposed to
+// the renderer: the page cannot read it, so a bug in the page cannot leak it.
+const BACKEND_TOKEN = crypto.randomBytes(32).toString("hex");
+const BACKEND_TOKEN_HEADER = "X-CineSort-Token";
+
+/** Headers for main-process HTTP calls to our own backend. */
+function backendHeaders(extra = {}) {
+    return { [BACKEND_TOKEN_HEADER]: BACKEND_TOKEN, ...extra };
+}
+
+/** The two places this window is allowed to be: its splash, and its backend. */
+function isOwnPage(url) {
+    return isTrustedUrl(url, { port: PORT, splashUrl: SPLASH_URL });
+}
+
+/**
+ * Refuse an IPC call that did not come from this window's own top frame.
+ *
+ * Each of these handlers is a native capability — a file picker, the OS file
+ * manager, a package install under polkit. Electron delivers them from
+ * whatever frame called, so without this an iframe, or a window that had
+ * navigated elsewhere, would have been holding the same authority as the app.
+ */
+function fromOwnPage(event) {
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    // Three independent facts, none of which rely on comparing frame objects:
+    // the call came from this window's contents, from its TOP frame (not an
+    // embedded one), and that frame is on a page we trust.
+    if (event.sender !== mainWindow.webContents) {
+        console.warn("[main] IPC refused: not this window's contents");
+        return false;
+    }
+    let frame;
+    try {
+        frame = event.senderFrame;      // throws once the frame is gone
+    } catch (err) {
+        return false;
+    }
+    if (!frame || frame.parent !== null) {
+        console.warn("[main] IPC refused: not the top frame");
+        return false;
+    }
+    if (!isOwnPage(frame.url)) {
+        console.warn(`[main] IPC refused: frame is at ${frame.url}`);
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Deny navigation away from the app, unsolicited windows, and webviews.
+ *
+ * Applied to every WebContents this process creates. A window that follows a
+ * link out of the app keeps its preload, so whatever loads next inherits the
+ * bridge to those native capabilities; a popup or a <webview> is the same
+ * problem with extra steps. The app's own "open in browser" path does not go
+ * through here — it is the shell:openExternal handler, which checks the URL.
+ */
+function lockDownNavigation(contents) {
+    contents.on("will-navigate", (event, url) => {
+        if (isOwnPage(url)) return;
+        console.warn(`[main] blocked navigation to ${url}`);
+        event.preventDefault();
+    });
+    contents.setWindowOpenHandler(({ url }) => {
+        console.warn(`[main] blocked window.open for ${url}`);
+        return { action: "deny" };
+    });
+    contents.on("will-attach-webview", (event) => {
+        console.warn("[main] blocked <webview> attachment");
+        event.preventDefault();
+    });
+    contents.on("will-frame-navigate", (event) => {
+        // Electron 30+: covers a subframe navigating, which will-navigate
+        // (top-level only) does not see.
+        if (isOwnPage(event.url)) return;
+        console.warn(`[main] blocked frame navigation to ${event.url}`);
+        event.preventDefault();
+    });
+}
+
+/**
+ * Attach the capability to every request this app's pages make to the backend.
+ *
+ * Done at the session level rather than through the preload bridge so the token
+ * never enters the renderer at all — the window authenticates because of where
+ * it runs, not because the page holds a secret. Covers the document load, fetch
+ * and XHR alike.
+ */
+function attachBackendToken() {
+    const filter = { urls: [`http://127.0.0.1:${PORT}/*`, `http://localhost:${PORT}/*`] };
+    session.defaultSession.webRequest.onBeforeSendHeaders(filter, (details, callback) => {
+        callback({ requestHeaders: { ...details.requestHeaders,
+                                     [BACKEND_TOKEN_HEADER]: BACKEND_TOKEN } });
+    });
+}
+
+// Every WebContents, including any this app has not been written to create
+// yet: a guard attached per window is one a future window can be added
+// without.
+app.on("web-contents-created", (_event, contents) => lockDownNavigation(contents));
 
 /**
  * Resolve a free TCP port on 127.0.0.1. Tries the preferred port first; if it's
@@ -139,8 +286,9 @@ function findFreePort(preferred) {
 const ALLOWED_PICKER_PROPS = new Set([
     "openFile", "openDirectory", "multiSelections", "showHiddenFiles", "createDirectory",
 ]);
-ipcMain.handle("dialog:open", async (_evt, opts = {}) => {
-    const requested = Array.isArray(opts.properties) ? opts.properties : [];
+ipcMain.handle("dialog:open", async (event, opts = {}) => {
+    if (!fromOwnPage(event)) return [];
+    const requested = Array.isArray(opts && opts.properties) ? opts.properties : [];
     let properties = requested.filter(p => ALLOWED_PICKER_PROPS.has(p));
     if (properties.length === 0) {
         // Sensible default: multi-select folders, hidden files visible.
@@ -156,7 +304,8 @@ ipcMain.handle("dialog:open", async (_evt, opts = {}) => {
 // Reveal a file/folder in the OS file manager (desktop builds only). The
 // renderer already knows the path (it scanned it), so this exposes no new
 // information; it only asks the OS to open its file manager at that location.
-ipcMain.handle("shell:showItem", (_evt, fullPath) => {
+ipcMain.handle("shell:showItem", (event, fullPath) => {
+    if (!fromOwnPage(event)) return false;
     if (typeof fullPath !== "string" || !fullPath) return false;
     shell.showItemInFolder(fullPath);
     return true;
@@ -165,40 +314,93 @@ ipcMain.handle("shell:showItem", (_evt, fullPath) => {
 // Hand a URL to the OS browser. Constrained to this instance's own backend:
 // openExternal will happily launch any protocol handler the desktop knows, so
 // a renderer bug must not be able to turn it into "run whatever I pass you".
-ipcMain.handle("shell:openExternal", (_evt, url) => {
+ipcMain.handle("shell:openExternal", (event, url) => {
+    if (!fromOwnPage(event)) return false;
     if (typeof url !== "string") return false;
     let parsed;
     try { parsed = new URL(url); } catch { return false; }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
     if (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost") return false;
     if (PORT && parsed.port && Number(parsed.port) !== Number(PORT)) return false;
-    shell.openExternal(url);
+    // The OS browser is not this app's session, so it cannot be given the
+    // header; the one URL we hand it (the history CSV) carries the capability
+    // as a parameter instead. Local, and the token only lives for this launch.
+    parsed.searchParams.set("token", BACKEND_TOKEN);
+    shell.openExternal(parsed.href);
     return true;
 });
 
 // ── Update download + install (desktop builds only) ───────────────────────────
 // One click in Settings downloads the CORRECT package for this install —
-// deb/rpm/AppImage × x64/arm64 — to ~/Downloads and verifies size + sha256.
-// A second click installs it: deb/rpm through the system package manager under
-// polkit authorization (the user approves in the OS's own dialog; apt/dnf do
-// the actual install — we never run as root ourselves), AppImage by replacing
-// the running file in place (user-owned, no privileges involved).
+// deb/rpm/AppImage × x64/arm64 — into this user's PRIVATE staging directory
+// and verifies size + sha256, both mandatory. A second click installs it:
+// deb/rpm through the system package manager under polkit authorization (the
+// user approves in the OS's own dialog; apt/dnf do the actual install — we
+// never run as root ourselves), AppImage by replacing the running file in
+// place (user-owned, no privileges involved) while keeping the old executable
+// as a backup until the new one has actually started.
 //
-// Trust model: the renderer passes NO arguments to either step. Asset
+// Trust model: the renderer passes NO arguments to any step. Asset
 // names/URLs/digests come from our own backend (/api/version → GitHub API),
-// updater.js refuses non-GitHub download hosts, and update:install acts only
-// on the file THIS process downloaded and verified (pendingUpdate) — re-hashed
-// immediately before install, so a file swapped in ~/Downloads between the two
-// clicks can never be escalated to the package manager.
-const { pickAsset, downloadAsset, verifyFile } = require("./updater");
+// updater.js refuses non-GitHub download hosts and refuses an asset the
+// release cannot describe, and update:install acts only on the file THIS
+// process downloaded and verified (pendingUpdate) — re-hashed immediately
+// before install, so a file swapped between the two clicks can never be
+// escalated to the package manager. Staging in userData rather than
+// ~/Downloads is what makes that swap hard in the first place: the directory
+// is 0700 and the staged file read-only.
+const {
+    pickAsset, downloadAsset, verifyFile, stagingDir,
+    replaceExecutable, restoreExecutable,
+    desktopExecArg, needsRestage, stageStable,
+} = require("./updater");
 
 // Set only after a fully verified download; the sole thing update:install may act on.
 let pendingUpdate = null;
 let installInFlight = false;
+// One download at a time: two clicks used to run two transfers whose
+// verification and bytes could belong to different responses.
+let downloadInFlight = false;
 // Set once an update is installed on disk and a restart would activate it.
 // update:restart (renderer's "Restart CineSort" button) consumes it — the
 // renderer never chooses HOW to restart, only WHETHER.
-let pendingRestart = null;   // { mode: "relaunch" | "spawn", target?: string, latest: string }
+let pendingRestart = null;   // { mode: "relaunch" | "spawn", target?, backup?, latest }
+
+// Where verified packages are staged, and the note that says an AppImage
+// replacement has not yet been proven to start.
+function updatesDir() {
+    return stagingDir(app.getPath("userData"));
+}
+
+function restartMarkerPath() {
+    return path.join(updatesDir(), "pending-restart.json");
+}
+
+/** Settle the previous AppImage replacement, if there was one.
+ *
+ *  Running at all is the health check: if this process IS the version the
+ *  replacement installed, the new executable starts, and the old one is no
+ *  longer worth keeping. If it is not — the new image failed to launch and
+ *  the user started the old one some other way, or the target vanished — the
+ *  backup is put back so the menu entry points at something that runs.
+ */
+function reconcileAppImageBackup() {
+    let marker;
+    try { marker = JSON.parse(fs.readFileSync(restartMarkerPath(), "utf8")); }
+    catch { return; }
+    if (!marker || !marker.target) return;
+    const healthy = marker.version === app.getVersion() && fs.existsSync(marker.target);
+    if (healthy) {
+        fs.rmSync(marker.backup || "", { force: true });
+        fs.rmSync(restartMarkerPath(), { force: true });
+        console.log("[main] Update confirmed running; removed the previous executable backup.");
+        return;
+    }
+    if (!fs.existsSync(marker.target) && restoreExecutable(marker.backup, marker.target)) {
+        fs.rmSync(restartMarkerPath(), { force: true });
+        console.warn("[main] The updated AppImage was missing; restored the previous one.");
+    }
+}
 
 // polkit's pkexec is how the user authorizes the package-manager step. Present
 // on effectively every desktop distro; when absent we fall back to the old
@@ -218,10 +420,19 @@ function detectPackageType() {
 }
 
 ipcMain.handle("update:download", async (evt) => {
+    if (!fromOwnPage(evt)) return { ok: false, error: "Request refused." };
+    if (downloadInFlight) {
+        return { ok: false, state: "busy", error: "A download is already in progress." };
+    }
+    if (installInFlight) {
+        return { ok: false, state: "busy", error: "An install is already in progress." };
+    }
+    downloadInFlight = true;
     try {
         // Ask our own backend (cached GitHub check) — never the renderer.
         const info = await new Promise((resolve, reject) => {
-            http.get(`http://127.0.0.1:${PORT}/api/version`, res => {
+            http.get(`http://127.0.0.1:${PORT}/api/version`,
+                     { headers: backendHeaders() }, res => {
                 let body = "";
                 res.on("data", d => { body += d; });
                 res.on("end", () => {
@@ -229,19 +440,30 @@ ipcMain.handle("update:download", async (evt) => {
                 });
             }).on("error", reject);
         });
-        if (!info || !info.update) return { ok: false, error: "No update available." };
+        if (!info || !info.update) return { ok: false, state: "none", error: "No update available." };
 
         const pkgType = detectPackageType();
         const arch = process.arch === "arm64" ? "arm64" : "x64";
         const asset = pickAsset(info.update.assets || [], pkgType, arch);
         if (!asset) {
-            return { ok: false, error: `Release v${info.update.latest} has no ${pkgType} package for ${arch}.` };
+            // The backend drops assets it cannot describe, so "none for this
+            // platform" and "none we could verify" are different answers.
+            const unverified = info.update.unverified_assets || 0;
+            const why = unverified
+                ? `Release v${info.update.latest} publishes no verifiable ${pkgType} package `
+                  + `for ${arch} (${unverified} asset(s) without a size and sha256 checksum). `
+                  + `Install it manually from the release page.`
+                : `Release v${info.update.latest} has no ${pkgType} package for ${arch}.`;
+            return { ok: false, state: "unavailable", error: why };
         }
 
         // basename(): asset names come from our own GitHub release via the
         // backend, but a name is still external input — never let it steer
-        // the write path out of ~/Downloads.
-        const dest = path.join(app.getPath("downloads"), path.basename(asset.name));
+        // the write path out of the staging directory.
+        const dest = path.join(updatesDir(), path.basename(asset.name));
+        // A previous attempt's verified file is read-only; replace it rather
+        // than failing on it.
+        fs.rmSync(dest, { force: true });
         await downloadAsset(asset.url, dest, {
             expectedSize: asset.size,
             digest: asset.digest,
@@ -250,10 +472,6 @@ ipcMain.handle("update:download", async (evt) => {
             onProgress: (pct, transferred, total) =>
                 evt.sender.send("update:download-progress", { pct, transferred, total }),
         });
-
-        // AppImages must be executable; the app's own first-launch staging
-        // (installDesktopEntry) takes over from there.
-        if (pkgType === "appimage") fs.chmodSync(dest, 0o755);
 
         pendingUpdate = {
             file: dest,
@@ -269,19 +487,27 @@ ipcMain.handle("update:download", async (evt) => {
         // the verified file so the manual flow still works.
         const canInstall = pkgType === "appimage" || hasPkexec();
         if (!canInstall) shell.showItemInFolder(dest);
-        return { ok: true, name: asset.name, file: dest, pkgType, latest: info.update.latest, canInstall };
+        return { ok: true, state: "downloaded", name: asset.name, file: dest, pkgType,
+                 latest: info.update.latest, canInstall };
     } catch (err) {
         console.error("[main] update download failed:", err.message);
-        return { ok: false, error: err.message };
+        return { ok: false, state: "failed", error: err.message };
+    } finally {
+        downloadInFlight = false;
     }
 });
 
 // ── Update install ────────────────────────────────────────────────────────────
 // Second click of the Settings button. Takes no renderer arguments by design
 // (see trust model above).
-ipcMain.handle("update:install", async () => {
-    if (installInFlight) return { ok: false, error: "An install is already in progress." };
-    if (!pendingUpdate) return { ok: false, error: "No verified update download to install. Download the update first." };
+ipcMain.handle("update:install", async (event) => {
+    if (!fromOwnPage(event)) return { ok: false, error: "Request refused." };
+    if (installInFlight) return { ok: false, state: "busy", error: "An install is already in progress." };
+    if (downloadInFlight) return { ok: false, state: "busy", error: "A download is still in progress." };
+    if (!pendingUpdate) {
+        return { ok: false, state: "none",
+                 error: "No verified update download to install. Download the update first." };
+    }
     installInFlight = true;
     const { file, name, pkgType, latest, size, digest } = pendingUpdate;
     try {
@@ -290,27 +516,36 @@ ipcMain.handle("update:install", async () => {
 
         if (pkgType === "appimage") {
             // Replace the file this install actually runs from ($APPIMAGE).
-            // Copy-then-rename is atomic, so the menu entry never points at a
-            // half-written image; the new version's first launch re-stages
-            // ~/.local/bin and the desktop entry by itself. Unpackaged
-            // fallback (no $APPIMAGE): just start the downloaded file.
+            // replaceExecutable stages beside the target under an exclusive
+            // random name and commits with a rename, so the menu entry never
+            // points at a half-written image and no predictable `.new` path
+            // can be squatted; the old executable is MOVED aside, not
+            // overwritten, so until the new one starts it is still there.
+            // The new version's first launch re-stages ~/.local/bin and the
+            // desktop entry, and settles the backup (reconcileAppImageBackup).
+            // Unpackaged fallback (no $APPIMAGE): just start the staged file.
             const target = process.env.APPIMAGE || file;
+            let backup = null;
             if (target !== file) {
-                const staged = target + ".new";
-                fs.copyFileSync(file, staged);
-                fs.chmodSync(staged, 0o755);
-                fs.renameSync(staged, target);
+                backup = replaceExecutable(file, target);
+                try {
+                    fs.writeFileSync(restartMarkerPath(),
+                        JSON.stringify({ version: latest, target, backup }), { mode: 0o600 });
+                } catch (err) {
+                    console.warn("[main] Could not record the update backup note:", err.message);
+                }
             }
             pendingUpdate = null;
             // The renderer shows the themed "Start CineSort vX" prompt —
             // no native dialog (looked like an OS message, and "Restart now"
             // read like a system reboot).
-            pendingRestart = { mode: "spawn", target, latest };
+            pendingRestart = { mode: "spawn", target, backup, latest };
             if (mainWindow) {
                 mainWindow.webContents.send("update:restart-pending",
                     { latest, running: app.getVersion(), mode: "spawn" });
             }
-            return { ok: true, installed: true, pkgType, latest, restartPending: true };
+            return { ok: true, state: "restart-pending", installed: true, pkgType, latest,
+                     restartPending: true, backup };
         }
 
         // deb/rpm: the distro's own package manager does the install, under
@@ -340,24 +575,32 @@ ipcMain.handle("update:install", async () => {
 
         // pkexec: 126 = user dismissed the auth dialog, 127 = not authorized.
         if (res.code === 126 || res.code === 127) {
-            return { ok: false, cancelled: true, name, pkgType,
+            // pendingUpdate is deliberately kept: the verified file is still
+            // there and the user may simply authorize the next attempt.
+            return { ok: false, state: "cancelled", cancelled: true, retryable: true,
+                     name, pkgType,
                      error: "Authorization was not granted — nothing was installed." };
         }
         if (res.code !== 0) {
-            // Hand the user the verified file for a manual install.
+            // The package manager refused or broke. Nothing about this app has
+            // changed, the verified file is still staged and still install-
+            // able, and the user gets it revealed for a manual install — no
+            // restart is implied, because nothing was replaced.
             shell.showItemInFolder(file);
             const tail = res.err.split("\n").filter(Boolean).pop() || `exit ${res.code}`;
-            return { ok: false, name, file, pkgType, error: `${cmd[0]} failed: ${tail}` };
+            return { ok: false, state: "failed", retryable: true, name, file, pkgType,
+                     error: `${cmd[0]} failed: ${tail}. The verified package is still at `
+                            + `${file} — nothing was changed, so the running version is intact.` };
         }
 
         pendingUpdate = null;
         // The focus/interval watcher would notice within a minute; fire the
         // familiar "Restart to finish" prompt right away instead.
         setImmediate(checkInstalledVersionChanged);
-        return { ok: true, installed: true, pkgType, latest };
+        return { ok: true, state: "installed", installed: true, pkgType, latest };
     } catch (err) {
         console.error("[main] update install failed:", err.message);
-        return { ok: false, error: err.message, name, pkgType };
+        return { ok: false, state: "failed", retryable: true, error: err.message, name, pkgType };
     } finally {
         installInFlight = false;
     }
@@ -368,8 +611,9 @@ ipcMain.handle("update:install", async () => {
 // "Restart CineSort" button only expresses consent — what actually happens
 // (app.relaunch vs spawning the replaced AppImage) was decided when the
 // install landed.
-ipcMain.handle("update:restart", () => {
-    if (!pendingRestart) return { ok: false, error: "No update awaiting a restart." };
+ipcMain.handle("update:restart", (event) => {
+    if (!fromOwnPage(event)) return { ok: false, error: "Request refused." };
+    if (!pendingRestart) return { ok: false, state: "none", error: "No update awaiting a restart." };
     if (pendingRestart.mode === "spawn") {
         // Extract-and-run only where FUSE2 is unavailable (same policy as the
         // .desktop entry). Drop an inherited flag so a FUSE-capable system
@@ -378,16 +622,37 @@ ipcMain.handle("update:restart", () => {
         const env = { ...process.env };
         if (hasFuse2()) delete env.APPIMAGE_EXTRACT_AND_RUN;
         else env.APPIMAGE_EXTRACT_AND_RUN = "1";
-        spawn(pendingRestart.target, [], {
-            detached: true,
-            stdio: "ignore",
-            env,
-        }).unref();
+        try {
+            const child = spawn(pendingRestart.target, [], {
+                detached: true,
+                stdio: "ignore",
+                env,
+            });
+            child.unref();
+        } catch (err) {
+            // The replacement cannot even be launched. Put the old executable
+            // back and stay running: quitting here would leave the user with
+            // a menu entry that starts nothing.
+            const restored = restoreExecutable(pendingRestart.backup, pendingRestart.target);
+            if (restored) fs.rmSync(restartMarkerPath(), { force: true });
+            console.error("[main] Updated AppImage would not start:", err.message);
+            return {
+                ok: false,
+                state: "restart-failed",
+                restored,
+                error: restored
+                    ? `The updated CineSort would not start (${err.message}). The previous `
+                      + `version has been put back and is still running.`
+                    : `The updated CineSort would not start (${err.message}), and the previous `
+                      + `version could not be restored. Download the AppImage again from the `
+                      + `release page.`,
+            };
+        }
     } else {
         app.relaunch();   // re-executes /opt/CineSort/cinesort — now the new build
     }
     app.quit();
-    return { ok: true };
+    return { ok: true, state: "restarting" };
 });
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -411,127 +676,29 @@ function getIconPath() {
 }
 
 // ── Python version constants ──────────────────────────────────────────────────
-const PYTHON_MIN_MINOR = 9;   // require Python >= 3.9
-const PYTHON_SEARCH_PREFIXES = ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"];
+// ── Python runtime resolution ─────────────────────────────────────────────────
+// The decisions live in electron/runtime.js (plain Node, unit-tested): which
+// architecture a venv is for, whether it can import what the server needs,
+// whether a cached health answer still applies, and how a repair is built and
+// promoted. What stays here is the Electron part: where state lives, what the
+// user is told, and when to give up.
 
-// ── Python discovery helpers ──────────────────────────────────────────────────
-
-/**
- * Read the Python minor version the bundled venv was built for.
- * Inspects the venv/lib/pythonX.Y directory name.
- * Returns e.g. { major: 3, minor: 12 } or null.
- */
-function readVenvPythonVersion(venvDir) {
-    const libDir = path.join(venvDir, "lib");
-    try {
-        for (const entry of fs.readdirSync(libDir)) {
-            const m = entry.match(/^python(\d+)\.(\d+)$/);
-            if (m) return { major: parseInt(m[1]), minor: parseInt(m[2]) };
-        }
-    } catch {}
-    return null;
+/** Where the health marker goes. resources/ is root-owned on deb/rpm and
+ *  read-only inside an AppImage mount, so it cannot live beside the venv. */
+function runtimeStateDir() {
+    return app.getPath("userData");
 }
 
-/**
- * Find a system Python binary.
- * @param {number|null} preferMinor - Prefer this minor version (exact match).
- * Returns { path, major, minor } or null.
- */
-function probeSystemPython(preferMinor = null) {
-    // Try exact match first
-    if (preferMinor !== null) {
-        for (const pre of PYTHON_SEARCH_PREFIXES) {
-            const p = path.join(pre, `python3.${preferMinor}`);
-            if (fs.existsSync(p)) return { path: p, major: 3, minor: preferMinor };
-        }
-    }
-    // Try any compatible version, newest first
-    for (let minor = 20; minor >= PYTHON_MIN_MINOR; minor--) {
-        for (const pre of PYTHON_SEARCH_PREFIXES) {
-            const p = path.join(pre, `python3.${minor}`);
-            if (fs.existsSync(p)) return { path: p, major: 3, minor };
-        }
-    }
-    return null;
+function requirementsFile() {
+    return path.join(process.resourcesPath || "", "requirements.txt");
 }
 
-/**
- * Repair the broken symlinks inside the bundled venv and rewrite pyvenv.cfg
- * to point to `sysPyPath`.  Only call when the discovered system Python version
- * exactly matches the venv's built-for version.
- */
-function fixVenvSymlinks(venvDir, venvVer, sysPyPath) {
-    const binDir = path.join(venvDir, "bin");
-    const venvPy = path.join(binDir, "python3");
-    const venvPyVer = path.join(binDir, `python${venvVer.major}.${venvVer.minor}`);
-
-    try {
-        // Atomic replace: write to .tmp then rename
-        for (const link of [venvPy, venvPyVer]) {
-            const tmp = link + ".tmp";
-            if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-            fs.symlinkSync(sysPyPath, tmp);
-            fs.renameSync(tmp, link);
-        }
-
-        // Also patch pyvenv.cfg so `python3 -m venv --upgrade` works later
-        const cfgPath = path.join(venvDir, "pyvenv.cfg");
-        if (fs.existsSync(cfgPath)) {
-            let cfg = fs.readFileSync(cfgPath, "utf8");
-            cfg = cfg.replace(/^home\s*=.*$/m, `home = ${path.dirname(sysPyPath)}`);
-            fs.writeFileSync(cfgPath, cfg);
-        }
-
-        console.log(`[main] Repaired venv symlinks → ${sysPyPath}`);
-        return true;
-    } catch (e) {
-        console.warn("[main] Could not repair venv symlinks:", e.message);
-        return false;
-    }
-}
-
-/**
- * Run a command and return stdout.  Rejects on non-zero exit.
- */
-function runCmd(cmd, args) {
-    return new Promise((resolve, reject) => {
-        const chunks = [];
-        const errChunks = [];
-        const proc = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
-        proc.stdout.on("data", d => chunks.push(d));
-        proc.stderr.on("data", d => errChunks.push(d));
-        proc.on("exit", code => {
-            if (code === 0) resolve(Buffer.concat(chunks).toString());
-            else reject(new Error(`${path.basename(cmd)} exited ${code}: ${Buffer.concat(errChunks).toString().trim()}`));
-        });
-    });
-}
-
-/**
- * Debian, Ubuntu and friends ship `ensurepip` in a separate package
- * (python3-venv), so `python3 -m venv` there produces a venv with no pip and
- * the install step fails with an error that looks like a network problem.
- * The .deb declares python3-venv, but users on other distros (or installing
- * the AppImage) can still hit it, so check before we try.
- */
-function pythonHasEnsurepip(pyPath) {
-    try {
-        return spawnSync(pyPath, ["-c", "import ensurepip"], { timeout: 10000 }).status === 0;
-    } catch {
-        return false;
-    }
-}
-
-/** The package to install, named for whatever package manager this host has. */
-function venvPackageHint() {
-    const managers = [
-        ["/usr/bin/apt-get", "sudo apt install python3-venv"],
-        ["/usr/bin/dnf",     "sudo dnf install python3-pip"],
-        ["/usr/bin/zypper",  "sudo zypper install python3-pip"],
-        ["/usr/bin/pacman",  "sudo pacman -S python-pip"],
-    ];
-    const found = managers.find(([bin]) => fs.existsSync(bin));
-    return found ? found[1] : "install your distribution's python3-venv (or python3-pip) package";
+function runtimeContext() {
+    return {
+        appVersion: app.getVersion(),
+        requirements: runtime.readRequirementsFingerprint(requirementsFile()),
+        stateDir: runtimeStateDir(),
+    };
 }
 
 // Set when venv creation is impossible rather than merely failing, so the
@@ -539,120 +706,44 @@ function venvPackageHint() {
 let venvBlockedReason = null;
 
 /**
- * Create (or verify) a user-local venv at ~/.local/share/cinesort/venv
- * using `sysPyPath` and install from the bundled requirements.txt.
- * Returns the path to the venv's python3, or null on failure.
+ * Build the user-local runtime, or null with `venvBlockedReason` set.
+ *
+ * Unlike the old ensureUserVenv this never accepts an existing directory on
+ * the strength of its interpreter symlink (the caller has already asked
+ * runtime.runtimeHealth about it), never clears a working environment before
+ * a replacement exists, and never leaves a half-installed one behind.
  */
-async function ensureUserVenv(sysPyPath) {
-    const userVenvDir = path.join(os.homedir(), ".local", "share", "cinesort", "venv");
-    const userPython  = path.join(userVenvDir, "bin", "python3");
-
-    // Check if an existing user venv is still healthy
-    if (fs.existsSync(userPython)) {
-        try {
-            const real = fs.realpathSync(userPython);
-            if (fs.existsSync(real)) {
-                console.log(`[main] User venv OK: ${real}`);
-                return userPython;
-            }
-        } catch {}
-        console.warn("[main] User venv is stale, rebuilding...");
-    }
-
-    const reqFile = path.join(process.resourcesPath, "requirements.txt");
-    if (!fs.existsSync(reqFile)) {
-        console.error("[main] requirements.txt not found in resources — cannot build user venv");
-        return null;
-    }
-
-    if (!pythonHasEnsurepip(sysPyPath)) {
-        venvBlockedReason =
-            `${sysPyPath} cannot create virtual environments: the "ensurepip" module ` +
-            `is missing, which on Debian, Ubuntu and derivatives means the python3-venv ` +
-            `package is not installed.\n\nInstall it and relaunch CineSort:\n  ${venvPackageHint()}`;
-        console.error(`[main] ${venvBlockedReason}`);
-        return null;
-    }
-
+async function buildUserRuntime(sysPyPath) {
     try {
-        console.log(`[main] Building user venv at ${userVenvDir} with ${sysPyPath}…`);
-        fs.mkdirSync(path.dirname(userVenvDir), { recursive: true });
-        await runCmd(sysPyPath, ["-m", "venv", "--clear", userVenvDir]);
-        const pip = path.join(userVenvDir, "bin", "pip");
-        await runCmd(pip, ["install", "--quiet", "-r", reqFile]);
-        console.log("[main] User venv ready.");
-        return userPython;
-    } catch (e) {
-        console.error("[main] Failed to build user venv:", e.message);
-        return null;
-    }
-}
-
-/**
- * Verify a venv python can actually run the app: the interpreter executes AND
- * the compiled C extensions import. Catches two arm64 failure modes the plain
- * symlink check misses: (a) an x64 python binary on an arm64 host (ENOEXEC),
- * and (b) a WORKING system-python symlink whose venv still carries the build
- * machine's x86_64 .so files (pydantic-core etc. → ImportError). Without this
- * probe both the fast path and the symlink repair "succeed" on arm64 and the
- * server then dies at startup — spinner, timeout, no window.
- */
-function probeVenv(pythonPath) {
-    try {
-        execFileSync(pythonPath, ["-c", "import pydantic_core, uvicorn, httpx"], {
-            stdio: "ignore",
-            timeout: 15000,
+        const python = await runtime.buildRuntime({
+            systemPython: sysPyPath,
+            targetDir: runtime.userVenvDir(),
+            requirementsFile: requirementsFile(),
+            onProgress: step => console.log(`[main] User runtime: ${step}…`),
         });
-        return true;
+        console.log("[main] User runtime ready.");
+        return python;
     } catch (e) {
-        console.warn(`[main] venv probe failed for ${pythonPath}: ${e.message}`);
-        return false;
+        console.error("[main] Failed to build the user runtime:", e.message);
+        venvBlockedReason = /ensurepip/.test(e.message)
+            ? `${e.message}\n\nInstall it and relaunch CineSort:\n  ${runtime.venvPackageHint()}`
+            : null;
+        return null;
     }
-}
-
-/**
- * probeVenv, but cached across launches. The probe spawns Python and imports
- * the heavy C extensions — ~0.2 s on a warm NVMe, seconds on a cold HDD — and
- * uvicorn is about to pay the exact same import cost again, so re-proving a
- * venv that already passed is pure startup tax. Cache the success keyed by
- * the resolved interpreter (path + mtime) and the app version (the bundled
- * venv only ever changes with the app). Stored in userData because
- * resources/ is root-owned on deb/rpm and read-only inside an AppImage mount.
- */
-function probeVenvCached(pythonPath) {
-    let identity;
-    try {
-        const real = fs.realpathSync(pythonPath);
-        identity = { real, mtimeMs: fs.statSync(real).mtimeMs, appVersion: app.getVersion() };
-    } catch {
-        return false;
-    }
-    const marker = path.join(app.getPath("userData"), "venv-probe-ok.json");
-    try {
-        const cached = JSON.parse(fs.readFileSync(marker, "utf8"));
-        if (cached.real === identity.real &&
-            cached.mtimeMs === identity.mtimeMs &&
-            cached.appVersion === identity.appVersion) return true;
-    } catch {}
-    if (!probeVenv(pythonPath)) return false;
-    try {
-        fs.mkdirSync(path.dirname(marker), { recursive: true });
-        fs.writeFileSync(marker, JSON.stringify(identity));
-    } catch {}
-    return true;
 }
 
 /**
  * Locate or repair the Python interpreter to use.
  *
  * Strategy (in order):
- *   1. Bundled venv symlink valid AND probe passes → use it (fast path).
- *   2. Broken/unprobeable + system has EXACT same minor version
+ *   1. Any runtime that is verifiably healthy — a user-local rebuild first,
+ *      because it only exists when the bundled one could not be used.
+ *   2. Bundled venv unusable + system has the EXACT same minor version
  *      → repair symlinks (no network, instant), re-probe.
  *   3. Still unusable (different version, or foreign-arch .so files)
- *      → build a user venv in ~/.local/share/cinesort/venv (one-time pip
+ *      → build a user runtime in ~/.local/share/cinesort/venv (one-time pip
  *        install — needs network; this is the normal first launch on arm64).
- *   4. Dev mode → use .venv in project root.
+ *   4. Dev mode → use .venv in the project root.
  *
  * Returns { python: string, firstRun: boolean }
  */
@@ -665,23 +756,28 @@ async function findOrCreatePython() {
         return { python: path.join(__dirname, "..", ".venv", "bin", "python3"), firstRun: false };
     }
 
-    const venvPython = path.join(venvDir, "bin", "python3");
+    const context = runtimeContext();
 
-    // ── Fast path: bundled venv symlink is valid AND actually runs ────────────
-    // (probe cached across launches — see probeVenvCached)
-    try {
-        const real = fs.realpathSync(venvPython);
-        if (fs.existsSync(real) && probeVenvCached(venvPython)) {
-            console.log(`[main] Bundled venv OK: ${real}`);
-            return { python: venvPython, firstRun: false };
-        }
-    } catch {}
+    // ── Fast path: any runtime that actually works ───────────────────────────
+    // Health is cached per interpreter + app version + requirements
+    // fingerprint, so this costs one stat on a normal launch and re-proves
+    // itself after an upgrade or a dependency change.
+    const existing = runtime.resolveExistingRuntime({
+        resourcesPath: process.resourcesPath,
+        projectRoot: path.join(__dirname, ".."),
+        ...context,
+    });
+    if (existing && existing.python) {
+        console.log(`[main] Python runtime: ${existing.source} (${existing.health.reason})`);
+        return { python: existing.python, firstRun: false };
+    }
+    if (existing && existing.problems) {
+        console.warn(`[main] No usable runtime yet — ${existing.problems.join("; ")}`);
+    }
 
-    console.warn("[main] Bundled venv is broken or wrong-arch — attempting repair…");
-
-    const venvVer = readVenvPythonVersion(venvDir);
+    const venvVer = runtime.readVenvPythonVersion(venvDir);
     const preferMinor = venvVer ? venvVer.minor : null;
-    const sysPy = probeSystemPython(preferMinor);
+    const sysPy = runtime.probeSystemPython(preferMinor);
 
     if (!sysPy) {
         await dialog.showMessageBox({
@@ -701,13 +797,24 @@ async function findOrCreatePython() {
     }
 
     // ── Repair path: system Python matches the venv's built-for version ───────
-    // Re-probe after the repair: on arm64 the symlink fix "succeeds" but the
-    // bundled x86_64 .so files still can't import — fall through to user venv.
-    if (venvVer && sysPy.minor === venvVer.minor) {
-        if (fixVenvSymlinks(venvDir, venvVer, sysPy.path) && probeVenv(venvPython)) {
-            return { python: venvPython, firstRun: false };
+    // Only attempted when the bundled runtime is for THIS architecture: a
+    // symlink repair cannot make x86_64 extensions import on arm64, and
+    // trying it there only rewrote files inside a package for nothing.
+    const bundledArchProblem = runtime.architectureProblem(venvDir, process.arch);
+    if (bundledArchProblem) {
+        console.warn(`[main] Bundled runtime is unusable here (${bundledArchProblem}) — `
+                     + `rebuilding instead of repairing.`);
+    } else if (venvVer && sysPy.minor === venvVer.minor) {
+        const bundledPython = runtime.venvPython(venvDir);
+        if (runtime.fixVenvSymlinks(venvDir, venvVer, sysPy.path)) {
+            console.log(`[main] Repaired venv symlinks → ${sysPy.path}`);
+            // Re-probe, uncached: the repair just changed the interpreter the
+            // health answer would be about.
+            if (runtime.runtimeHealth(venvDir, { ...context, stateDir: null }).ok) {
+                return { python: bundledPython, firstRun: false };
+            }
         }
-        // repair failed or venv still unusable (foreign arch) — user venv below
+        // repair failed or the runtime is still unusable — rebuild below
     }
 
     // ── Rebuild path: different version → create user venv ───────────────────
@@ -721,20 +828,18 @@ async function findOrCreatePython() {
         );
     }
 
-    const userPython = await ensureUserVenv(sysPy.path);
+    const userPython = await buildUserRuntime(sysPy.path);
     if (!userPython) {
-        // Install from the bundled requirements.txt, never bare package names:
-        // unpinned, pip can resolve pydantic 1.x next to a FastAPI that needs
-        // pydantic 2 ("cannot import name 'TypeAdapter'").
-        const reqFile = path.join(process.resourcesPath, "requirements.txt");
+        const reqFile = requirementsFile();
         const detail = venvBlockedReason ||
             `Python ${sysPy.minor} was found at ${sysPy.path} but installing ` +
             "the required packages failed.\n\n" +
-            "Check your internet connection and try relaunching CineSort.\n" +
+            "Check your internet connection and try relaunching CineSort — the " +
+            "next launch retries this from scratch; nothing half-installed is " +
+            "kept.\n" +
             "If the problem persists, run:\n" +
-            `  rm -rf ~/.local/share/cinesort/venv\n` +
-            `  python3 -m venv ~/.local/share/cinesort/venv\n` +
-            `  ~/.local/share/cinesort/venv/bin/pip install --resume-retries 10 -r ${reqFile}`;
+            `  python3 -m venv ${runtime.userVenvDir()}\n` +
+            `  ${path.join(runtime.userVenvDir(), "bin", "pip")} install --resume-retries 10 -r ${reqFile}`;
         await dialog.showMessageBox({
             type: "error",
             title: "Setup failed",
@@ -873,7 +978,8 @@ function startPython(python) {
     // them available to the Python process from the very first request.
     // Keys already present in process.env (e.g. from systemd or a wrapper
     // script) are never overwritten — they always take priority.
-    const childEnv = { ...process.env };
+    // The backend requires this on every /api request; see attachBackendToken.
+    const childEnv = { ...process.env, CINESORT_TOKEN: BACKEND_TOKEN };
     try {
         const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
         const keysFile  = path.join(xdgConfig, "cinesort", "keys.env");
@@ -913,19 +1019,47 @@ function startPython(python) {
     });
 }
 
+/**
+ * Resolve once OUR backend is serving on PORT — not merely once something is.
+ *
+ * The old check resolved on any HTTP response at all, a 404 from a stranger
+ * included, and the window then loaded that stranger's page as the
+ * application origin. findFreePort makes that reachable rather than
+ * theoretical: it closes its socket before uvicorn binds, so anything local
+ * can take the port in the gap. So the response has to be a 200 AND carry the
+ * instance digest only a process holding this launch's token can compute.
+ */
 function waitForServer(timeout = 20000) {
+    const expected = instanceId(BACKEND_TOKEN);
     return new Promise((resolve, reject) => {
         const start = Date.now();
+        const retryOr = (reason) => {
+            if (Date.now() - start > timeout) {
+                reject(new Error(`Python server did not start in time (${reason})`));
+            } else {
+                setTimeout(check, 100);
+            }
+        };
         const check = () => {
-            http.get(`http://127.0.0.1:${PORT}/`, (res) => {
-                resolve();
-            }).on("error", () => {
-                if (Date.now() - start > timeout) {
-                    reject(new Error("Python server did not start in time"));
-                } else {
-                    setTimeout(check, 100);
-                }
-            });
+            const request = http.get(
+                { host: "127.0.0.1", port: PORT, path: "/api/health",
+                  headers: backendHeaders() },
+                (res) => {
+                    let body = "";
+                    res.setEncoding("utf8");
+                    res.on("data", chunk => { body += chunk.slice(0, 512); });
+                    res.on("end", () => {
+                        if (isOwnBackendHealth(res.statusCode, body, expected)) {
+                            return resolve();
+                        }
+                        // Either not up yet, or something else owns this port.
+                        // Never treat the second case as the app: the window
+                        // would load that server's pages as our own origin.
+                        retryOr(`unexpected health response (HTTP ${res.statusCode})`);
+                    });
+                });
+            request.setTimeout(5000, () => request.destroy(new Error("health timeout")));
+            request.on("error", () => retryOr("not listening yet"));
         };
         check();
     });
@@ -996,16 +1130,17 @@ function installDesktopEntry() {
         const runningPath = process.env.APPIMAGE || process.execPath;
         const binDir = path.join(homeDir, ".local", "bin");
         const stablePath = path.join(binDir, "CineSort.AppImage");
+        // Which VERSION that copy holds. The old check compared byte size, so
+        // an update that happened to be the same size left the menu entry
+        // launching the previous build — with no way to tell from the outside.
+        const stableMarker = `${stablePath}.version`;
         let appImagePath = runningPath;
         try {
             if (runningPath !== stablePath) {
                 fs.mkdirSync(binDir, { recursive: true });
-                const cur = fs.statSync(runningPath);
-                const have = fs.existsSync(stablePath) ? fs.statSync(stablePath) : null;
-                if (!have || have.size !== cur.size) {
-                    fs.copyFileSync(runningPath, stablePath);
-                    fs.chmodSync(stablePath, 0o755);
-                    console.log(`[main] Staged AppImage to stable path: ${stablePath}`);
+                if (needsRestage(stablePath, stableMarker, app.getVersion())) {
+                    stageStable(runningPath, stablePath, stableMarker, app.getVersion());
+                    console.log(`[main] Staged AppImage v${app.getVersion()} to stable path: ${stablePath}`);
                 }
                 appImagePath = stablePath;
             }
@@ -1052,7 +1187,9 @@ function installDesktopEntry() {
             "Type=Application",
             "Name=CineSort",
             "Comment=Professional media file organizer",
-            `Exec=${execPrefix}${appImagePath} --no-sandbox %U`,
+            // Quoted: an AppImage under "~/My Apps" used to produce an entry
+            // whose command was the text before the first space.
+            `Exec=${execPrefix}${desktopExecArg(appImagePath)} --no-sandbox %U`,
             "Icon=cinesort",
             "Categories=AudioVideo;Video;Utility;",
             "Terminal=false",
@@ -1110,6 +1247,15 @@ app.whenReady().then(async () => {
         webPreferences: {
             nodeIntegration: false,
             contextIsolation: true,
+            // Explicit, though it is also Electron's default: the renderer is
+            // the thing that parses filenames and provider metadata, so it is
+            // the process that should not be able to reach the system
+            // directly. Whether the OS-level sandbox can actually be used is
+            // decided at startup — see sandboxStatus().
+            sandbox: true,
+            // The page has no business loading anything over http from
+            // elsewhere, and nothing it loads is off-origin by design.
+            webSecurity: true,
             preload: path.join(__dirname, "preload.js"),
         },
     });
@@ -1138,6 +1284,10 @@ app.whenReady().then(async () => {
     // 47299 can never block this launch.
     PORT = await findFreePort(47299);
     console.log(`[main] Using port ${PORT}`);
+
+    // Before anything loads that URL: the backend will refuse every /api
+    // request that does not carry this launch's capability.
+    attachBackendToken();
 
     // Resolve Python — repairs broken venv symlinks or builds a user venv as
     // needed.  Must complete before startPython() is called.
@@ -1194,6 +1344,12 @@ app.whenReady().then(async () => {
     // Synchronous fs work — on first launch it copies the whole AppImage — so
     // it runs deliberately AFTER the UI is up, off the perceived-startup path.
     installDesktopEntry();
+
+    // Running IS the health check for the last AppImage replacement: this
+    // process either is the new version (drop the backup) or is not and the
+    // new executable is gone (put the backup back).
+    try { reconcileAppImageBackup(); }
+    catch (err) { console.warn("[main] Could not settle the update backup:", err.message); }
 });
 
 // ── Tray mode ────────────────────────────────────────────────────────────────
@@ -1250,8 +1406,8 @@ function postBackend(pathname, body) {
         const payload = JSON.stringify(body);
         const req = http.request(
             { host: "127.0.0.1", port: PORT, path: pathname, method: "POST",
-              headers: { "Content-Type": "application/json",
-                         "Content-Length": Buffer.byteLength(payload) } },
+              headers: backendHeaders({ "Content-Type": "application/json",
+                                        "Content-Length": Buffer.byteLength(payload) }) },
             res => { res.resume(); resolve(res.statusCode === 200); });
         req.on("error", () => resolve(false));
         req.write(payload);
@@ -1261,7 +1417,8 @@ function postBackend(pathname, body) {
 
 function getBackend(pathname) {
     return new Promise(resolve => {
-        http.get({ host: "127.0.0.1", port: PORT, path: pathname }, res => {
+        http.get({ host: "127.0.0.1", port: PORT, path: pathname,
+                   headers: backendHeaders() }, res => {
             let data = "";
             res.on("data", c => { data += c; });
             res.on("end", () => { try { resolve(JSON.parse(data)); } catch { resolve(null); } });
@@ -1303,9 +1460,18 @@ function setTrayEnabled(enabled) {
 // The renderer's Settings save mirrors the value here so the change is live
 // without a restart. A boolean is the entire payload — nothing to validate
 // beyond its shape.
-ipcMain.handle("tray:set", (_evt, enabled) => {
+ipcMain.handle("tray:set", (event, enabled) => {
+    if (!fromOwnPage(event)) return false;
     setTrayEnabled(!!enabled);
     return trayEnabled;
+});
+
+app.on("second-instance", () => {
+    // Whatever the user double-clicked, what they wanted was this window.
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (!mainWindow.isVisible()) mainWindow.show();
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
 });
 
 app.on("window-all-closed", () => {
@@ -1319,9 +1485,31 @@ app.on("window-all-closed", () => {
     app.quit();
 });
 
-app.on("before-quit", () => {
+// How long the backend gets to finish what it was doing. SIGTERM starts
+// uvicorn's graceful shutdown, which is where CineSort stops admitting work,
+// waits for the job in flight and closes its provider connections. Quitting
+// out from under that turns a finishing batch into an interrupted one.
+const BACKEND_STOP_TIMEOUT_MS = 12_000;
+let stoppingBackend = false;
+
+app.on("before-quit", (event) => {
     quitting = true;
-    if (pyProc) {
-        pyProc.kill("SIGTERM");
-    }
+    if (!pyProc) return;
+    if (stoppingBackend) return;        // second pass: let the quit through
+    stoppingBackend = true;
+    event.preventDefault();
+
+    const child = pyProc;
+    const finish = () => {
+        clearTimeout(deadline);
+        app.quit();                     // now unopposed
+    };
+    const deadline = setTimeout(() => {
+        console.warn("[main] backend did not stop in time; killing it");
+        try { child.kill("SIGKILL"); } catch (err) { /* already gone */ }
+        finish();
+    }, BACKEND_STOP_TIMEOUT_MS);
+
+    child.once("exit", finish);
+    child.kill("SIGTERM");
 });

@@ -14,6 +14,7 @@ repository: their terms require each application to register its own key, and
 their example key is documented as expiring within days.
 """
 
+import json
 import os
 import shutil
 import stat
@@ -339,3 +340,34 @@ def test_the_key_is_never_echoed_back(client, monkeypatch):
 
     assert all(secret not in body for body in bodies)
     assert client.get("/api/settings").json()["acoustid_key_set"] is True
+
+
+# ── the container ships the local half (FEAT-011) ────────────────────────
+
+def test_the_image_does_not_install_fpcalc():
+    """Measured and refused: 204 MB (284 -> 488), GPL-2+ binaries in an
+    otherwise MIT image, and 85 more HIGH/CRITICAL CVEs with no fix upstream
+    (49 -> 134) in media-codec parsers — all paid by every user for a feature
+    that is off by default. Guards the apt line, not the comment above it,
+    because the comment is not what builds the image. See
+    docs/PROVENANCE.md."""
+    dockerfile = (Path(__file__).resolve().parent.parent / "Dockerfile").read_text()
+    installs = dockerfile.split("apt-get install", 1)[1].split("rm -rf", 1)[0]
+
+    assert "libchromaprint-tools" not in installs
+    assert "ffmpeg" not in installs
+
+
+def test_the_desktop_packages_do_not_carry_it():
+    """The image pays 204 MB for fpcalc and the GPL-2+ FFmpeg libraries it
+    links. The desktop packages must not: `extraResources` copies .venv
+    wholesale into every deb/rpm/AppImage, so anything added there travels
+    inside an MIT artifact (docs/PROVENANCE.md)."""
+    manifest = json.loads(
+        (Path(__file__).resolve().parent.parent / "package.json").read_text())
+    build = manifest["build"]
+
+    for section in ("deb", "rpm"):
+        depends = " ".join(build.get(section, {}).get("depends", []))
+        assert "chromaprint" not in depends, f"{section} now depends on it"
+    assert "chromaprint" not in json.dumps(build.get("extraResources", []))

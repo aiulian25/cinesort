@@ -7,7 +7,7 @@ CineSort automatically detects, matches, and renames your movies, TV shows, and 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Docker Pulls](https://img.shields.io/docker/pulls/aiulian25/cinesort)
 ![Docker Image Size](https://img.shields.io/docker/image-size/aiulian25/cinesort/latest)
-![Version](https://img.shields.io/badge/version-1.7.0-green.svg)
+![Version](https://img.shields.io/badge/version-1.7.1-green.svg)
 
 ---
 
@@ -53,7 +53,7 @@ CineSort automatically detects, matches, and renames your movies, TV shows, and 
 - **Anime / absolute numbering** — Cumulative absolute episode numbers are computed and matched. An absolute number counts up from season 1, so it is only used while every earlier season is known: if a season fails to download, files numbered that way are **held** with the missing season named (match again once it loads) instead of being renumbered onto a later season. Explicit `SxxExx` files and air-date matches in the seasons that did arrive are unaffected
 - **Year disambiguation** — Auto-resolves same-named shows when the filename carries a year (skips an unnecessary prompt)
 - **Compare two candidates** — When the prompt offers several same-named records, tick two and **Compare selected**: their original titles, years, status, genres, **episode coverage**, IMDb and provider IDs go side by side, with the provider and endpoint each column came from. A field a provider does not publish says so rather than showing a blank, and rows where both agree are dimmed — the point is the difference. Pick either column from the comparison; it answers for that title only
-- **Manual rename** — FileBot-style inline edit when auto-match fails: double-click, F2, or right-click → Edit
+- **Manual rename** — inline edit when auto-match fails: double-click, F2, or right-click → Edit
 
 ### UI / UX
 - **Modern flat UI, two themes** — **Dark** (default) and **Light**; switch in Settings → Appearance, remembered per device
@@ -72,7 +72,7 @@ CineSort automatically detects, matches, and renames your movies, TV shows, and 
 - **Settings Panel** — Enter API keys in-app; no terminal required for desktop installs
 
 ### Platform & reliability
-- **Docker Native** — ~276 MB image, runs anywhere
+- **Docker Native** — ~284 MB image, runs anywhere
 - **Desktop App** — `.deb`, `.rpm`, and AppImage packages for Linux, x86_64 **and** arm64 (Electron shell)
 - **Install updates without a terminal** — Double-clicking a downloaded package often dead-ends in the distro's app store ("Installed", no upgrade offered) — so CineSort installs it for you. After **Download update** (verified: size + sha256, GitHub hosts only), the button becomes **Install update**: deb/rpm are installed through your system's native authorization dialog (polkit) — you approve with your password, `apt`/`dnf` do the actual install; AppImages are replaced in place, no privileges needed. Then the familiar **Restart to finish** prompt completes the switch. Nothing ever installs without your explicit click + authorization.
 - **Conflict-free launch** — Picks a free port automatically, so a stale/duplicate instance can never block startup
@@ -106,20 +106,20 @@ Every format ships for both **x86_64** (`amd64`/`x86_64`) and **arm64** (`arm64`
 
 **Debian / Ubuntu:**
 ```bash
-sudo dpkg -i cinesort_1.7.0_amd64.deb # arm64: cinesort_1.7.0_arm64.deb
+sudo dpkg -i cinesort_1.7.1_amd64.deb # arm64: cinesort_1.7.1_arm64.deb
 cinesort # or launch from your application menu
 ```
 
 **Fedora / RHEL / openSUSE:**
 ```bash
-sudo dnf install ./cinesort-1.7.0.x86_64.rpm # arm64: cinesort-1.7.0.aarch64.rpm
+sudo dnf install ./cinesort-1.7.1.x86_64.rpm # arm64: cinesort-1.7.1.aarch64.rpm
 cinesort
 ```
 
 **AppImage (any distro):**
 ```bash
-chmod +x CineSort-1.7.0.AppImage # arm64: CineSort-1.7.0-arm64.AppImage
-./CineSort-1.7.0.AppImage
+chmod +x CineSort-1.7.1.AppImage # arm64: CineSort-1.7.1-arm64.AppImage
+./CineSort-1.7.1.AppImage
 ```
 On first launch the app **automatically** installs itself into your application launcher (writes a `.desktop` entry and all icon sizes). No installer script needed — just double-click or right-click → Open.
 
@@ -260,8 +260,8 @@ Restart the app for changes to take effect when editing the file manually.
 | `CINESORT_ALLOW_UNAUTHENTICATED` | unset | `1` disables the token and loopback requirements, for an instance that sits behind a proxy doing its own authentication. Cross-site requests are still refused. |
 | `CINESORT_ALLOWED_ORIGINS` | unset | Extra browser origins to accept (comma-separated, scheme included), for a reverse proxy whose public hostname differs from the one it forwards to. |
 | `CINESORT_DATA_DIR` | `/data` (Docker image) | Where history (`history.json`), the operation journal (`journal.jsonl`) and UI-saved API keys (`config/keys.env`) live. The image points it at the `/data` volume so all of them survive container recreation. Unset on desktop builds (per-user home paths are used). |
-| `CINESORT_BROWSE_ROOTS` | *(none)* | Extra folders the in-app browser may expose, in addition to `/mnt` and `/media` (`:`-separated, e.g. `/srv/tv:/srv/movies`). Only add paths you also mount. Shown as quick-access shortcuts. |
-| `CINESORT_SCOPE_TO_BROWSE_ROOTS` | *(unset)* | Set to `1` to confine **everything that touches a file** to the roots the in-app browser may expose (`/mnt`, `/media`, plus `CINESORT_BROWSE_ROOTS`) — paths outside them are refused with 403. Covers the API, the CLI, watch rules, undo, sidecars and album art; see "What the path restriction covers". Off by default because the desktop builds' native picker is meant to reach `$HOME`. Recommended for any Docker instance whose port is published beyond `127.0.0.1`. |
+| `CINESORT_BROWSE_ROOTS` | *(your mounts)* | The folders the in-app browser may expose, **replacing** the ones CineSort finds (`:`-separated, e.g. `/srv/tv:/srv/movies`). Only name paths you also mount. Shown as quick-access shortcuts. Left unset, CineSort uses what is actually mounted under `/mnt` and `/media` — the volume itself, e.g. `/mnt/disk1/media`, never the parent. |
+| `CINESORT_SCOPE_TO_BROWSE_ROOTS` | *(unset)* | Set to `1` to confine **everything that touches a file** to the roots the in-app browser may expose (your mounted libraries, or `CINESORT_BROWSE_ROOTS` when you set it) — paths outside them are refused with 403. Covers the API, the CLI, watch rules, undo, sidecars and album art; see "What the path restriction covers". Off by default because the desktop builds' native picker is meant to reach `$HOME`. Recommended for any Docker instance whose port is published beyond `127.0.0.1`. |
 | `CINESORT_ENABLE_GPU` | *(unset)* | Desktop only: set to `1` to re-enable GPU hardware acceleration (disabled by default on Linux to avoid black-window issues) |
 
 ### Volume Mounts
@@ -271,8 +271,10 @@ Restart the app for changes to take effect when editing the file manually.
 | Mount | Purpose |
 |-------|---------|
 | `/data` | Rename history and configuration (persist this!) |
-| `/media` | Your media root — can be split into sub-mounts |
-| `/mnt` | Alternative root — browse mounts directly |
+| `/media/...` | Your media libraries — mount each one where you want it, e.g. `/media/tv`, `/media/movies` |
+| `/mnt/...` | The same, under the other conventional parent, e.g. `/mnt/disk1/media` |
+
+**Mount the library, not the parent.** CineSort's browsable roots are what you actually mounted under `/mnt` and `/media` — read from the kernel's mount table, at whatever depth you mounted them — so `-v /srv/tv:/mnt/disk1/media` makes `/mnt/disk1/media` a root and nothing else under `/mnt`. Mounting `/mnt` itself as one volume still works; then that volume is what you mounted, and it is the root. Name the roots yourself with `CINESORT_BROWSE_ROOTS` to replace the discovered list entirely.
 
 **Examples:**
 
@@ -466,14 +468,16 @@ For a track with no tags, no usable filename and no folder that says anything, t
 | | What | Why it is not bundled |
 |---|---|---|
 | **An AcoustID key** | Register a free application at [acoustid.org](https://acoustid.org/new-application) and paste it into Settings | AcoustID requires every application to register its own key, and documents their example key as expiring within days. **With no key, CineSort never contacts AcoustID at all** — removing the key in Settings is how you turn the feature back off |
-| **`fpcalc`** | Debian/Ubuntu `apt install libchromaprint-tools`, Fedora `dnf install chromaprint-tools`, or set `CINESORT_FPCALC` to its path | Measured on this tree, adding it to the Docker image takes it from 276 MB to **481 MB** — it pulls the FFmpeg decoding libraries. Charging every user 205 MB for an opt-in fallback is the wrong default |
+| **`fpcalc`** | Debian/Ubuntu `apt install libchromaprint-tools`, Fedora `dnf install chromaprint-tools`, or set `CINESORT_FPCALC` to its path | Bundling it was measured and refused on three counts, each paid by every user for a feature that is off by default: **204 MB** of image (284 MB → 488 MB, because Debian's `fpcalc` links the FFmpeg decoding libraries — 109 packages); **GPL-2+ binaries** inside an otherwise MIT image, which anyone redistributing it would redistribute too; and **85 more HIGH/CRITICAL CVEs, none fixed upstream** (49 → 134), in media-codec parsers that read the files you point them at. Installing it yourself scopes all three to the people who want the feature |
 
-For Docker, a one-line derived image adds it:
+For Docker, a one-line derived image adds it — your image, your call on the three costs above:
 
 ```dockerfile
 FROM aiulian25/cinesort:latest
 RUN apt-get update && apt-get install -y --no-install-recommends libchromaprint-tools && rm -rf /var/lib/apt/lists/*
 ```
+
+Or mount an `fpcalc` you already trust and point `CINESORT_FPCALC` at it — [Chromaprint publishes a self-contained 5 MB binary](https://github.com/acoustid/chromaprint/releases) for x86-64 and arm64, which needs no FFmpeg packages at all.
 
 **What leaves your machine, exactly:** the acoustic fingerprint and the track's length. Not the file, not its name, not its path, not its tags. The fingerprint is computed locally by `fpcalc` and cannot be turned back into audio. CineSort explains this once, before the first lookup, and does nothing if you decline. AcoustID is a free, community-run service **for non-commercial use**.
 
@@ -620,7 +624,7 @@ Right-click a row → **Inspect media** reads the container instead: resolution,
 
 A name that claims nothing is silent, not wrong, and release tags are matched against codec names (`x265` *is* `hevc`, `DD+` *is* `eac3`), so only real disagreements are reported.
 
-**This needs `ffprobe`, and CineSort does not bundle it.** Measured on this tree, adding FFmpeg to the Docker image takes it from **276 MB to 895 MB**, and most people never need this. Install it where you want it — `apt install ffmpeg`, `dnf install ffmpeg`, or set `CINESORT_FFPROBE` to a binary — and the action appears; without it, the dialog says exactly what is missing. Results are cached per file (by size and modification time, so an unchanged file is read once), nothing is ever written back, and a file the probe cannot read fails on its own row.
+**This needs `ffprobe`, and CineSort does not bundle it.** Measured on this tree, adding FFmpeg to the Docker image takes it from **284 MB to 895 MB**, and most people never need this. Install it where you want it — `apt install ffmpeg`, `dnf install ffmpeg`, or set `CINESORT_FFPROBE` to a binary — and the action appears; without it, the dialog says exactly what is missing. Results are cached per file (by size and modification time, so an unchanged file is read once), nothing is ever written back, and a file the probe cannot read fails on its own row.
 
 ### This release numbers the episodes differently
 
@@ -935,7 +939,7 @@ docker exec cinesort python -m app.cli rename /media/incoming --yes --json
 cinesort-cli match ~/Downloads
 
 # AppImage
-./CineSort-1.7.0.AppImage --cli match ~/Downloads
+./CineSort-1.7.1.AppImage --cli match ~/Downloads
 ```
 
 `CINESORT_SCOPE_TO_BROWSE_ROOTS=1` confines the CLI to the same allow-list it confines the HTTP API to — including the destinations a template generates, not just the path you type. It is not a way around that setting.
@@ -1123,7 +1127,7 @@ volumes:
 | Item | Detail |
 |------|--------|
 | **Docker base** | Python 3.11 (Debian slim) |
-| **Image size** | ~276 MB (measured: `docker build . && docker images`) |
+| **Image size** | ~284 MB (measured: `docker build . && docker images`) |
 | **Docker architectures** | `linux/amd64` + `linux/arm64` (multi-arch manifest) |
 | **Desktop architectures** | x86_64 + arm64 (deb, rpm, AppImage) |
 | **Runtime** | FastAPI + Uvicorn |
@@ -1155,9 +1159,11 @@ The token is in the URL **fragment** on purpose: fragments are never sent to the
 
 **Upgrading an existing LAN install:** nothing silently changes behaviour — it stops. An instance published beyond `127.0.0.1` with no token refuses file operations and says which variable to set, rather than carrying on unauthenticated. Pick the token or the proxy escape hatch above.
 
-Whichever you choose, `CINESORT_SCOPE_TO_BROWSE_ROOTS=1` is still worth setting: it confines CineSort to `/mnt`, `/media` and your `CINESORT_BROWSE_ROOTS` instead of everywhere the container user can reach. A token answers *who*, this answers *how much*.
+Whichever you choose, `CINESORT_SCOPE_TO_BROWSE_ROOTS=1` is still worth setting: it confines CineSort to the libraries you actually mounted instead of everywhere the container user can reach. A token answers *who*, this answers *how much*.
 
 ### What the path restriction covers
+
+The roots are the libraries you mounted — `/mnt/disk1/media`, not `/mnt`. Scoping to the parent would have scoped to every other volume on the host alongside the one you mounted, which is not what mounting one library asks for. With nothing mounted and nothing configured there are no roots, and with the flag on that means nothing is permitted: it fails closed rather than inventing a root.
 
 With `CINESORT_SCOPE_TO_BROWSE_ROOTS=1`, a path outside the roots is refused no matter how the work arrived:
 
@@ -1284,6 +1290,16 @@ MIT License — see [LICENSE](LICENSE) for details.
 ---
 
 ## Changelog
+
+### v1.7.1
+
+Three corrections to v1.7.0. No new features, and nothing in your library or history is touched.
+
+- **The path restriction now means the library you mounted, not the folder it sits in.** `CINESORT_SCOPE_TO_BROWSE_ROOTS=1` confined CineSort to `/mnt` and `/media` — which, on a host where those hold several volumes, meant every other volume as well as the one you mounted. The roots are now read from the kernel's mount table at whatever depth you mounted them, so `-v /srv/tv:/mnt/disk1/media` makes `/mnt/disk1/media` a root and nothing else under `/mnt`. A library that is a plain directory rather than a mount still counts; with nothing mounted and nothing configured there are no roots, and the flag then permits nothing rather than inventing one. `CINESORT_BROWSE_ROOTS` now **replaces** the discovered list instead of extending it — naming the boundary should not widen it. The browser's shortcuts list your libraries instead of two parent folders.
+- **The image no longer creates an anonymous `/media` volume.** `VOLUME ["/data", "/media"]` made Docker create one on every run whether you mounted anything there or not, which left dangling volumes behind and — because the kernel then reported `/media` as a mountpoint — reinstated the broad root above. Only `/data` is declared now. **If you have been running CineSort in Docker, `docker volume prune` will clear the leftovers.** Mounting your library *at* `/media` still works and still makes it your root, because then you did mount it.
+- **Module headers no longer claim an origin the code does not have.** Four modules carried "ported from" headers that were inaccurate wording rather than a record of anything copied; they now describe what each module does. `docs/PROVENANCE.md` records that the detection, matching, formatting and rename logic is original work, and its redistribution inventory (section 2 — what actually ships inside the packages, and under which licence) is unchanged and still the part a packager needs.
+
+Also recorded rather than changed: bundling `fpcalc` into the Docker image was built and measured, then refused — it costs 204 MB (284 MB → 488 MB), puts GPL-2+ binaries inside an otherwise MIT image, and adds 85 HIGH/CRITICAL CVEs with no fix upstream (49 → 134) in media-codec parsers. The reasons and both ways to add it yourself are in the README.
 
 ### v1.7.0
 
@@ -1426,7 +1442,7 @@ A packaging fix for the desktop app on Linux; nothing changes for Docker.
 - **Fewer wrong matches on long, noisy filenames** — release tags the detector never removed (`Hybrid`, `REMUX`, `HDR10Plus`, `GERMAN.DL`, `VOSTFR`, a trailing `-GROUP`) were being sent to the metadata providers as part of the title. That diluted the score enough to skip the "1987 or 2026?" prompt on remakes and to push good matches under the auto-select threshold. Those tags are now stripped — and carefully: *The Italian Job*, *The French Connection*, *Spider-Man* and *Ant-Man* keep every word of their titles.
 - **Long titles no longer fail at the last step** — a name longer than the filesystem allows previously passed matching, passed **Test (Dry Run) reporting success**, then failed the real rename with a raw `[Errno 36]`. Names are now trimmed to fit when they are built, so the preview shows what will actually be written. The limit is counted in bytes, so Japanese, Chinese and Cyrillic titles are handled correctly, and subtitles that inherit a video's name are trimmed alongside it. If an over-long name still reaches the filesystem, the error says so in plain words.
 - **History records missing files** — a rename that failed because the source had vanished was the one failure the history never logged. It now appears like every other outcome (and, correctly, can't be undone).
-- **Optional path confinement for servers** — new `CINESORT_SCOPE_TO_BROWSE_ROOTS=1` limits scanning, rename destinations and watch rules to your mounted roots (`/mnt`, `/media`, plus `CINESORT_BROWSE_ROOTS`) instead of everywhere the container user can reach. Off by default and unused by desktop installs; recommended for any Docker instance whose port is published beyond `127.0.0.1`. The README now spells out that the API has no authentication.
+- **Optional path confinement for servers** — new `CINESORT_SCOPE_TO_BROWSE_ROOTS=1` limits scanning, rename destinations and watch rules to your mounted roots instead of everywhere the container user can reach. Off by default and unused by desktop installs; recommended for any Docker instance whose port is published beyond `127.0.0.1`. The README now spells out that the API has no authentication.
 - **A test suite** — 59 regression tests covering detection, path building and the manual-match flows. The repo had none; every bug fixed in this release would have been caught by one.
 
 ### v1.4.3
@@ -1562,7 +1578,7 @@ A packaging fix for the desktop app on Linux; nothing changes for Docker.
 - **OMDb / IMDb source** — third metadata source backed by IMDb data; falls back automatically when TMDb returns no results. Requires a free API key (1,000 req/day).
 - **Adult-title support** — Adult checkbox in the toolbar passes `include_adult=true` to TMDb; OMDb never filters.
 - **In-app Settings panel** — gear button opens a modal to enter/update API keys without touching a terminal or config file. Keys are saved to `~/.config/cinesort/keys.env` (mode 0600) and take effect immediately.
-- **Manual rename (FileBot-style)** — When auto-match fails, double-click a row (or press F2, or right-click → Edit name manually) to type a custom filename. Extension is preserved automatically. Amber **manual** badge distinguishes manual entries from auto-matches. Right-click → Clear to revert.
+- **Manual rename** — When auto-match fails, double-click a row (or press F2, or right-click → Edit name manually) to type a custom filename. Extension is preserved automatically. Amber **manual** badge distinguishes manual entries from auto-matches. Right-click → Clear to revert.
 - **Drag & Drop fixed on deb / AppImage** — Electron sandbox is now configured programmatically (`--no-sandbox` flag + `chrome-sandbox` setuid) so DnD works without manual desktop-entry patching. Wayland sessions automatically switch to ozone/Wayland mode so file managers (Nautilus, Dolphin) can hand paths to the app.
 - **Improved movie scoring** — Uses `cascade_score` (year bonus/penalty, `original_title` comparison) instead of plain string similarity; score is capped at 1.0.
 - **Keyboard shortcut** — F2 opens inline edit for the focused row; Delete/Ctrl+A are blocked during text input.

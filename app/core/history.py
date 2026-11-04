@@ -7,10 +7,48 @@ import errno
 import json
 import os
 import shutil
+import uuid
 from pathlib import Path
 from datetime import datetime
 from typing import List, Optional
 from dataclasses import dataclass, asdict, fields as dataclass_fields
+
+from app.core.jobs import HISTORY_LOCK_TIMEOUT, history_lock, library_lock
+from app.core.journal import Journal
+from app.core.renamer import describe_path
+from app.core.scope import OutsideRoots, require_pair
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    """Do these two paths spell the same location?
+
+    Deliberately literal — no symlink resolution and no samefile(). A SYMLINK
+    or KEEPLINK operation leaves a link pointing at the file it just created,
+    and a HARDLINK shares the source's inode outright, so either of those
+    comparisons would read every one of them as a no-op and refuse a
+    legitimate undo. Resolution-level sameness is the forward operation's
+    judgement, carried on the entry as `noop`; this is the fallback for the
+    entries written before that flag existed.
+    """
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def _link_points_at(link: Path, target: Path) -> bool:
+    """Does the symlink at `link` still resolve to `target`?"""
+    return os.path.realpath(link) == os.path.realpath(target)
+
+
+def _identity_matches(recorded: Optional[dict], current: Optional[dict]) -> bool:
+    """Is the object at a recorded path still the one the operation created?
+
+    Compares only the keys the entry actually carries, so a record written by
+    an older or newer build is judged on what it knows rather than rejected
+    outright. Both sides must be present: an absent path is a different
+    question, answered by the caller's existence checks.
+    """
+    if not recorded or not current:
+        return False
+    return all(current.get(key) == value for key, value in recorded.items())
 
 
 def _common_ancestor(a: Path, b: Path) -> Path:
@@ -43,6 +81,19 @@ def _prune_empty_dirs(start: Path, stop: Path, max_levels: int = 3) -> None:
         p = p.parent
 
 
+# Suffix of the one-time copy _save keeps of the history file as it stood
+# before the undo-identity fields were introduced.
+BACKUP_SUFFIX = ".pre-identity.bak"
+
+# An empty log, as a fresh install writes it. Nothing in it is worth a backup.
+EMPTY_HISTORY = "[]"
+
+# Where an unparseable log is moved. Returning [] for one and then letting the
+# next batch overwrite the file destroys the only copy of an audit trail; the
+# bytes are kept under this suffix instead, and the error names them.
+CORRUPT_SUFFIX = ".corrupt"
+
+
 @dataclass
 class HistoryEntry:
     """A single rename operation."""
@@ -68,12 +119,60 @@ class HistoryEntry:
     confidence: Optional[float] = None
     datasource: Optional[str] = None
 
+    # ── Undo safety (all default to the pre-upgrade meaning, so existing JSON
+    # keeps loading and keeps undoing).
+    # The operation resolved to a single file and changed nothing: there is no
+    # created destination, and undoing a "copy" onto itself would delete the
+    # user's only copy.
+    noop: bool = False
+    # When this entry was undone. One-way: an entry is undone exactly once, so
+    # a path that has since been recreated cannot be deleted by replaying it.
+    undone_at: Optional[str] = None
+    # renamer.describe_path of `destination` just after the operation. Undo
+    # deletes nothing unless the object still matches.
+    identity: Optional[dict] = None
+    # Set when the action moved the file but could not complete a further step
+    # it promised — a KEEPLINK whose symlink the filesystem refused. The file
+    # is where this entry says it is; something beside it is missing, and this
+    # says what. Undo is unaffected: it already treats a missing leftover link
+    # as nothing to remove.
+    partial: Optional[str] = None
+    # What this name was actually rendered FROM: the resolved bindings, the
+    # base they were rooted at, and the action that placed the file. `metadata`
+    # is the audit record of the MATCH and cannot stand in for it — the quality
+    # tags, the episode range, the part number and the chosen album come from
+    # the file and from naming decisions that metadata never held, so
+    # re-applying a template rebuilt from it dropped them. Versioned, and None
+    # for every entry written before this existed: a reapply says so rather
+    # than inventing the missing values.
+    naming: Optional[dict] = None
+
 
 class RenameHistory:
     """Manages rename history with undo capability."""
     
-    def __init__(self, history_file: Path = Path.home() / ".renamer_history.json"):
+    def __init__(self, history_file: Path = Path.home() / ".renamer_history.json",
+                 journal: Optional[Journal] = None):
         self.history_file = history_file
+        # Beside the log by default, so an isolated store (a test, a second
+        # data directory) gets an isolated journal without being asked.
+        self.journal = journal or Journal(history_file.parent / "journal.jsonl")
+        # Every write here is read-modify-write, and the writers are separate
+        # PROCESSES: the desktop app, the CLI, a watch run in another instance.
+        # Measured without this, two processes writing 25 batches each kept 20
+        # of 50 — and collided on the staging file hard enough to raise.
+        self.lock = history_lock(history_file)
+        # The library this instance is allowed to rename into, held for the
+        # length of a batch. It lives here because this object is the one that
+        # knows where the data directory is; a rename batch takes it through
+        # _rename_sync, and a second process is told the library is busy
+        # instead of interleaving with it.
+        self.library = library_lock(history_file.parent)
+        # Set when a load could not be trusted: the quarantine path for a file
+        # that would not parse, or the error for one that could not be read.
+        # Surfaced by the API so the user is told rather than quietly starting
+        # from an empty log.
+        self.problem: Optional[str] = None
         self._ensure_file()
     
     def _ensure_file(self):
@@ -94,7 +193,7 @@ class RenameHistory:
         except OSError:
             pass  # fall through to creating an empty file
         try:
-            self.history_file.write_text("[]")
+            self.history_file.write_text(EMPTY_HISTORY)
         except OSError:
             pass  # unwritable location — _load() degrades to empty history
     
@@ -105,10 +204,24 @@ class RenameHistory:
         build would otherwise make HistoryEntry(**entry) throw, the except below
         return [], and the next add_batch OVERWRITE the file with only its own
         batch — silently destroying the user's audit trail on a downgrade.
+
+        A file that will not parse at all gets the same treatment one step
+        earlier: it is moved aside, not read as empty, because "empty" is a
+        licence for the next save to replace it.
         """
         try:
-            data = json.loads(self.history_file.read_text())
-        except Exception:
+            text = self.history_file.read_text()
+        except OSError as exc:
+            # Unreadable is not the same as corrupt: the content is unknown, so
+            # nothing is moved and _save refuses to write over it.
+            self.problem = f"Could not read {self.history_file}: {exc}"
+            return []
+        try:
+            data = json.loads(text)
+            if not isinstance(data, list):
+                raise ValueError("history file is not a list of operations")
+        except ValueError as exc:
+            self._quarantine(exc)
             return []
         fields = {f.name for f in dataclass_fields(HistoryEntry)}
         entries = []
@@ -121,18 +234,84 @@ class RenameHistory:
                 continue   # missing a required field — skip the row, keep the rest
         return entries
     
+    def _quarantine(self, reason: Exception) -> None:
+        """Move an unparseable log aside and start a fresh one.
+
+        A truncated file is what a crash during a write looks like, and the
+        rows before the truncation are still the user's audit trail. They are
+        preserved under a timestamped name and named in `problem`, so the
+        error the UI shows says where to find them.
+        """
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        kept = self.history_file.with_name(
+            f"{self.history_file.name}{CORRUPT_SUFFIX}-{stamp}")
+        try:
+            os.replace(self.history_file, kept)
+            self.history_file.write_text(EMPTY_HISTORY)
+            self.problem = (f"{self.history_file.name} could not be read ({reason}) "
+                            f"and was kept as {kept.name}. A new log was started; "
+                            f"the operations recorded before the damage are in that "
+                            f"file.")
+        except OSError as exc:
+            self.problem = (f"{self.history_file.name} could not be read ({reason}) "
+                            f"and could not be moved aside ({exc}). Nothing was "
+                            f"written over it.")
+
     def _save(self, entries: List[HistoryEntry]):
-        """Save all history entries."""
-        data = [asdict(entry) for entry in entries]
-        self.history_file.write_text(json.dumps(data, indent=2))
+        """Save all history entries, keeping one copy of the pre-upgrade file.
+
+        The undo-identity fields are additive, so nothing here is a destructive
+        migration — but this is the first write that rewrites every row under a
+        new schema, and an audit trail is exactly the file to keep a copy of
+        before doing that. Written once; best-effort, because failing to make a
+        souvenir must never fail the operation that was actually asked for.
+        """
+        if self.problem and self.history_file.exists() and CORRUPT_SUFFIX not in self.problem:
+            # The current content could not be read, so it cannot be replaced:
+            # the batch is safe in the journal and recoverable from there.
+            raise OSError(errno.EIO, self.problem)
+
+        backup = self.history_file.with_suffix(self.history_file.suffix + BACKUP_SUFFIX)
+        try:
+            worth_keeping = (not backup.exists()
+                             and self.history_file.stat().st_size > len(EMPTY_HISTORY))
+            if worth_keeping:
+                shutil.copy2(self.history_file, backup)
+        except OSError:
+            pass    # missing, unreadable or unwritable — not worth failing a save
+
+        # Staged and promoted, not written in place: write_text truncates
+        # first, so an interruption halfway through leaves a log that will not
+        # parse — the very corruption this class now has to quarantine.
+        # A fixed staging name, unlike the sidecar writers: this directory is
+        # CineSort's own and has a single writer, and an exclusive name left
+        # behind by a crash would block every save that followed.
+        data = json.dumps([asdict(entry) for entry in entries], indent=2)
+        staged = self.history_file.with_name(self.history_file.name + ".writing")
+        try:
+            with open(staged, "w", encoding="utf-8") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(staged, self.history_file)
+        except OSError:
+            staged.unlink(missing_ok=True)
+            raise
     
     def add_batch(self, operations: List[HistoryEntry]):
-        """Add a batch of rename operations to history."""
-        entries = self._load()
-        entries.extend(operations)
-        # Keep only last 1000 entries to prevent file growth
-        entries = entries[-1000:]
-        self._save(entries)
+        """Add a batch of rename operations to history.
+
+        Once they are on disk the journal's copy of them is spent, so this is
+        also where a batch stops being recoverable — any caller that renames
+        gets that for free, rather than having to remember a second call.
+        """
+        with self.lock.hold(HISTORY_LOCK_TIMEOUT, "history write"):
+            entries = self._load()
+            entries.extend(operations)
+            # Keep only last 1000 entries to prevent file growth
+            entries = entries[-1000:]
+            self._save(entries)
+        self.journal.saved({op.batch_id for op in operations if op.batch_id})
     
     def get_recent(self, limit: int = 50) -> List[HistoryEntry]:
         """Get recent rename operations."""
@@ -155,8 +334,14 @@ class RenameHistory:
                         dangling.
         test / undo   : never undoable.
 
-        On success an "undo" record is APPENDED to *entries* but NOT saved —
-        undo() persists once per call, undo_batch() once per batch.
+        Before any of that, three identity guards, because a filename is not
+        proof of ownership: a no-op operation created nothing to undo, an entry
+        is undone exactly once, and a destination that is no longer the object
+        the operation left there is somebody else's file.
+
+        On success an "undo" record is APPENDED to *entries* and the entry is
+        marked undone, but NOTHING is saved — undo() persists once per call,
+        undo_batch() once per batch.
         """
         if not op.success:
             return False, "Cannot undo failed operation"
@@ -164,10 +349,30 @@ class RenameHistory:
         if op.action in ("test", "undo"):
             return False, "Cannot undo test/dry-run or undo operations"
 
+        if op.undone_at:
+            # Without this, an entry stays replayable forever: recreate the
+            # path under the old name and undo deletes whatever is there now.
+            return False, f"Already undone on {op.undone_at[:19].replace('T', ' ')}"
+
+        # The CURRENT path policy, not the one in force when the entry was
+        # written. A log older than the restriction is still readable — that
+        # is the point of an audit trail — but it is not a way to move files
+        # the deployment has since been told to leave alone. A no-op unless
+        # CINESORT_SCOPE_TO_BROWSE_ROOTS is set.
+        try:
+            require_pair(op.original, op.destination, "This undo")
+        except OutsideRoots as exc:
+            return False, (f"{exc} This entry predates the restriction, so it is "
+                           f"shown for reference but cannot be undone here.")
+
         def record():
+            # Mark the source entry first: the one-way state has to be part of
+            # the same save as the undo record, or a crash between them leaves
+            # the entry replayable.
+            op.undone_at = datetime.now().isoformat()
             entries.append(HistoryEntry(
                 id=f"undo-{op.id}",
-                timestamp=datetime.now().isoformat(),
+                timestamp=op.undone_at,
                 action="undo",
                 original=op.destination,
                 destination=op.original,
@@ -177,6 +382,20 @@ class RenameHistory:
 
         dest = Path(op.destination)
         orig = Path(op.original)
+
+        if op.noop or _same_path(orig, dest):
+            # A same-path operation moved nothing and copied nothing. The file
+            # at `destination` IS the original, so "remove the created
+            # destination" would delete the only copy of the data.
+            return False, f"Nothing to undo: {dest.name} never moved"
+
+        # The recorded fingerprint, when the entry carries one, decides every
+        # action: undoing onto a file that has changed since the operation
+        # would hand somebody else's file to a rename or a delete.
+        if op.identity and not _identity_matches(op.identity, describe_path(dest)):
+            return False, (f"{dest.name} is not the file this operation left there "
+                           f"(it has been changed, replaced or deleted since) — "
+                           f"refusing to undo. Full path: {dest}")
 
         # ── copy / hardlink / symlink: undo = delete the created destination ──
         if op.action in ("copy", "reflink", "hardlink", "symlink"):
@@ -188,6 +407,16 @@ class RenameHistory:
             # it is safe to remove even when its target has been deleted.
             if op.action != "symlink" and not orig.exists():
                 return False, "Original file is gone; refusing to delete the only copy"
+            if not op.identity:
+                # Deleting a file on the strength of a remembered name alone is
+                # exactly what this guard exists to prevent. Entries written
+                # before identity tracking cannot prove the destination is
+                # still theirs, so they are refused — with the path, so the
+                # user can look and delete it themselves if it is the copy
+                # they meant to remove.
+                return False, (f"This entry predates undo identity checks, so CineSort "
+                               f"cannot confirm {dest.name} is still the copy it made. "
+                               f"Delete it manually if it is: {dest}")
             try:
                 dest.unlink()
             except OSError as e:
@@ -204,6 +433,12 @@ class RenameHistory:
         # keeplink left a symlink at the original path — remove it so the real
         # file can move back in.
         if op.action == "keeplink" and orig.is_symlink():
+            if not _link_points_at(orig, dest):
+                # The link at the original path points somewhere else now, so
+                # it is not the breadcrumb this operation left — removing it
+                # would destroy a link the user made.
+                return False, (f"The link at {orig.name} no longer points to "
+                               f"{dest.name}; refusing to remove it. Full path: {orig}")
             try:
                 orig.unlink()
             except OSError as e:
@@ -235,14 +470,15 @@ class RenameHistory:
 
     def undo(self, operation_id: str) -> tuple[bool, str]:
         """Undo a single rename operation. Returns (success, message)."""
-        entries = self._load()
-        op = next((e for e in entries if e.id == operation_id), None)
-        if not op:
-            return False, "Operation not found in history"
-        ok, msg = self._undo_entry(entries, op)
-        if ok:
-            self._save(entries)
-        return ok, msg
+        with self.lock.hold(HISTORY_LOCK_TIMEOUT, "history write"):
+            entries = self._load()
+            op = next((e for e in entries if e.id == operation_id), None)
+            if not op:
+                return False, "Operation not found in history"
+            ok, msg = self._undo_entry(entries, op)
+            if ok:
+                self._save(entries)
+            return ok, msg
 
     def undo_batch(self, batch_id: str) -> List[dict]:
         """Undo every undoable entry of a batch, in REVERSE insertion order
@@ -252,26 +488,71 @@ class RenameHistory:
         Returns [] when the batch id is unknown/has nothing undoable, else a
         per-entry list of {"id", "success", "message"}.
         """
-        entries = self._load()
-        ops = [
-            e for e in entries
-            if e.batch_id == batch_id and e.success and e.action not in ("test", "undo")
-        ]
-        if not ops:
-            return []
-        results = []
-        changed = False
-        for op in reversed(ops):
-            ok, msg = self._undo_entry(entries, op)
-            changed = changed or ok
-            results.append({"id": op.id, "success": ok, "message": msg})
-        if changed:
-            self._save(entries)
-        return results
+        with self.lock.hold(HISTORY_LOCK_TIMEOUT, "history write"):
+            entries = self._load()
+            ops = [
+                e for e in entries
+                if e.batch_id == batch_id and e.success and e.action not in ("test", "undo")
+            ]
+            if not ops:
+                return []
+            results = []
+            changed = False
+            for op in reversed(ops):
+                ok, msg = self._undo_entry(entries, op)
+                changed = changed or ok
+                results.append({"id": op.id, "success": ok, "message": msg})
+            if changed:
+                self._save(entries)
+            return results
     
+    def recover(self) -> List[str]:
+        """Reconcile an interrupted batch, and say what was found.
+
+        Called at startup. A batch whose operations were journalled but never
+        saved is written to history now, so the files that moved are undoable;
+        an operation that announced itself and never reported back becomes a
+        visible failed row, because its state on disk is genuinely unknown and
+        a failed row carries no authority to undo anything.
+        """
+        notes: List[str] = []
+        for batch in self.journal.unfinished():
+            known = {entry.id for entry in self._load()}
+            fields = {f.name for f in dataclass_fields(HistoryEntry)}
+            restored = []
+            for row in batch["entries"]:
+                if row.get("id") in known:
+                    continue
+                try:
+                    restored.append(HistoryEntry(
+                        **{k: v for k, v in row.items() if k in fields}))
+                except TypeError:
+                    continue   # missing a required field — the same tolerance _load has
+            for started in batch["interrupted"]:
+                restored.append(HistoryEntry(
+                    id=started.get("op") or str(uuid.uuid4()),
+                    timestamp=started.get("ts") or datetime.now().isoformat(),
+                    action="interrupted",
+                    original=started.get("original", ""),
+                    destination=started.get("destination", ""),
+                    success=False,
+                    error=("CineSort stopped while this operation was running — "
+                           "whether the file moved is unknown. Check both paths."),
+                    batch_id=batch["batch"],
+                ))
+            if not restored:
+                self.journal.saved([batch["batch"]])
+                continue
+            self.add_batch(restored)
+            notes.append(
+                f"batch {batch['batch']}: recovered {len(batch['entries'])} "
+                f"recorded operation(s), {len(batch['interrupted'])} interrupted")
+        return notes
+
     def clear_history(self):
         """Clear all history."""
-        self._save([])
+        with self.lock.hold(HISTORY_LOCK_TIMEOUT, "history write"):
+            self._save([])
 
 
 # Global instance.

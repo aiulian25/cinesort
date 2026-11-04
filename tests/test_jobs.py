@@ -1,0 +1,341 @@
+"""Admission, ownership and cross-process locking — FIX-007.
+
+What this replaces: a disabled button. Progress snapshots and cancellation
+flags were process-global and anonymous, and nothing on the server stopped a
+second client — another tab, the CLI, the watcher, a second desktop instance —
+from starting work on top of the first. Measured before the change: two scans
+shared one progress dict, one cancel stopped whichever run was in flight
+rather than the sender's, and two processes writing history kept 20 of 50
+batches while colliding on the staging file hard enough to raise.
+"""
+
+import json
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from conftest import LOOPBACK_BASE_URL          # noqa: E402
+
+import app.main as main                          # noqa: E402
+from app.core.history import HistoryEntry, RenameHistory   # noqa: E402
+from app.core.jobs import (                      # noqa: E402
+    Busy, FileLock, JobCoordinator, LIBRARY_LOCK_TIMEOUT,
+)
+from app.core.renamer import RenameAction         # noqa: E402
+
+
+@pytest.fixture
+def coordinator():
+    return JobCoordinator()
+
+
+@pytest.fixture
+def store(tmp_path):
+    (tmp_path / "history.json").write_text("[]", encoding="utf-8")
+    return RenameHistory(tmp_path / "history.json")
+
+
+@pytest.fixture
+def idle_instance():
+    """The app's own coordinator, left as it was found."""
+    main.jobs.resume_admission()
+    yield main.jobs
+    active = main.jobs.active
+    if active is not None:
+        main.jobs.release(active)
+    main.jobs.resume_admission()
+
+
+# ── one job at a time, and it says what is running ───────────────────────
+
+def test_a_second_job_is_refused_with_what_is_running(coordinator):
+    progress = {}
+    with coordinator.claimed("rename", progress) as job:
+        with pytest.raises(Busy) as refused:
+            coordinator.claim("match", {})
+
+        assert job.id in str(refused.value)
+        assert "rename" in str(refused.value)
+
+
+def test_the_instance_is_free_again_afterwards(coordinator):
+    with coordinator.claimed("scan", {}):
+        pass
+    assert coordinator.active is None
+    with coordinator.claimed("match", {}) as second:
+        assert coordinator.active.id == second.id
+
+
+def test_a_failing_job_still_releases_the_instance(coordinator):
+    with pytest.raises(ValueError):
+        with coordinator.claimed("rename", {}):
+            raise ValueError("the batch blew up")
+
+    assert coordinator.active is None
+
+
+def test_the_progress_dict_carries_the_job_it_belongs_to(coordinator):
+    progress = {"current": 0}
+    with coordinator.claimed("scan", progress) as job:
+        assert progress["job_id"] == job.id
+        assert coordinator.snapshot(progress)["job_id"] == job.id
+    # Cleared on release: a poll between runs must not look like a live job.
+    assert progress["job_id"] is None
+
+
+# ── cancellation belongs to a job ────────────────────────────────────────
+
+def test_cancelling_one_kind_leaves_another_alone(coordinator):
+    scan_progress = {}
+    with coordinator.claimed("scan", scan_progress):
+        assert coordinator.cancel("match")["ok"] is False
+        assert scan_progress.get("cancel_requested") is not True
+        assert coordinator.cancel("scan")["ok"] is True
+        assert scan_progress["cancel_requested"] is True
+
+
+def test_a_cancel_naming_a_finished_job_is_refused(coordinator):
+    progress = {}
+    with coordinator.claimed("rename", progress) as first:
+        first_id = first.id
+    with coordinator.claimed("rename", progress) as second:
+        answer = coordinator.cancel("rename", first_id)
+
+        assert answer["ok"] is False
+        assert answer["job_id"] == second.id
+        assert progress.get("cancel_requested") is not True
+
+
+def test_a_cancel_with_no_job_arms_nothing(coordinator):
+    progress = {"cancel_requested": False}
+    assert coordinator.cancel("scan")["ok"] is False
+    assert progress["cancel_requested"] is False
+
+
+# ── shutdown ─────────────────────────────────────────────────────────────
+
+def test_admission_stops_and_the_instance_drains(coordinator):
+    coordinator.stop_admission()
+    with pytest.raises(Busy) as refused:
+        coordinator.claim("rename", {})
+    assert "shutting down" in str(refused.value)
+    assert coordinator.drain(timeout=0.2) is True
+
+
+def test_draining_waits_for_the_job_in_flight(coordinator):
+    progress = {}
+    job = coordinator.claim("rename", progress)
+
+    def finish_shortly():
+        time.sleep(0.3)
+        coordinator.release(job)
+
+    threading.Thread(target=finish_shortly, daemon=True).start()
+    assert coordinator.drain(timeout=0.05) is False      # still running
+    assert coordinator.drain(timeout=3.0) is True        # waited it out
+
+
+def test_shutdown_closes_every_provider_including_musicbrainz(monkeypatch):
+    """MusicBrainz was simply missing from the list, so its connection pool
+    outlived the process's own shutdown."""
+    closed = []
+
+    class Pool:
+        def __init__(self, name): self.name = name
+        async def close(self): closed.append(self.name)
+
+    for name in ("tmdb", "tvmaze", "omdb", "mb"):
+        monkeypatch.setattr(main, name, Pool(name))
+    monkeypatch.setattr(main, "_watch_task", None)
+    main.jobs.resume_admission()
+
+    import asyncio
+    asyncio.run(main.shutdown())
+
+    assert set(closed) == {"tmdb", "tvmaze", "omdb", "mb"}
+    main.jobs.resume_admission()
+
+
+def test_shutdown_awaits_the_watch_task(monkeypatch):
+    """It used to cancel without awaiting, so the cancellation was never
+    observed and a watch run could be torn down mid-operation."""
+    import asyncio
+    observed = {}
+
+    async def long_watch():
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            observed["cancelled"] = True
+            raise
+
+    class Pool:
+        async def close(self): pass
+
+    for name in ("tmdb", "tvmaze", "omdb", "mb"):
+        monkeypatch.setattr(main, name, Pool())
+
+    async def go():
+        task = asyncio.create_task(long_watch())
+        await asyncio.sleep(0.05)
+        monkeypatch.setattr(main, "_watch_task", task)
+        await main.shutdown()
+        return task.done()
+
+    assert asyncio.run(go()) is True
+    assert observed.get("cancelled") is True
+    main.jobs.resume_admission()
+
+
+# ── the HTTP boundary ────────────────────────────────────────────────────
+
+def test_a_second_scan_request_is_told_the_instance_is_busy(idle_instance):
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+
+    with idle_instance.claimed("match", main.match_progress):
+        response = client.post("/api/scan", json={"path": "/tmp"})
+
+    assert response.status_code == 409
+    assert "already running" in response.json()["detail"]
+
+
+def test_a_rename_request_is_refused_while_another_job_runs(idle_instance, tmp_path):
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    source = tmp_path / "Movie.2010.mkv"
+    source.write_bytes(b"data")
+
+    with idle_instance.claimed("scan", main.scan_progress):
+        response = client.post("/api/rename", json={
+            "operations": [{"original": str(source),
+                            "new_path": str(tmp_path / "Movie (2010).mkv")}],
+            "action": "move"})
+
+    assert response.status_code == 409
+    assert source.exists()                  # nothing was touched
+
+
+def test_progress_endpoints_still_answer_the_old_shape(idle_instance):
+    """Clients written before job ids poll these three. They keep every field
+    they had and gain job_id."""
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+
+    for path, expected in (("/api/scan-progress", "seen"),
+                           ("/api/match-progress", "group"),
+                           ("/api/rename-progress", "file")):
+        payload = client.get(path).json()
+        assert expected in payload
+        assert "active" in payload
+        assert payload["job_id"] is None
+
+
+def test_a_rename_reports_the_job_it_ran_as(idle_instance, tmp_path, monkeypatch):
+    (tmp_path / "history.json").write_text("[]", encoding="utf-8")
+    monkeypatch.setattr(main, "history", RenameHistory(tmp_path / "history.json"))
+    source = tmp_path / "Movie.2010.mkv"
+    source.write_bytes(b"data")
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+
+    body = client.post("/api/rename", json={
+        "operations": [{"original": str(source),
+                        "new_path": str(tmp_path / "lib" / "Movie (2010).mkv")}],
+        "action": "move"}).json()
+
+    assert body["success"] == 1
+    assert body["job_id"]                   # the client can cancel/poll its own run
+    assert main.jobs.active is None          # and the instance is free again
+
+
+# ── between processes ────────────────────────────────────────────────────
+
+def test_a_held_library_refuses_a_second_batch(tmp_path, store):
+    """The in-process coordinator cannot see another process. This is what
+    tells the CLI that the desktop app is mid-batch."""
+    source = tmp_path / "Movie.2010.mkv"
+    source.write_bytes(b"data")
+    operations = [{"original": str(source),
+                   "new_path": str(tmp_path / "lib" / "Movie (2010).mkv")}]
+
+    holder = FileLock(store.library.path)
+    with holder.hold(LIBRARY_LOCK_TIMEOUT, "rename") as held:
+        assert held is True
+        with pytest.raises(Busy) as refused:
+            main._rename_sync(operations, RenameAction.MOVE, "batch-1",
+                              {"current": 0, "total": 1, "file": ""},
+                              None, None, store.library)
+
+    assert "another cinesort process is busy" in str(refused.value).lower()
+    assert source.exists()                  # refused before anything moved
+
+
+def test_the_batch_runs_once_the_library_is_free(tmp_path, store):
+    source = tmp_path / "Movie.2010.mkv"
+    source.write_bytes(b"data")
+    destination = tmp_path / "lib" / "Movie (2010).mkv"
+
+    results, _ = main._rename_sync(
+        [{"original": str(source), "new_path": str(destination)}],
+        RenameAction.MOVE, "batch-1", {"current": 0, "total": 1, "file": ""},
+        None, None, store.library)
+
+    assert results[0]["success"] is True
+    assert destination.read_bytes() == b"data"
+
+
+def test_concurrent_processes_do_not_lose_history_writes(tmp_path):
+    """Measured at 20 of 50 surviving before the lock, with one process
+    crashing on the shared staging file."""
+    (tmp_path / "history.json").write_text("[]", encoding="utf-8")
+
+    def write_batches(tag):
+        inner = RenameHistory(tmp_path / "history.json")
+        for index in range(15):
+            inner.add_batch([HistoryEntry(
+                id=f"{tag}-{index}", timestamp="t", action="move",
+                original=f"/a/{tag}{index}", destination=f"/b/{tag}{index}",
+                success=True, batch_id=f"{tag}-{index}")])
+
+    children = []
+    for tag in ("alpha", "beta", "gamma"):
+        pid = os.fork()
+        if pid == 0:
+            try:
+                write_batches(tag)
+            finally:
+                os._exit(0)
+        children.append(pid)
+    statuses = [os.waitpid(pid, 0)[1] for pid in children]
+
+    rows = json.loads((tmp_path / "history.json").read_text())
+    assert statuses == [0, 0, 0]            # nobody crashed on the staging file
+    assert len({row["id"] for row in rows}) == 45
+
+
+def test_a_filesystem_without_locks_does_not_block_the_work(tmp_path, capsys):
+    """An NFS or CIFS data directory may not implement flock. Refusing to work
+    would be worse than running unserialized — the per-file no-clobber commits
+    are what keep data safe either way."""
+    import errno
+    import fcntl
+
+    lock = FileLock(tmp_path / "library.lock")
+
+    def unsupported(*args, **kwargs):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    original = fcntl.flock
+    fcntl.flock = unsupported
+    try:
+        with lock.hold(LIBRARY_LOCK_TIMEOUT, "rename") as held:
+            assert held is True
+    finally:
+        fcntl.flock = original
+
+    assert lock.unsupported is True
+    assert "does not support locking" in capsys.readouterr().out

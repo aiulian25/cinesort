@@ -17,6 +17,9 @@ services:
     ports:
       - "8888:8888"
     environment:
+      # Numeric and non-zero, same contract as docker-compose.yml: an id
+      # CineSort cannot apply, or a data volume the account cannot write,
+      # stops the container with an explanation instead of starting.
       - PUID=1000
       - PGID=1000
       # Optional: get yours at https://www.themoviedb.org/settings/api

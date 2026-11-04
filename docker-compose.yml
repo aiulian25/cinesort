@@ -3,25 +3,59 @@ services:
     image: aiulian25/cinesort:latest
     container_name: cinesort
     ports:
-      # The API is unauthenticated: anyone who can reach this port can browse
-      # and move files in the mounts below. Bind it to localhost
-      # ("127.0.0.1:8888:8888") unless the LAN is trusted, and see
-      # CINESORT_SCOPE_TO_BROWSE_ROOTS below.
-      - "8888:8888"
+      # Loopback by default: this API can browse and move files in the mounts
+      # below, so it is not published to the network until you say so.
+      # To reach CineSort from another machine, set CINESORT_TOKEN below and
+      # change this to "8888:8888" (or "192.168.1.5:8888:8888" for one
+      # interface). Without a token CineSort refuses to act on anything that
+      # arrives from outside this machine.
+      - "127.0.0.1:8888:8888"
     environment:
-      # User/Group IDs for file permissions (match your host user)
-      # Run 'id -u' and 'id -g' on your host to get your IDs
+      # User/Group IDs for file permissions (match your host user).
+      # Run 'id -u' and 'id -g' on your host to get your IDs.
+      #
+      # Both must be numeric and non-zero: CineSort refuses to start on
+      # anything else rather than silently falling back to 1000, and refuses
+      # PUID=0 because it can move and delete anything it can reach. If an
+      # id cannot be applied, or the account cannot write the data volume,
+      # the container stops with an explanation instead of starting and
+      # failing at the first rename.
       - PUID=1000
       - PGID=1000
+
+      # Deliberate root mode, if you really want it (a NAS that runs
+      # everything as root). Accepts PUID=0/PGID=0 and skips the id checks.
+      # - CINESORT_ALLOW_ROOT=1
+      #
+      # Alternatively set `user: "1000:1000"` on this service instead of
+      # PUID/PGID. That is supported: the entrypoint cannot change identity
+      # then, says so, and verifies the volume is already writable by that
+      # account. The two are alternatives, not a pair.
       
       # Optional: Custom TMDb API key (get yours at https://www.themoviedb.org/settings/api)
       # Required for TV + movie metadata. Without it the TMDb source is disabled.
       # - TMDB_API_KEY=your_tmdb_api_key_here
 
+      # REQUIRED to reach CineSort from another machine: a secret of your
+      # choosing. Every API request must carry it, so open the app at
+      # http://<host>:8888/#token=<the same secret> (the fragment is never
+      # sent to the server, so it stays out of the access log). Generate one
+      # with: openssl rand -hex 32
+      # - CINESORT_TOKEN=paste_a_long_random_secret_here
+
+      # Alternative to the token, for an instance that already sits behind a
+      # reverse proxy doing its own authentication. CineSort then trusts
+      # anything that reaches it, so the proxy MUST be the only route to this
+      # port. Cross-site requests are still refused either way.
+      # - CINESORT_ALLOW_UNAUTHENTICATED=1
+      # Needed when that proxy presents a different hostname than it forwards
+      # to (comma-separated, scheme included):
+      # - CINESORT_ALLOWED_ORIGINS=https://cinesort.example.com
+
       # Optional hardening: confine scanning, renaming and watch rules to the
       # browsable roots (/mnt, /media, plus CINESORT_BROWSE_ROOTS) instead of
-      # anywhere the container user can reach. Recommended whenever the port
-      # below is published beyond 127.0.0.1 — the API has no authentication.
+      # anywhere the container user can reach. Recommended for any instance
+      # reachable beyond 127.0.0.1, token or not.
       # - CINESORT_SCOPE_TO_BROWSE_ROOTS=1
 
       # Optional: OMDb API key — enables IMDb data + adult-title fallback

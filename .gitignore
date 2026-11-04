@@ -18,7 +18,9 @@ htmlcov/
 # Node.js
 node_modules/
 npm-debug.log*
-package-lock.json
+# package-lock.json is TRACKED on purpose: it is the only record of which
+# versions a build actually resolved, and it is what makes an advisory
+# reviewable in a diff instead of in somebody's node_modules.
 
 # Build artifacts
 dist/
@@ -33,13 +35,10 @@ decompiled/
 # re-include from an excluded DIRECTORY, hence "tools/*" rather than "tools/".
 tools/*
 !tools/gen_token_table.py
+!tools/gen_requirements_lock.py
 META-INF/
 net/
 # build/ and electron/ are Electron source — tracked intentionally
-
-# Node.js files
-package.json
-package-lock.json
 
 # Icons (app icon in app/ is enough)
 icon.png

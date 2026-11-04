@@ -1,4 +1,20 @@
-fastapi>=0.100.0
-uvicorn[standard]>=0.22.0
-httpx>=0.24.0
-pydantic>=2.0.0
+# Production dependencies, pinned.
+#
+# Pinned, not ranged: this file is the input to every runtime repair (the
+# desktop shell rebuilds a venv from it when the bundled one cannot be used)
+# and its fingerprint is what tells the shell a runtime still matches the app
+# — see electron/runtime.js. A range makes both meaningless: two machines
+# "satisfying" it can hold different code, and the fingerprint cannot notice a
+# resolver picking pydantic 1.x beside a FastAPI that needs 2.
+#
+# Versions are the ones this tree is tested against. Bump deliberately, run
+# the suite, and rebuild the bundled venv in the same change.
+#
+# This file is the human input; requirements.lock is what the Docker image
+# installs, and it pins the transitive tree with hashes as well. Regenerate it
+# in the same change (tools/gen_requirements_lock.py) — tests/test_release_gate.py
+# fails when the two disagree.
+fastapi==0.141.1
+uvicorn[standard]==0.54.0
+httpx==0.28.1
+pydantic==2.13.5

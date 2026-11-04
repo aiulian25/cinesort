@@ -1,6 +1,6 @@
 {
   "name": "cinesort",
-  "version": "1.6.1",
+  "version": "1.7.0",
   "description": "CineSort - Professional media file organizer with smart metadata matching",
   "main": "electron/main.js",
   "author": {
@@ -14,12 +14,19 @@
     "docker:build": "docker build --build-arg PYTHON_VERSION=3.11 --build-arg APP_VERSION=$npm_package_version -t cinesort:latest -t cinesort:$npm_package_version .",
     "docker:setup": "[ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] || docker run --rm --privileged tonistiigi/binfmt --install arm64; docker buildx inspect cinesort-builder >/dev/null 2>&1 || docker buildx create --name cinesort-builder --driver docker-container --bootstrap",
     "docker:release": "npm run docker:setup && docker buildx build --builder cinesort-builder --platform linux/amd64,linux/arm64 --build-arg PYTHON_VERSION=3.11 --build-arg APP_VERSION=$npm_package_version -t aiulian25/cinesort:$npm_package_version -t aiulian25/cinesort:latest --push .",
+    "test": "npm run test:python && npm run test:node",
+    "test:python": "PYTHONPATH=.devtools .venv/bin/python3 -m pytest tests/ -q",
+    "test:node": "node --test tests/electron/*.test.js tests/frontend/*.test.js",
+    "verify": "npm test",
+    "predocker:release": "npm run verify",
+    "pregh:upload": "npm run verify",
     "gh:upload": "gh release upload v$npm_package_version dist/CineSort-$npm_package_version.AppImage dist/CineSort-$npm_package_version-arm64.AppImage dist/cinesort_${npm_package_version}_amd64.deb dist/cinesort_${npm_package_version}_arm64.deb dist/cinesort-$npm_package_version.x86_64.rpm dist/cinesort-$npm_package_version.aarch64.rpm --clobber",
-    "release": "npm run build && npm run docker:release && npm run gh:upload"
+    "release": "npm run verify && npm run build && npm run docker:release && npm run gh:upload"
   },
   "build": {
     "appId": "com.cinesort.app",
     "productName": "CineSort",
+    "beforePack": "build/before-pack.js",
     "linux": {
       "target": [
         { "target": "AppImage", "arch": ["x64", "arm64"] },
@@ -70,7 +77,7 @@
     "asar": false
   },
   "devDependencies": {
-    "electron": "^43.4.0",
+    "electron": "^43.8.7",
     "electron-builder": "^25.1.8"
   }
 }

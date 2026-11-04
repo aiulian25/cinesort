@@ -41,18 +41,35 @@ RUN apt-get update && \
         gosu \
     && rm -rf /var/lib/apt/lists/*
 
+# NOT installed here: libchromaprint-tools (fpcalc), the local half of
+# acoustic identification (FEAT-011). Measured on this tree, adding it takes
+# the image from 276 MB to 481 MB — it pulls the FFmpeg decoding libraries —
+# and the feature is an opt-in fallback that also needs an AcoustID API key
+# the user registers themselves. Charging every user 205 MB for something
+# off by default is the wrong default; CineSort detects fpcalc at runtime and
+# says what is missing. To add it, build a one-line derived image (see
+# "Identify from audio" in README.md) or mount a binary and point
+# CINESORT_FPCALC at it.
+
 # Create application directory
 WORKDIR /app
 
 # Copy requirements first for better layer caching
-COPY requirements.txt .
+COPY requirements.txt requirements.lock ./
 
-# Install Python dependencies, then drop the packaging tools. setuptools and
-# wheel are build-time only — nothing in the app imports them at runtime — but
-# the base image's copies (and setuptools' vendored jaraco.context) keep
-# showing up as HIGH findings. Removing them is strictly safer than shipping
-# unused vulnerable code.
-RUN pip install --no-cache-dir -r requirements.txt && \
+# Install from the LOCK, not the requirements: requirements.txt pins the four
+# direct dependencies and leaves eighteen transitive ones to whatever the
+# resolver feels like on the day, so two builds of the same tag shipped
+# different code. --require-hashes additionally refuses anything whose bytes
+# are not one of the artifacts PyPI published for that version — it fails the
+# build rather than installing a substituted file. Regenerate the lock with
+# tools/gen_requirements_lock.py after touching requirements.txt.
+#
+# Then drop the packaging tools. setuptools and wheel are build-time only —
+# nothing in the app imports them at runtime — but the base image's copies
+# (and setuptools' vendored jaraco.context) keep showing up as HIGH findings.
+# Removing them is strictly safer than shipping unused vulnerable code.
+RUN pip install --no-cache-dir --require-hashes -r requirements.lock && \
     pip uninstall -y setuptools wheel
 
 # Copy application code
@@ -67,7 +84,23 @@ RUN [ "$APP_VERSION" = "dev" ] || \
     python -c "import sys, app; sys.exit(0 if app.__version__ == '$APP_VERSION' else 1)" || \
     { echo "APP_VERSION=$APP_VERSION does not match app/__init__.py"; exit 1; }
 
-# Create non-root user and necessary directories
+# The privilege-drop contract, in one place because it is easy to read this
+# image as root-by-default and conclude the wrong thing:
+#
+#   * there is NO `USER` directive on purpose. The entrypoint starts as root,
+#     because only root can set this account's ids to the PUID/PGID an
+#     operator asked for, and then drops to it with gosu — which execs, so
+#     the app is still PID 1 and still receives signals.
+#   * PUID/PGID must be numeric and non-zero. docker-entrypoint.sh refuses
+#     anything else before it touches the filesystem, so "runs as a non-root
+#     user" is a property of the image rather than of the compose file. The
+#     one documented exception is CINESORT_ALLOW_ROOT=1.
+#   * starting the container with an explicit `user:` is supported. The
+#     entrypoint notices it cannot change identity, says PUID/PGID do not
+#     apply, and checks the state directory is writable by whoever it is.
+#   * it never chowns the volume recursively. Only the state directory, its
+#     config/ and history.json — anything else an operator put in /data is
+#     theirs.
 RUN groupadd -g 1000 cinesort && \
     useradd -u 1000 -g cinesort -s /bin/bash -m cinesort && \
     mkdir -p /data /media && \
@@ -82,8 +115,11 @@ EXPOSE 8888
 
 # Health check - verify API is responding. Shell form: ${CINESORT_PORT} is
 # expanded by /bin/sh at CHECK time, so the probe follows a custom port.
+# /api/health, not /: it answers with two words instead of the whole UI, and
+# it is the one endpoint served without the API token — to loopback only, which
+# is where this probe runs. Nothing in its answer is useful to anyone else.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-    CMD curl -f http://localhost:${CINESORT_PORT:-8888}/ || exit 1
+    CMD curl -f http://localhost:${CINESORT_PORT:-8888}/api/health || exit 1
 
 # Volume for persistent data
 VOLUME ["/data", "/media"]

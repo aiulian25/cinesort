@@ -1,0 +1,114 @@
+# The gate that runs on someone else's machine.
+#
+# Deliberately small: the suites that exist today, on the Python the Docker
+# image uses, plus a build of that image from the tracked lock. A full
+# distro/architecture artifact matrix is the expensive half of this and is not
+# here yet — see FIX-029 in the audit. What this does buy is that a pull
+# request cannot be green while the regression suite is red, and that the
+# hash-pinned lock is proven installable before a release is cut from it.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.11"
+  NODE_VERSION: "22"
+
+jobs:
+  tests:
+    name: Regression suites
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # The production dependencies come from the lock, exactly as the image
+      # installs them; pytest stays out of that environment for the same
+      # reason it stays out of .venv locally (it would ship in the packages).
+      - name: Install production dependencies from the lock
+        run: pip install --require-hashes -r requirements.lock
+
+      - name: Install the dev-only test runner
+        run: pip install --target .devtools "pytest>=8.0"
+
+      - name: Python regressions
+        run: PYTHONPATH=.devtools python -m pytest tests/ -q
+
+      - name: Node regressions
+        run: node --test tests/electron/*.test.js tests/frontend/*.test.js
+
+  image:
+    name: Docker image builds and answers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build from the tracked lock
+        run: docker build --build-arg PYTHON_VERSION=${{ env.PYTHON_VERSION }} -t cinesort:ci .
+
+      # Artifact smoke test: the CLI runs and the backend answers, with its
+      # state in a directory created for this run and thrown away after it.
+      - name: CLI starts
+        run: docker run --rm --entrypoint python cinesort:ci -m app.cli --version
+
+      - name: Backend answers with isolated state
+        run: |
+          mkdir -p "$RUNNER_TEMP/cinesort-data"
+          docker run -d --rm --name cinesort-ci -p 8888:8888 \
+            -v "$RUNNER_TEMP/cinesort-data:/data" cinesort:ci
+          for attempt in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8888/api/health && break
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8888/api/health
+          docker stop cinesort-ci
+
+      # Identity and state handling, in real containers: invalid and root
+      # ids, a moved CINESORT_DATA_DIR, an unwritable volume, an explicit
+      # `user:`, and somebody else's files left alone.
+      - name: Entrypoint behaviour
+        run: tests/test_entrypoint.sh cinesort:ci
+
+  dependencies:
+    name: Dependency inventory
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # Production and build dependencies are different trees with different
+      # exposure, and reporting them together is how a build-time finding gets
+      # argued about as if it shipped to users. Nothing under node_modules
+      # reaches a user: package.json packs only electron/** and app/**.
+      - name: Production Python tree
+        run: grep -E '^[A-Za-z0-9_.-]+==' requirements.lock
+
+      - name: Install the build chain from the lock
+        run: npm ci --ignore-scripts
+
+      - name: Production JavaScript advisories
+        run: npm audit --omit=dev
+
+      # Reported, not enforced: the build chain carries known advisories that
+      # only an electron-builder upgrade clears, and that upgrade has to be
+      # validated against all six package targets. Making this step fail would
+      # leave CI red until then, which teaches people to ignore it.
+      - name: Build-chain advisories (informational)
+        run: npm audit || true

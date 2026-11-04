@@ -18,6 +18,7 @@ process user's filesystem permissions (PUID/PGID + mounted volumes in Docker).
 """
 
 import json
+import math
 from pathlib import Path
 from typing import Optional
 
@@ -36,13 +37,24 @@ def _clamped_confidence(value) -> Optional[float]:
 
     Anything unparseable is None rather than 0: a typo in the config must not
     silently turn a rule into "rename whatever you matched, at any confidence".
+    NaN and infinity are unparseable for the same reason — NaN survives the
+    clamp (every comparison with it is false) and would then compare false
+    against every score, so a rule carrying one would hold its whole folder
+    forever without ever saying why.
+
+    A floor BELOW the deployment's review threshold is kept as written and
+    raised where it is applied, so the number the user typed is what the
+    Settings card shows them.
     """
     if value is None or value == "":
         return None
     try:
-        return min(1.0, max(0.0, float(value)))
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    if not math.isfinite(number):
+        return None
+    return min(1.0, max(0.0, number))
 
 
 def watches_file() -> Path:

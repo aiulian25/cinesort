@@ -92,3 +92,44 @@ def test_the_art_move_is_undoable(album):
     assert ok, message
     assert (source / "cover.jpg").exists()
     assert not (destination / "cover.jpg").exists()
+
+
+# ── FIX-002: the art move goes through the same no-clobber commit ────────
+
+def test_a_link_where_the_art_goes_is_left_alone(album):
+    """exists() follows links, so a link the user put at cover.jpg read as
+    free and the move replaced it. Art is a file they never selected — it may
+    not quietly take a name that is already spoken for."""
+    source, destination = album
+    destination.mkdir(parents=True)
+    curated = destination.parent / "shared-cover.jpg"
+    curated.write_bytes(b"shared art")
+    (destination / "cover.jpg").symlink_to(curated)
+
+    run_rename(source, destination)
+
+    assert (destination / "cover.jpg").is_symlink()
+    assert curated.read_bytes() == b"shared art"
+    assert (source / "cover.jpg").exists()
+
+
+def test_art_that_loses_the_race_is_reported_not_overwritten(album, monkeypatch):
+    """A cover appearing between the check and the move belongs to whoever put
+    it there; the batch records the failure instead of erasing it."""
+    import app.core.renamer as primitives
+    source, destination = album
+    destination.mkdir(parents=True)
+    real_claim = primitives.claim_path
+
+    def claim_after_a_competitor(path):
+        if path.name == "cover.jpg":
+            path.write_bytes(b"theirs")
+        real_claim(path)
+
+    monkeypatch.setattr(primitives, "claim_path", claim_after_a_competitor)
+    _, history = run_rename(source, destination)
+
+    art = [e for e in history if e.destination.endswith("cover.jpg")]
+    assert len(art) == 1 and art[0].success is False
+    assert (destination / "cover.jpg").read_bytes() == b"theirs"
+    assert (source / "cover.jpg").read_bytes() == b"\xff\xd8art"

@@ -18,10 +18,12 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from conftest import LOOPBACK_BASE_URL          # noqa: E402
+
 import app.main as main                                     # noqa: E402
 from app.core.prefs import (                                 # noqa: E402
-    MAX_CUSTOM_PRESETS, MAX_PRESET_LABEL, MAX_TEMPLATE,
-    load_prefs, prefs_file, save_prefs,
+    INITIAL_REVISION, MAX_CUSTOM_PRESETS, MAX_PRESET_LABEL, MAX_TEMPLATE,
+    PrefsConflict, load_prefs, prefs_file, save_prefs,
 )
 
 
@@ -32,7 +34,7 @@ def isolated(monkeypatch, tmp_path):
 
 @pytest.fixture
 def client():
-    return TestClient(main.app)
+    return TestClient(main.app, base_url=LOOPBACK_BASE_URL)
 
 
 # ── storage ──────────────────────────────────────────────────────────────
@@ -59,6 +61,86 @@ def test_a_save_merges_rather_than_replaces():
 
     assert merged["template"] == "{n} ({y})"
     assert merged["custom_presets"] == [{"label": "Mine", "template": "{n}"}]
+
+
+def test_an_empty_destination_is_stored_as_a_cleared_one():
+    """Clearing the destination is a choice, not a missing value — a client
+    that reads prefs next has to see it gone."""
+    save_prefs({"destination": "/library"})
+    assert save_prefs({"destination": ""})["destination"] == ""
+    assert load_prefs()["destination"] == ""
+
+
+# ── revisions ────────────────────────────────────────────────────────────
+
+def write_legacy(payload: dict) -> None:
+    prefs_file().parent.mkdir(parents=True, exist_ok=True)
+    prefs_file().write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_a_file_from_before_revisions_loads_as_the_first_one():
+    write_legacy({"template": "{n}", "custom_presets": [{"label": "Old", "template": "{n}"}]})
+    legacy = load_prefs()
+
+    assert legacy["revision"] == INITIAL_REVISION
+    assert legacy["template"] == "{n}"
+    assert legacy["custom_presets"] == [{"label": "Old", "template": "{n}"}]
+
+
+@pytest.mark.parametrize("stored", [0, -3, "7", None, {}])
+def test_an_unusable_revision_reads_as_the_first_one(stored):
+    write_legacy({"template": "{n}", "revision": stored})
+    assert load_prefs()["revision"] == INITIAL_REVISION
+
+
+def test_every_save_moves_the_revision_on():
+    first = save_prefs({"template": "{n}"})["revision"]
+    assert save_prefs({"template": "{n} ({y})"})["revision"] == first + 1
+
+
+def test_a_save_that_quotes_no_revision_still_applies():
+    """The CLI and any older client save without one, and neither of them
+    edits presets — refusing them would break working deployments."""
+    save_prefs({"template": "{n}"})
+    assert save_prefs({"action": "move"})["action"] == "move"
+
+
+def test_a_stale_save_is_refused_with_the_state_that_won():
+    save_prefs({"template": "{n}"})
+    read = load_prefs()
+    save_prefs({"template": "{n} ({y})", "revision": read["revision"]})   # another browser
+
+    with pytest.raises(PrefsConflict) as refused:
+        save_prefs({"template": "{n}/{t}", "revision": read["revision"]})
+
+    assert refused.value.current["template"] == "{n} ({y})"
+    assert load_prefs()["template"] == "{n} ({y})"
+
+
+def test_two_independent_preset_additions_both_survive():
+    """The lost update this revision exists for: each browser adds one preset
+    to the list it read, and the slower save used to delete the other's."""
+    save_prefs({"custom_presets": [{"label": "X", "template": "{n}"}]})
+    first, second = load_prefs(), load_prefs()
+
+    save_prefs({"custom_presets": first["custom_presets"] + [{"label": "A", "template": "{a}"}],
+                "revision": first["revision"]})
+    with pytest.raises(PrefsConflict) as refused:
+        save_prefs({"custom_presets": second["custom_presets"] + [{"label": "B", "template": "{b}"}],
+                    "revision": second["revision"]})
+
+    # What the client then does with the state it was handed back.
+    won = refused.value.current
+    merged = save_prefs({"custom_presets": won["custom_presets"] + [{"label": "B", "template": "{b}"}],
+                         "revision": won["revision"]})
+    assert [p["label"] for p in merged["custom_presets"]] == ["X", "A", "B"]
+
+
+def test_the_write_leaves_no_temporary_file_behind_and_is_owner_only():
+    save_prefs({"template": "{n}"})
+
+    assert oct(prefs_file().stat().st_mode & 0o777) == "0o600"
+    assert sorted(p.name for p in prefs_file().parent.iterdir()) == ["prefs.json"]
 
 
 # ── bounds ───────────────────────────────────────────────────────────────
@@ -113,6 +195,17 @@ def test_a_partial_update_leaves_everything_else_alone(client):
     assert prefs["action"] == "move"
     assert prefs["template"] == "{n}"
     assert prefs["custom_presets"] == [{"label": "A", "template": "{n}"}]
+
+
+def test_a_stale_save_is_refused_by_the_api_with_the_state_that_won(client):
+    client.put("/api/prefs", json={"template": "{n}"})
+    read = client.get("/api/prefs").json()
+    client.put("/api/prefs", json={"template": "{n} ({y})", "revision": read["revision"]})
+
+    refused = client.put("/api/prefs", json={"template": "{n}/{t}", "revision": read["revision"]})
+
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["current"]["template"] == "{n} ({y})"
 
 
 def test_the_file_on_disk_is_readable_json(client, tmp_path):

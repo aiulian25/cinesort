@@ -34,13 +34,26 @@ def library(tmp_path):
     return media
 
 
+# Port 1 is reserved and nothing listens on it: every provider request
+# fails with a refused connection instead of reaching the internet.
+OFFLINE_PROXY = "http://127.0.0.1:1"
+
+
 def run_cli(*args, cwd=None, env=None, stdin=subprocess.DEVNULL):
     environment = {
         **os.environ,
-        # No provider calls, no shared state with the developer's install.
+        # No shared state with the developer's install.
         "TMDB_API_KEY": "", "OMDB_API_KEY": "",
         "CINESORT_DATA_DIR": str(Path(cwd or ".") / "data") if cwd else "",
         "CINESORT_UPDATE_CHECK": "0",
+        # And no provider calls — which emptying the keys does NOT achieve on
+        # its own, because TVmaze needs none. These tests were reaching the
+        # live TVmaze API, so their outcome depended on its catalogue; a
+        # refused proxy makes every provider request fail here, immediately
+        # and identically, which is what "no provider calls" has to mean in a
+        # test. httpx reads these from the environment by default.
+        "HTTP_PROXY": OFFLINE_PROXY, "HTTPS_PROXY": OFFLINE_PROXY,
+        "ALL_PROXY": OFFLINE_PROXY, "NO_PROXY": "",
         **(env or {}),
     }
     return subprocess.run(
@@ -229,3 +242,62 @@ def test_scanning_the_extras_folder_directly_returns_its_files(library_with_samp
     assert proc.returncode == EXIT_OK, proc.stderr
     data = json.loads(proc.stdout)
     assert [f["filename"] for f in data["files"]] == ["making-of.mkv"]
+
+
+# ── FIX-023: stdout is the protocol, diagnostics are not ────────────────
+#
+# The backend printed provider warnings with a bare print(), i.e. to stdout —
+# the same stream `--json` writes its document to, so a single flaky provider
+# made the output unparseable for the tool reading it.
+
+def test_json_stdout_stays_one_document_while_providers_fail(library, tmp_path):
+    """Every provider request fails here (refused proxy), so the warning paths
+    all run — and stdout must still be exactly one JSON value."""
+    proc = run_cli("match", str(library), "--json", cwd=tmp_path)
+
+    data = json.loads(proc.stdout)            # raises if anything else leaked
+    assert isinstance(data, dict)
+    assert len(data["results"]) == 2
+    assert proc.stdout.lstrip().startswith("{") and proc.stdout.rstrip().endswith("}")
+
+
+def test_the_provider_diagnostics_are_on_stderr(library, tmp_path):
+    proc = run_cli("match", str(library), "--json", cwd=tmp_path)
+
+    assert "[WARN]" not in proc.stdout
+    assert "[WARN]" in proc.stderr or "could not be reached" in proc.stderr
+
+
+def test_a_failing_provider_is_reported_as_a_classified_failure(library, tmp_path):
+    proc = run_cli("match", str(library), "--json", cwd=tmp_path)
+    data = json.loads(proc.stdout)
+
+    assert data["provider_failures"], "a refused connection must be reported"
+    kinds = {f["kind"] for f in data["provider_failures"]}
+    assert kinds <= {"network", "timeout", "unknown"}, kinds
+    assert all(f["fatal"] is False for f in data["provider_failures"])
+    # And the human sentence is the one the UI shows, not a bare exception.
+    assert any("could not be reached" in f["message"] or "did not answer" in f["message"]
+               for f in data["provider_failures"])
+
+
+def test_a_key_in_a_provider_url_is_never_printed(library, tmp_path):
+    proc = run_cli("match", str(library), "--json",
+                   cwd=tmp_path, env={"TMDB_API_KEY": "SECRETKEY123"})
+
+    assert "SECRETKEY123" not in proc.stdout
+    assert "SECRETKEY123" not in proc.stderr
+
+
+def test_the_show_source_flag_is_accepted_and_validated(library, tmp_path):
+    """A pick's id belongs to the provider that produced it; an ambiguous
+    fallback prints which, and this is how the answer carries it back."""
+    refused = run_cli("match", str(library), "--show-id", "1", "--show-source", "netflix",
+                      cwd=tmp_path)
+    assert refused.returncode != EXIT_OK
+    assert "--show-source" in refused.stderr
+
+    accepted = run_cli("match", str(library), "--json",
+                       "--show-id", "1", "--show-name", "Show",
+                       "--show-source", "tvmaze", cwd=tmp_path)
+    json.loads(accepted.stdout)               # still one document

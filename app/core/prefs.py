@@ -19,10 +19,11 @@ every one of them is bounded — an unbounded "template" is a disk-filler.
 """
 
 import json
+import threading
 from pathlib import Path
 from typing import Optional
 
-from app.core.config import config_file
+from app.core.config import config_file, write_private
 
 # Matches CUSTOM_PRESETS_MAX in app/static/app.js — the UI refuses a 13th, and
 # so does this, so a hand-edited file cannot smuggle more in.
@@ -36,6 +37,33 @@ ALLOWED_DATASOURCES = {"tmdb", "tvmaze", "omdb", "musicbrainz"}
 # and an action this build does not know should be dropped on load rather than
 # rejected — a newer client's preference must not brick an older backend.
 MAX_ACTION = 32
+
+# Every stored file carries one. A save may quote the revision it read, and a
+# quote that no longer matches is refused rather than applied — the previous
+# behavior merged top-level fields but REPLACED the preset list, so of two
+# browsers that each added a preset to the same list, the slower one's save
+# silently deleted the other's.
+INITIAL_REVISION = 1
+
+# One process, one file: the refusal above only means something if the
+# read-compare-write between two savers cannot interleave. The window is
+# microseconds, and a lock is cheaper than reasoning about which caller is on
+# the event loop and which is on a watch thread.
+_save_lock = threading.Lock()
+
+
+class PrefsConflict(Exception):
+    """A save quoted a revision that is no longer the stored one.
+
+    Carries the current preferences, because the client cannot resolve
+    anything without them: it has to merge its own change into this state and
+    quote the revision that came with it.
+    """
+
+    def __init__(self, current: dict):
+        super().__init__("These preferences were changed somewhere else since "
+                         "this browser read them")
+        self.current = current
 
 
 def prefs_file() -> Path:
@@ -93,6 +121,18 @@ def _clean(raw: dict) -> dict:
     return out
 
 
+def _stored_revision(raw: dict) -> int:
+    """The revision in `raw`, or the initial one.
+
+    A file written before revisions existed is current, not suspect: it loads
+    as revision 1 rather than being discarded or treated as a conflict.
+    """
+    revision = raw.get("revision")
+    if isinstance(revision, int) and revision > 0:
+        return revision
+    return INITIAL_REVISION
+
+
 def load_prefs() -> dict:
     f = prefs_file()
     if not f.is_file():
@@ -101,7 +141,9 @@ def load_prefs() -> dict:
         raw = json.loads(f.read_text(encoding="utf-8"))
     except Exception:
         return {}   # malformed file degrades to no prefs, never a crash
-    return _clean(raw)
+    if not isinstance(raw, dict):
+        return {}
+    return {**_clean(raw), "revision": _stored_revision(raw)}
 
 
 def save_prefs(raw: dict) -> dict:
@@ -109,6 +151,11 @@ def save_prefs(raw: dict) -> dict:
 
     A MERGE, not a replace: one browser saving its template must not wipe the
     custom presets another browser is about to read.
+
+    When `raw` carries a "revision", it is the revision the caller read, and a
+    stale one raises PrefsConflict instead of overwriting. A save without one
+    still applies — the CLI and older clients do not track revisions, and
+    neither of them edits presets.
     """
     if not isinstance(raw, dict):
         raise ValueError("prefs must be an object")
@@ -116,10 +163,15 @@ def save_prefs(raw: dict) -> dict:
             len(raw["custom_presets"]) > MAX_CUSTOM_PRESETS:
         raise ValueError(f"At most {MAX_CUSTOM_PRESETS} custom presets are supported")
 
-    merged = {**load_prefs(), **_clean(raw)}
-    f = prefs_file()
-    f.parent.mkdir(parents=True, exist_ok=True)
-    tmp = f.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(merged, indent=2), encoding="utf-8")
-    tmp.replace(f)
+    quoted = raw.get("revision")
+    with _save_lock:
+        stored = load_prefs()
+        current = stored.get("revision", INITIAL_REVISION)
+        if isinstance(quoted, int) and quoted != current:
+            raise PrefsConflict(stored)
+
+        merged = {**stored, **_clean(raw), "revision": current + 1}
+        f = prefs_file()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        write_private(f, json.dumps(merged, indent=2))
     return merged

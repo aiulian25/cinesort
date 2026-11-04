@@ -6,6 +6,7 @@ blank field, an inverted pair, an out-of-range number, a hand-edited config
 file. None of them may quietly lower the bar.
 """
 
+import os
 import sys
 from pathlib import Path
 
@@ -14,18 +15,53 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from conftest import LOOPBACK_BASE_URL          # noqa: E402
+
 import app.main as main                              # noqa: E402
 from app.core.cache import provider_cache            # noqa: E402
+from app.core import config as user_config           # noqa: E402
 from app.core.config import _validate_for            # noqa: E402
+
+
+# Declared before `isolated` and deliberately NOT requesting monkeypatch, so
+# it is set up first and therefore torn down LAST — after monkeypatch has
+# undone its own changes. Ordering matters here: a test that sets a tuning key
+# through the app and THEN monkeypatches it makes monkeypatch record the
+# app-written value and replant it on undo, so a cleanup running inside
+# monkeypatch's lifetime is overwritten by it.
+@pytest.fixture(autouse=True)
+def tuning_environment():
+    """Leave the process environment exactly as it was found.
+
+    Save-and-restore rather than monkeypatch.delenv: these tests make the app
+    WRITE the tuning keys (POST /api/settings and user_config.load_config set
+    os.environ directly), and monkeypatch cannot undo a value it did not set —
+    deleting an absent key records nothing to restore. Measured, this file
+    leaked CINESORT_LOW_CONFIDENCE=0.4, REVIEW_CONFIDENCE=0.9,
+    WATCH_INTERVAL=300 and CACHE_TTL=120 into every test that ran after it,
+    which silently moves the confidence gate those tests are judged against.
+    """
+    before = {key: os.environ.get(key) for key in main.TUNING_KEYS}
+    for key in main.TUNING_KEYS:
+        os.environ.pop(key, None)
+    # config._env_supplied is process state too: a test that snapshots an
+    # environment-supplied key leaves every later save believing the
+    # environment owns it, so a perfectly valid save is reported as
+    # "not applied". Same save-and-restore.
+    supplied = user_config.env_supplied()
+    yield
+    user_config._env_supplied = supplied
+    for key, value in before.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
 
 
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch, tmp_path):
-    """Never touch the developer's ~/.config/cinesort, and start from a clean
-    environment so one test's threshold cannot leak into the next."""
+    """Never touch the developer's ~/.config/cinesort."""
     monkeypatch.setenv("CINESORT_DATA_DIR", str(tmp_path))
-    for key in main.TUNING_KEYS:
-        monkeypatch.delenv(key, raising=False)
     original_ttl = provider_cache.ttl
     yield
     provider_cache.ttl = original_ttl
@@ -33,7 +69,7 @@ def isolated(monkeypatch, tmp_path):
 
 @pytest.fixture
 def client():
-    return TestClient(main.app)
+    return TestClient(main.app, base_url=LOOPBACK_BASE_URL)
 
 
 # ── validation ───────────────────────────────────────────────────────────
@@ -145,8 +181,15 @@ def test_an_environment_value_still_wins_over_the_saved_one(client, monkeypatch)
     """Documented precedence, unchanged: "Existing env vars (e.g. Docker
     compose) always win" (config.load_config). A deployment's admin is not
     overridden by a click in the UI."""
-    client.post("/api/settings", json={"review_confidence": 0.95})
+    # The environment is set FIRST, deliberately. The other way round,
+    # monkeypatch records the value the save had just written and replants it
+    # on undo, which is how this file used to leak REVIEW_CONFIDENCE=0.95
+    # into every test that ran after it.
     monkeypatch.setenv("CINESORT_REVIEW_CONFIDENCE", "0.7")
+    user_config.snapshot_environment()
+
+    client.post("/api/settings", json={"review_confidence": 0.95})
+
     assert main._thresholds()[1] == 0.7
 
 
@@ -211,3 +254,423 @@ def test_a_paused_loop_skips_its_cycle(monkeypatch):
             pass
 
     asyncio.run(run_briefly())   # no AssertionError → the cycle was skipped
+
+
+# ── FIX-024: the settings are one configuration, validated as one ────────
+#
+# Each knob was checked on its own, so a save that sent only `low_confidence`
+# could put it ABOVE the review threshold in force (R11: 0.95 accepted against
+# a 0.6 review) and every match then read as both weak and auto-renameable.
+# Three more seams behind the same finding: the API's bounds were looser than
+# the file's, so an out-of-range value returned success and was discarded;
+# os.environ was updated before the file write, so a failed write left runtime
+# on a value no restart would reproduce; and a hand-edited file was injected
+# without being checked at all.
+
+
+
+TUNING_FIELDS = ("low_confidence", "review_confidence", "watch_interval", "cache_ttl")
+
+
+def effective(client):
+    body = client.get("/api/settings").json()
+    return {field: body[field] for field in TUNING_FIELDS}
+
+
+def test_only_the_low_threshold_is_judged_against_the_one_in_force(client):
+    """R11, the reported case."""
+    before = effective(client)
+    assert before["review_confidence"] == 0.6
+
+    response = client.post("/api/settings", json={"low_confidence": 0.95})
+
+    assert response.status_code == 422
+    errors = response.json()["detail"]["errors"]
+    assert "low_confidence" in errors
+    assert "0.6" in errors["low_confidence"]
+    # Nothing moved, and the refusal says what is in force.
+    assert effective(client) == before
+    assert response.json()["detail"]["effective"]["review_confidence"] == 0.6
+
+
+def test_only_the_review_threshold_is_judged_the_same_way(client):
+    """The mirror image: lowering review under the low threshold in force."""
+    assert client.post("/api/settings", json={"low_confidence": 0.5}).status_code == 200
+
+    response = client.post("/api/settings", json={"review_confidence": 0.4})
+
+    assert response.status_code == 422
+    assert effective(client)["review_confidence"] == 0.6
+
+
+def test_a_coherent_pair_in_one_request_is_accepted(client):
+    body = client.post("/api/settings",
+                       json={"low_confidence": 0.7, "review_confidence": 0.9}).json()
+
+    assert body["effective"]["low_confidence"] == 0.7
+    assert body["effective"]["review_confidence"] == 0.9
+    assert effective(client)["low_confidence"] == 0.7
+
+
+def test_moving_both_past_each_other_in_one_request_is_refused(client):
+    response = client.post("/api/settings",
+                           json={"low_confidence": 0.9, "review_confidence": 0.5})
+    assert response.status_code == 422
+    assert effective(client)["low_confidence"] == 0.4
+
+
+@pytest.mark.parametrize("field, value", [
+    ("watch_interval", 999_999),      # above the file's upper bound
+    ("cache_ttl", 999_999),
+])
+def test_a_value_the_file_cannot_hold_is_refused_not_dropped(client, field, value):
+    """It used to answer 200 and discard the value: the card then showed the
+    old number while the user believed the new one."""
+    before = effective(client)
+
+    response = client.post("/api/settings", json={field: value})
+
+    assert response.status_code == 422
+    assert field in response.json()["detail"]["errors"]
+    assert effective(client) == before
+
+
+def test_the_api_and_the_file_agree_on_the_bounds():
+    """The two layers disagreed, which is how a success could be a no-op."""
+    for key, (low, high) in user_config._NUMERIC_KEYS.items():
+        assert user_config._validate_for(key, str(low))
+        assert user_config._validate_for(key, str(high))
+        assert not user_config._validate_for(key, str(high + 1))
+
+
+# ── a failed write changes nothing ──────────────────────────────────────
+
+requires_unprivileged = pytest.mark.skipif(
+    os.geteuid() == 0, reason="root ignores directory permissions")
+
+
+@requires_unprivileged
+def test_a_failed_write_leaves_the_running_process_alone(client, tmp_path):
+    """os.environ was updated BEFORE the file write, so an unwritable config
+    directory left runtime on a value the next restart would undo."""
+    before = effective(client)
+    config_dir = tmp_path / "config"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "keys.env").write_text("# existing\n", encoding="utf-8")
+    config_dir.chmod(0o500)
+    try:
+        response = client.post("/api/settings", json={"cache_ttl": 123})
+    finally:
+        config_dir.chmod(0o700)
+
+    assert response.status_code == 500
+    assert "could not be written" in response.json()["detail"]["errors"]["file"]
+    assert effective(client) == before
+    assert "CINESORT_CACHE_TTL" not in os.environ
+
+
+def test_a_valid_save_reaches_both_the_file_and_the_process(client, tmp_path):
+    client.post("/api/settings", json={"watch_interval": 120})
+
+    assert os.environ["CINESORT_WATCH_INTERVAL"] == "120"
+    saved = (tmp_path / "config" / "keys.env").read_text(encoding="utf-8")
+    assert "CINESORT_WATCH_INTERVAL=120" in saved
+    # And a restart would read the same thing back.
+    for key in main.TUNING_KEYS:
+        os.environ.pop(key, None)
+    user_config.load_config()
+    assert main._watch_interval() == 120
+
+
+# ── the environment wins, and says so ───────────────────────────────────
+
+def test_an_environment_supplied_value_is_saved_but_not_applied(client, monkeypatch, tmp_path):
+    """The documented precedence, now true of writes as well: the endpoint's
+    docstring claimed env values were left alone while save_config overwrote
+    them, so a UI edit "worked" until the next restart undid it."""
+    monkeypatch.setenv("CINESORT_WATCH_INTERVAL", "300")
+    user_config.snapshot_environment()
+
+    body = client.post("/api/settings", json={"watch_interval": 45}).json()
+
+    assert "watch_interval" in body["not_applied"]
+    assert "environment" in body["not_applied"]["watch_interval"]
+    assert os.environ["CINESORT_WATCH_INTERVAL"] == "300"      # unchanged
+    assert body["effective"]["watch_interval"] == 300
+    # Saved anyway, so it applies wherever that variable is not set.
+    assert "CINESORT_WATCH_INTERVAL=45" in (tmp_path / "config" / "keys.env").read_text()
+
+
+def test_a_file_supplied_value_is_applied_immediately(client, monkeypatch):
+    user_config.snapshot_environment()      # nothing from the environment
+
+    body = client.post("/api/settings", json={"watch_interval": 45}).json()
+
+    assert body["not_applied"] == {}
+    assert body["effective"]["watch_interval"] == 45
+
+
+# ── a hand-edited file cannot widen a gate ──────────────────────────────
+
+def write_config(tmp_path, text):
+    config_dir = tmp_path / "config"
+    # 0700, as the app creates it (FIX-025) — a looser mode is a finding of
+    # its own and would add its own diagnostic to the ones under test here.
+    config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    config_dir.chmod(0o700)
+    (config_dir / "keys.env").write_text(text, encoding="utf-8")
+
+
+def test_an_inverted_pair_in_the_file_falls_back_to_the_defaults(tmp_path, monkeypatch):
+    """Each value is in range on its own; together they open the auto-rename
+    gate for everything a watch rule matches."""
+    write_config(tmp_path, "CINESORT_LOW_CONFIDENCE=0.9\nCINESORT_REVIEW_CONFIDENCE=0\n")
+
+    user_config.load_config()
+
+    assert main._thresholds() == (main.DEFAULT_LOW_CONFIDENCE,
+                                  main.DEFAULT_REVIEW_CONFIDENCE)
+    assert any("inconsistent" in problem for problem in user_config.load_problems)
+
+
+def test_an_out_of_range_value_in_the_file_is_ignored_with_a_reason(tmp_path):
+    write_config(tmp_path, "CINESORT_WATCH_INTERVAL=0\nCINESORT_CACHE_TTL=notanumber\n")
+
+    user_config.load_config()
+
+    assert "CINESORT_WATCH_INTERVAL" not in os.environ
+    assert "CINESORT_CACHE_TTL" not in os.environ
+    assert len(user_config.load_problems) == 2
+    assert all("is not" in problem for problem in user_config.load_problems)
+
+
+def test_a_rejected_value_is_never_echoed(tmp_path):
+    """That file holds API keys, so a diagnostic about it must not quote it."""
+    write_config(tmp_path, "TMDB_API_KEY=short\nTMDB_LANGUAGE=Klingon\n")
+
+    user_config.load_config()
+
+    joined = " ".join(user_config.load_problems)
+    assert "short" not in joined and "Klingon" not in joined
+    assert "TMDB_API_KEY" in joined and "TMDB_LANGUAGE" in joined
+
+
+def test_a_coherent_file_is_loaded_as_written(tmp_path):
+    write_config(tmp_path, "CINESORT_LOW_CONFIDENCE=0.3\nCINESORT_REVIEW_CONFIDENCE=0.8\n")
+
+    user_config.load_config()
+
+    assert main._thresholds() == (0.3, 0.8)
+    assert user_config.load_problems == []
+
+
+def test_the_api_reports_what_the_file_got_wrong(client, tmp_path):
+    write_config(tmp_path, "CINESORT_WATCH_INTERVAL=1\n")
+    user_config.load_config()
+
+    problems = client.get("/api/settings").json()["config_problems"]
+
+    assert problems and any("CINESORT_WATCH_INTERVAL" in p for p in problems)
+
+
+def test_a_malformed_line_is_reported_rather_than_skipped_silently(tmp_path):
+    write_config(tmp_path, "this is not a setting\nCINESORT_CACHE_TTL=300\n")
+
+    user_config.load_config()
+
+    assert os.environ.get("CINESORT_CACHE_TTL") == "300"
+    assert any("not KEY=value" in problem for problem in user_config.load_problems)
+
+
+# ── FIX-025: the key file is private from the first byte ────────────────
+#
+# The final file was 0600, but nothing before the rename was: `Path.write_text`
+# created the temporary file with the process umask — measured at **0666** with
+# the key already in it — and the chmod came afterwards. The temporary name was
+# derived from the real one (`keys.env.tmp`), so on a host where another
+# account can write that directory a symlink planted there in advance was
+# followed: the key landed on the attacker's path, and the rename then made
+# that symlink the config file, so every later save wrote through it too.
+
+import stat                                          # noqa: E402
+
+# Obviously not a credential. Asserted to stay out of every message below.
+SYNTHETIC_KEY = "SYNTHETIC-TEST-TOKEN-0000000000"
+
+
+@pytest.fixture
+def permissive_umask():
+    """The host this finding is about: nothing is private by default."""
+    previous = os.umask(0o000)
+    yield
+    os.umask(previous)
+
+
+def config_dir(tmp_path):
+    directory = tmp_path / "config"
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return directory
+
+
+def mode_of(path):
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def test_the_key_bytes_are_never_written_world_readable(tmp_path, permissive_umask,
+                                                        monkeypatch):
+    """Watched at the moment the bytes reach the disk, not after the chmod."""
+    seen = {}
+    real_fsync = os.fsync
+
+    def watch(fd):
+        info = os.fstat(fd)
+        seen["mode"] = stat.S_IMODE(info.st_mode)
+        seen["others"] = sorted(p.name for p in config_dir(tmp_path).iterdir()
+                                if p.name != "keys.env")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", watch)
+    user_config.save_config({"TMDB_API_KEY": SYNTHETIC_KEY})
+
+    assert seen["mode"] == 0o600, f"created {seen['mode']:04o} under umask 000"
+    # And the name it was created under is not derivable from the real one.
+    assert seen["others"] and all(name != "keys.env.tmp" for name in seen["others"])
+    assert mode_of(config_dir(tmp_path) / "keys.env") == 0o600
+
+
+def test_the_bytes_are_flushed_before_the_rename(tmp_path, monkeypatch):
+    """A crash between write and rename must not leave the new name pointing
+    at an empty file."""
+    order = []
+    real_fsync, real_replace = os.fsync, os.replace
+    monkeypatch.setattr(os, "fsync", lambda fd: (order.append("fsync"), real_fsync(fd))[1])
+    monkeypatch.setattr(os, "replace", lambda a, b: (order.append("replace"), real_replace(a, b))[1])
+
+    user_config.save_config({"TMDB_API_KEY": SYNTHETIC_KEY})
+
+    assert order == ["fsync", "replace"]
+
+
+def test_a_planted_temporary_symlink_is_not_followed(tmp_path, permissive_umask):
+    """The reported attack: the old temporary name was predictable."""
+    directory = config_dir(tmp_path)
+    victim = tmp_path / "attacker-reads-this"
+    (directory / "keys.env.tmp").symlink_to(victim)      # the old name
+
+    user_config.save_config({"TMDB_API_KEY": SYNTHETIC_KEY})
+
+    assert not victim.exists(), "the key was written through the planted link"
+    saved = directory / "keys.env"
+    assert not saved.is_symlink()
+    assert SYNTHETIC_KEY in saved.read_text(encoding="utf-8")
+
+
+def test_a_symlinked_config_file_is_refused_before_anything_is_written(tmp_path):
+    """And if a link already occupies the config path — planted, or left by
+    the bug above — the keys do not go through it."""
+    directory = config_dir(tmp_path)
+    victim = tmp_path / "attacker-reads-this"
+    (directory / "keys.env").symlink_to(victim)
+
+    with pytest.raises(OSError) as raised:
+        user_config.save_config({"TMDB_API_KEY": SYNTHETIC_KEY})
+
+    assert "symbolic link" in str(raised.value)
+    assert SYNTHETIC_KEY not in str(raised.value)
+    assert not victim.exists()
+
+
+def test_the_api_refuses_that_save_without_changing_the_process(client, tmp_path):
+    directory = config_dir(tmp_path)
+    (directory / "keys.env").symlink_to(tmp_path / "elsewhere")
+    os.environ.pop("TMDB_API_KEY", None)
+
+    response = client.post("/api/settings", json={"tmdb_key": SYNTHETIC_KEY})
+
+    assert response.status_code == 500
+    # The reason reaches the client, so the person can fix it.
+    assert "symbolic link" in response.json()["detail"]["errors"]["file"]
+    assert "Nothing was changed" in response.json()["detail"]["errors"]["file"]
+    assert SYNTHETIC_KEY not in response.text
+    assert os.environ.get("TMDB_API_KEY") in (None, "")
+
+
+def test_an_interrupted_write_keeps_the_previous_file_and_leaves_no_copy(tmp_path,
+                                                                        monkeypatch):
+    directory = config_dir(tmp_path)
+    user_config.save_config({"TMDB_API_KEY": SYNTHETIC_KEY})
+    before = (directory / "keys.env").read_text(encoding="utf-8")
+
+    def interrupted(source, target):
+        raise KeyboardInterrupt("killed between write and rename")
+
+    monkeypatch.setattr(os, "replace", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        user_config.save_config({"TMDB_API_KEY": "SECOND-SYNTHETIC-TOKEN-1111"})
+
+    assert (directory / "keys.env").read_text(encoding="utf-8") == before
+    # No key-bearing leftovers, at any permission.
+    assert sorted(p.name for p in directory.iterdir()) == ["keys.env"]
+
+
+def test_the_config_directory_is_created_private(tmp_path):
+    user_config.save_config({"TMDB_API_KEY": SYNTHETIC_KEY})
+
+    assert mode_of(tmp_path / "config") == 0o700
+
+
+def test_an_operators_existing_directory_mode_is_not_rewritten(tmp_path):
+    """A shared volume may use group access deliberately — this app protects
+    the file it writes and reports the directory rather than chmod-ing it."""
+    directory = config_dir(tmp_path)
+    directory.chmod(0o750)
+
+    user_config.save_config({"TMDB_API_KEY": SYNTHETIC_KEY})
+
+    assert mode_of(directory) == 0o750
+    assert mode_of(directory / "keys.env") == 0o600
+
+
+@pytest.mark.parametrize("mode, fragment", [
+    (0o777, "writable by other accounts"),
+    (0o755, "readable by other accounts"),
+    (0o700, None),
+])
+def test_an_exposed_directory_is_reported(tmp_path, mode, fragment):
+    directory = config_dir(tmp_path)
+    (directory / "keys.env").write_text(f"TMDB_API_KEY={SYNTHETIC_KEY}\n", encoding="utf-8")
+    directory.chmod(mode)
+    try:
+        user_config.load_config()
+    finally:
+        directory.chmod(0o700)
+
+    if fragment is None:
+        assert user_config.load_problems == []
+    else:
+        assert any(fragment in problem for problem in user_config.load_problems)
+    assert SYNTHETIC_KEY not in " ".join(user_config.load_problems)
+
+
+def test_the_synthetic_key_never_appears_in_a_response_or_a_diagnostic(client, tmp_path):
+    """The acceptance criterion in one place: a key reaches the file and
+    nothing else."""
+    client.post("/api/settings", json={"tmdb_key": SYNTHETIC_KEY})
+
+    assert SYNTHETIC_KEY in (tmp_path / "config" / "keys.env").read_text(encoding="utf-8")
+    assert SYNTHETIC_KEY not in client.get("/api/settings").text
+    assert SYNTHETIC_KEY not in " ".join(user_config.load_problems)
+    # read_config_status/read_file_keys report presence, never values.
+    assert SYNTHETIC_KEY not in str(user_config.read_config_status())
+    assert SYNTHETIC_KEY not in str(user_config.read_file_keys())
+
+
+def test_the_suite_leaves_the_environment_as_it_found_it():
+    """The leak this file used to have, asserted from inside it: these knobs
+    gate an unattended destructive path, and a value left in os.environ moves
+    the confidence gate every LATER test file is judged against — silently,
+    and differently depending on test order."""
+    leaked = {key: os.environ[key] for key in main.TUNING_KEYS if key in os.environ}
+
+    assert leaked == {}
+    assert user_config.env_supplied() == frozenset()

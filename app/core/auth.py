@@ -1,0 +1,211 @@
+"""The trust boundary in front of the filesystem API.
+
+Every endpoint in this app is an authority over somebody's files: browse
+enumerates directories, scan reads them, rename moves them, settings holds API
+keys, history can undo work. Until now the only thing between that authority
+and the network was the hope that the network was friendly — no identity, no
+Origin check, no Host check. A page on any site the user happened to be
+visiting could POST a rename to 127.0.0.1, and a published Docker port handed
+the whole thing to the LAN.
+
+Three rules, checked in this order:
+
+1. **A cross-site request is refused**, whatever else it carries. That is the
+   browser attack: the victim's own browser has the access, and the attacker
+   only has to make it click. Same-origin requests from CineSort's own page
+   are unaffected, which is every legitimate browser request there is.
+2. **A configured token must match.** The desktop app generates one per launch
+   and injects it for its own window, so desktop users never see it. A server
+   deployment sets CINESORT_TOKEN.
+3. **Without a token, only loopback is served.** This is both the
+   DNS-rebinding defence for a token-less localhost install and the gate that
+   makes a LAN deployment choose: set a token, or say explicitly that
+   something else (a proxy) is doing the authenticating.
+
+What this is not: a login system. CineSort is a single-user tool, so the token
+is a capability — whoever holds it is the user — and the refusals below are
+worded to tell that user how to get in, not to interrogate them.
+"""
+
+import hashlib
+import hmac
+import os
+from typing import Optional
+from urllib.parse import urlparse
+
+# The header the UI and the desktop shell send. A query parameter is accepted
+# too, because a browser download and a curl one-liner cannot set headers —
+# see token_from_request.
+TOKEN_HEADER = "x-cinesort-token"
+TOKEN_QUERY = "token"
+
+# Served to anyone: the app shell and its assets carry no data, and the page
+# has to load before it can authenticate anything.
+PUBLIC_PREFIXES = ("/static/",)
+PUBLIC_PATHS = frozenset({"/", "/favicon.ico"})
+
+# Served without a token, but only to loopback: the container's own health
+# check, which must not need a secret to say "the process is up".
+LOOPBACK_ONLY_PATHS = frozenset({"/api/health"})
+
+LOOPBACK_NAMES = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+
+# Set by the deployment that is authenticating in front of CineSort (a reverse
+# proxy with its own auth). It disables rules 2 and 3 — never rule 1.
+ALLOW_UNAUTHENTICATED = "CINESORT_ALLOW_UNAUTHENTICATED"
+
+_NO_TOKEN_OFF_LOOPBACK = (
+    "CineSort is reachable from outside this machine but has no token, so it "
+    "will not act on files. Set CINESORT_TOKEN to a secret of your choice and "
+    "open the app with #token=<that secret> — or set "
+    "CINESORT_ALLOW_UNAUTHENTICATED=1 if something in front of CineSort is "
+    "already authenticating. See the README, 'Reaching CineSort over a network'."
+)
+
+_BAD_TOKEN = (
+    "This request carried no valid CineSort token. Open the app with "
+    "#token=<your CINESORT_TOKEN>, or send it as the X-CineSort-Token header."
+)
+
+_CROSS_SITE = (
+    "Refused: this request came from another site. CineSort only accepts "
+    "requests from its own page."
+)
+
+_HEALTH_OFF_LOOPBACK = (
+    "The health check is served to this machine only. Use the app itself to "
+    "check whether CineSort is reachable."
+)
+
+
+# Domain separation for the readiness digest below: it proves "this process
+# holds the launch token" and must never collide with the token used anywhere
+# else. electron/security.js computes the same value.
+INSTANCE_PREFIX = "cinesort-instance:"
+INSTANCE_LENGTH = 32
+
+
+def instance_id() -> str:
+    """A value only a process holding this launch's token can produce.
+
+    The desktop shell picks a free port, closes the socket, then starts the
+    backend on it — so anything local can take that port in between. "Something
+    answered on the port" was therefore enough to be treated as CineSort, and
+    the window would have loaded a stranger's page as the application origin.
+    This is what the shell checks instead. One-way, so echoing it to a loopback
+    caller gives nothing away.
+    """
+    token = configured_token()
+    if not token:
+        return ""
+    digest = hashlib.sha256((INSTANCE_PREFIX + token).encode("utf-8")).hexdigest()
+    return digest[:INSTANCE_LENGTH]
+
+
+def configured_token() -> Optional[str]:
+    """The secret this instance requires, or None when none is set."""
+    return (os.environ.get("CINESORT_TOKEN") or "").strip() or None
+
+
+def allow_unauthenticated() -> bool:
+    return os.environ.get(ALLOW_UNAUTHENTICATED, "") == "1"
+
+
+def allowed_origins() -> frozenset:
+    """Extra origins to accept, for a deployment behind a reverse proxy.
+
+    A proxy commonly rewrites Host to the backend's name while the browser
+    sends the public one, which would otherwise read as cross-origin.
+    """
+    raw = os.environ.get("CINESORT_ALLOWED_ORIGINS", "")
+    return frozenset(o.strip().rstrip("/") for o in raw.split(",") if o.strip())
+
+
+def host_name(host_header: str) -> str:
+    """The hostname from a Host header, without its port.
+
+    Bracketed IPv6 keeps its brackets, so it matches LOOPBACK_NAMES as a
+    browser would send it.
+    """
+    host = (host_header or "").strip()
+    if host.startswith("["):
+        closing = host.find("]")
+        return host[:closing + 1].lower() if closing > 0 else host.lower()
+    if host.count(":") > 1:
+        # Unbracketed IPv6 ("::1"): it cannot carry a port, so splitting on the
+        # colon would throw the address away and read as a foreign host.
+        return host.lower()
+    return host.split(":")[0].lower()
+
+
+def is_loopback(host_header: str) -> bool:
+    return host_name(host_header) in LOOPBACK_NAMES
+
+
+def _is_cross_site(host_header: str, origin: Optional[str],
+                   sec_fetch_site: Optional[str]) -> bool:
+    """Did this request come from a page that is not CineSort's own?
+
+    Origin is the reliable signal and is sent on every cross-origin request and
+    every same-origin mutation. Sec-Fetch-Site catches the form POST that
+    carries no Origin at all.
+    """
+    if (sec_fetch_site or "").lower() == "cross-site":
+        return True
+    if not origin or origin == "null":
+        # Absent Origin is normal for a same-origin GET and for a non-browser
+        # client (curl, the desktop shell). Rules 2 and 3 cover those.
+        return False
+    if origin.rstrip("/") in allowed_origins():
+        return False
+    return urlparse(origin).netloc.lower() != (host_header or "").strip().lower()
+
+
+def token_from_request(authorization: Optional[str], token_header: Optional[str],
+                       token_param: Optional[str]) -> Optional[str]:
+    """The token a request presented, from any of its three carriers.
+
+    The query parameter exists because a browser download and a curl one-liner
+    cannot set a header. The UI itself takes the token from the URL *fragment*,
+    which is never sent to the server and so never reaches an access log.
+    """
+    if token_header:
+        return token_header.strip()
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization[7:].strip()
+    if token_param:
+        return token_param.strip()
+    return None
+
+
+def check_request(path: str, host: str, origin: Optional[str] = None,
+                  sec_fetch_site: Optional[str] = None,
+                  authorization: Optional[str] = None,
+                  token_header: Optional[str] = None,
+                  token_param: Optional[str] = None):
+    """None when the request may proceed, else (status_code, explanation)."""
+    if path in PUBLIC_PATHS or path.startswith(PUBLIC_PREFIXES):
+        return None
+
+    if _is_cross_site(host, origin, sec_fetch_site):
+        return 403, _CROSS_SITE
+
+    if path in LOOPBACK_ONLY_PATHS:
+        return None if is_loopback(host) else (403, _HEALTH_OFF_LOOPBACK)
+
+    if allow_unauthenticated():
+        return None
+
+    required = configured_token()
+    if required is not None:
+        presented = token_from_request(authorization, token_header, token_param)
+        # compare_digest, not ==: a plain comparison returns as soon as two
+        # bytes differ, which leaks the prefix to anyone who can time it.
+        if presented and hmac.compare_digest(presented, required):
+            return None
+        return 401, _BAD_TOKEN
+
+    if not is_loopback(host):
+        return 403, _NO_TOKEN_OFF_LOOPBACK
+
+    return None

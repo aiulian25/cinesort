@@ -190,9 +190,19 @@ function downloadAsset(url, dest, { expectedSize, digest, onProgress } = {}, red
                 settled = true;
                 req.destroy();
                 res.destroy();
+                // Reject only once the partial file is actually gone. The
+                // unlink used to be fire-and-forget alongside the reject, so
+                // a caller that looked at the staging directory the moment
+                // the promise settled could still see the .part — and since
+                // openExclusive never reuses a name, a retry left the orphan
+                // behind for good. The write stream has to close first:
+                // unlinking under a still-open fd removes the path, but a
+                // queued chunk can still be flushing when destroy() returns.
+                const discard = () => fs.unlink(tmp, () => reject(err));
+                const alreadyClosed = out.destroyed || out.closed;
                 out.destroy();
-                fs.unlink(tmp, () => {});
-                reject(err);
+                if (alreadyClosed) discard();
+                else out.once("close", discard);
             };
 
             res.on("data", chunk => {

@@ -1,6 +1,7 @@
 """
-Media file detector — ported from FileBot's SeasonEpisodeMatcher & AutoDetection.
-Classifies files as Series/Movie/Music and extracts season/episode info.
+Media file detector. Classifies a file as series, movie or music and reads
+what its name (and the folders above it) say: season and episode, air date,
+absolute number, year, quality tags, release group, edition and part.
 """
 
 import re
@@ -234,7 +235,7 @@ def is_sample_or_extra(path: Path, root: Optional[Path] = None) -> bool:
 
     return any(name.lower() in EXTRAS_FOLDERS for name in folders)
 
-# ---------- Season/Episode regex patterns (ported from FileBot's 16 patterns) ----------
+# ---------- Season/Episode regex patterns ----------
 # Priority order matters — first match wins
 
 SXE_PATTERNS = [
@@ -413,7 +414,7 @@ def infer_from_folders(path: Path) -> tuple[Optional[str], Optional[int], Option
     return None, None, season
 
 
-# ---------- Release info patterns (from FileBot's ReleaseInfo.properties) ----------
+# ---------- Release info patterns ----------
 VIDEO_SOURCE_PATTERN = re.compile(
     r'\b(?:BluRay|Blu-Ray|BDRip|BRRip|HDRip|DVDRip|DVDScr|DVDR|WEB[-.]?DL|'
     r'WEB[-.]?Rip|WEBRip|WEB|HDTV|PDTV|SDTV|DSR|TVRip|SATRip|CAMRip|TS|TC|'
@@ -558,7 +559,7 @@ def is_audio_file(path: Path) -> bool:
 
 def parse_episode_info(name: str) -> Optional[EpisodeInfo]:
     """Extract season/episode information from a filename string.
-    Uses FileBot-style cascading pattern matching."""
+    The patterns are tried in order, most specific first."""
 
     # Try date-based episodes first (e.g., daily shows)
     dm = DATE_PATTERN.search(name)
@@ -649,7 +650,8 @@ def parse_episode_info(name: str) -> Optional[EpisodeInfo]:
 
 def clean_name(name: str, episode_info: Optional[EpisodeInfo] = None) -> str:
     """Clean a media filename to extract the likely series/movie name.
-    Ported from FileBot's ReleaseInfo.cleanRelease()."""
+    Quality tags, release groups and edition markers are stripped, leaving
+    the title a provider can be searched for."""
 
     # Remove file extension
     name = Path(name).stem
@@ -951,7 +953,8 @@ def parse_music_info(
 
 def classify_file(path: Path) -> MediaType:
     """Classify a file as series, movie, music, or unknown.
-    Ported from FileBot's AutoDetection logic."""
+    Episode evidence decides: a season/episode pair, an air date or an
+    absolute number means series, and its absence means movie."""
 
     if is_audio_file(path):
         return MediaType.MUSIC

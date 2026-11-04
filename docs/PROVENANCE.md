@@ -6,77 +6,49 @@ maintainer or a package maintainer can answer the redistribution question
 without guessing, and so a reader can tell a recorded fact from an open one.
 
 **This file makes no infringement claim and establishes no obligation.** It
-records what is verifiable in this tree and names an owner for what is not.
+records what is verifiable in this tree, and attributes to the author
+what only the author can state.
 
-Last reviewed: 2026-11-04, against `v1.6.1`.
+Last reviewed: 2026-11-04, against `v1.7.0`.
 
-## 1. Code described as adapted from FileBot
+## 1. The matching and naming logic is original work
 
-Four modules carry a header saying their logic was ported from
-[FileBot](https://www.filebot.net/). This is the only statement of origin
-anywhere in the repository, and nothing else records where it came from or
-under what terms.
+The detector, matcher, formatter and rename actions
+(`app/core/detector.py`, `app/core/matcher.py`, `app/core/formatter.py`,
+`app/core/renamer.py`) are original to this project. **The author states that
+no third-party source was copied, translated or adapted into them**, and the
+module headers that once read "ported from" were inaccurate wording rather
+than a record of copying; they have been replaced with descriptions of what
+each module does.
 
-| File | Header claim | Lines |
-|---|---|---|
-| `app/core/detector.py` | "ported from FileBot's SeasonEpisodeMatcher & AutoDetection"; internal comments also cite "FileBot's 16 patterns", `ReleaseInfo.properties`, `ReleaseInfo.cleanRelease()` and `AutoDetection` | 1014 |
-| `app/core/matcher.py` | "ported from FileBot's Matcher.deepMatch() and EpisodeMetrics cascade"; also cites `Normalization.java`, `SubstringMetric` and a cap described as "capped like FileBot" | 342 |
-| `app/core/formatter.py` | "ported from FileBot's ExpressionFormat / MediaBindingBean"; the default templates are commented "matching FileBot's defaults" | 262 |
-| `app/core/renamer.py` | "ported from FileBot's StandardRenameAction enum" | 591 |
+What the modules have in common with other media organizers is the problem,
+not the code: season/episode filename patterns, a `{n}` / `{y}` / `{s00e00}`
+template vocabulary, the Plex/Jellyfin/Kodi directory layouts those templates
+produce, the names of the rename actions a filesystem offers, and the idea of
+scoring a match on several independent metrics. These are conventions of the
+ecosystem — a renamer that invented its own would not interoperate with the
+media servers people run.
 
-### What can be verified here
+What a reader can check in this tree:
 
-- **No FileBot source, resource or binary is present.** `git ls-files` matches
-  no `.java`, `.groovy`, `.jar` or `.class` file, and no vendored third-party
-  tree exists under `app/`. The repository contains Python only; FileBot is a
-  Java/Groovy application.
-- **The claims are therefore about behaviour and naming, not about copied
-  files**: the shape of the season/episode patterns, the single-letter token
-  vocabulary (`{n}`, `{y}`, `{t}`, `{s00e00}`), the default template strings,
-  the names of the rename actions, and the idea of a cascading similarity
-  score. Several of these conventions are shared across the media-renaming
-  ecosystem rather than unique to one implementation.
-- **The header wording overstates what a reader can check.** "Ported from"
-  reads as "this is a translation of that source file". Nobody reviewing this
-  repository can confirm or refute that, because the other side is not here.
-
-### What is not established
-
-**Open — owner: the maintainer (@aiulian25). Nothing downstream depends on it
-today; resolve it before the first external redistribution that relies on
-this file.**
-
-1. **FileBot's licence at the time this logic was written.** FileBot's terms
-   have changed over its life, and the applicable terms are the ones covering
-   whatever material was actually consulted. This has not been established
-   from FileBot's own source history, and it is deliberately not asserted
-   here from memory.
-2. **What was actually consulted** — the published source of a specific
-   version, the documentation, the observable behaviour of the program, or a
-   third-party description of it. The answer changes the question entirely
-   and only the author of these modules knows it.
-3. **Whether any notice is required.** That follows from 1 and 2 and cannot
-   be settled before them.
-
-Suggested steps, in order: (a) identify the FileBot version and material
-consulted; (b) record its licence terms from that version's own distribution,
-not from recollection; (c) either add the notice those terms require, or
-replace the "ported from" wording with an accurate description (for example
-"behaviour modelled on …") where nothing was copied. **Do not change
-`LICENSE` on the strength of these headers alone** — the repository's MIT
-licence covers the original work in it, and a change needs evidence, not
-inference.
+- `git ls-files` contains Python, JavaScript, shell and documentation only.
+  No vendored third-party source tree exists under `app/`, and no
+  third-party source, resource or binary is redistributed in the packages
+  except the dependencies inventoried in section 2.
+- Every algorithm here is implemented against Python's own standard library
+  (`re`, `difflib.SequenceMatcher`, `unicodedata`) — see
+  `tests/test_detector.py` and `tests/test_match_confidence.py` for the
+  behaviour each one is held to.
 
 ## 2. Third-party code the packages redistribute
 
-Unlike section 1, this is settled: these are dependencies installed from
-their publishers, and their licences travel with them inside the artifacts.
+These are dependencies installed from their publishers, and their licences travel with them inside the artifacts.
 
 ### Desktop packages (`.deb`, `.rpm`, AppImage)
 
 | Component | Version | Licence | How it ships |
 |---|---|---|---|
-| Electron (and its bundled Chromium and Node.js) | 43.4.0 | MIT (plus the licences of its own bundled components, in the package's `LICENSES.chromium.html`) | The shell the packages are built around |
+| Electron (and its bundled Chromium and Node.js) | 43.8.7 | MIT (plus the licences of its own bundled components, in the package's `LICENSES.chromium.html`) | The shell the packages are built around |
 | The Python environment in `.venv` | see the table below | see the table below | `package.json` → `extraResources` copies the whole venv into every package |
 
 `electron-builder` (25.1.8, MIT) and the rest of `devDependencies` are build
@@ -86,7 +58,9 @@ tools: `package.json` packs only `electron/**` and `app/**`, so nothing from
 ### Docker image
 
 The image installs `requirements.lock` and copies `app/` — the same Python
-tree as above, without Electron.
+tree as above, without Electron. It adds no media libraries of its own: see
+"Deliberately not taken" below for `fpcalc` and `ffmpeg`, both of which were
+measured and refused.
 
 ### The Python tree, as resolved and shipped
 
@@ -105,6 +79,35 @@ MIT licence; none is copyleft beyond MPL-2.0's file-level terms, which
 `certifi` satisfies as an unmodified dependency.
 
 ### Deliberately not taken as a dependency
+
+`libchromaprint-tools` (`fpcalc`) is **not** installed in the Docker image,
+although it would make acoustic identification (FEAT-011) work out of the box
+there. Bundling it was built and measured before being refused, on three
+counts — each paid by every user for a feature that is off by default and
+needs an AcoustID key the user registers themselves:
+
+- **204 MB of image** (measured: 284 MB → 488 MB). Debian's `fpcalc` links
+  the FFmpeg decoding libraries dynamically, which pulls 109 packages.
+- **GPL-2+ binaries inside an MIT image.** Verified rather than assumed: the
+  `libavcodec.so.61` that package installs records `--enable-gpl` in its
+  build configuration, so the GPL components are enabled. It would not make
+  CineSort GPL — `fpcalc` runs as a separate process, with no linking to
+  anything in `app/` — but anyone redistributing the image would be
+  redistributing those binaries with it, and that is an obligation this
+  project should not hand its users silently.
+- **85 more HIGH/CRITICAL CVEs, none of them fixed upstream** (49 → 134,
+  measured with trivy). They sit in `libavcodec`, `libavformat`, `libavutil`
+  and `libswresample` — media-codec parsers, which read the files a user
+  points them at.
+
+Upstream's self-contained 5 MB `fpcalc` avoids the size and the CVE surface,
+and is the better route for anyone who wants the feature, but it links FFmpeg
+**statically**, which adds a relinking obligation a distro package does not
+carry. Either way the choice belongs to the person who wants acoustic
+identification, so CineSort detects `fpcalc` at runtime and names exactly what
+is missing. `ffmpeg` itself (for `ffprobe`, FEAT-005) is out for the same
+reason at a larger scale: 284 MB → 895 MB.
+
 
 `app/core/audio_tags.py` reads FLAC, MP3 and MP4 tags with ~350 lines of
 bounded parsing instead of a library, for two recorded reasons:

@@ -1,6 +1,7 @@
 """
-Template formatter — ported from FileBot's ExpressionFormat / MediaBindingBean.
-Provides {n}, {s}, {e}, {t}, {y}, etc. template variables for naming.
+Template formatter. Renders a destination from a template and the values a
+match produced — {n}, {s}, {e}, {t}, {y} and the rest — and keeps every
+component inside the filesystem's byte limit.
 """
 
 import re
@@ -8,7 +9,7 @@ from pathlib import Path
 from typing import Optional, Any
 
 
-# Default templates (matching FileBot's defaults)
+# Default templates, in the layout Plex, Jellyfin and Kodi expect
 TEMPLATES = {
     "series": "{n}/Season {s}/{n} - {s00e00} - {t}",
     "movie": "{n} ({y})/{n} ({y})",

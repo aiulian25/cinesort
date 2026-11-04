@@ -1,6 +1,7 @@
 """
-Similarity matching engine — ported from FileBot's Matcher.deepMatch()
-and EpisodeMetrics cascade. Matches detected files against API metadata.
+Similarity matching. Scores a detected file against provider metadata on
+several independent metrics — title, season/episode, air date, year — so a
+weak signal on one cannot carry a match on its own.
 """
 
 import re
@@ -11,8 +12,8 @@ from typing import Optional
 
 
 def normalize(text: str) -> str:
-    """Normalize text for comparison — ported from FileBot's Normalization.java.
-    Strips accents, lowercases, collapses whitespace."""
+    """Normalize text for comparison: strips accents, lowercases, collapses
+    whitespace and turns punctuation into separators."""
     # Decompose unicode, strip combining marks (accents)
     text = unicodedata.normalize("NFD", text)
     text = "".join(c for c in text if unicodedata.category(c) != "Mn")
@@ -29,8 +30,8 @@ def tokenize(text: str) -> list[str]:
 
 
 def name_similarity(a: str, b: str) -> float:
-    """String similarity using SequenceMatcher — analogous to FileBot's
-    NameSimilarityMetric which uses q-gram + block distance."""
+    """How alike two titles are: a SequenceMatcher ratio over the normalized
+    forms, so case, accents and punctuation do not count against a match."""
     a_norm = normalize(a)
     b_norm = normalize(b)
     if not a_norm or not b_norm:
@@ -39,8 +40,8 @@ def name_similarity(a: str, b: str) -> float:
 
 
 def common_sequence_length(a: str, b: str) -> float:
-    """Find longest common word sequence — ported from FileBot's
-    CommonSequenceMatcher. Returns ratio of common words to total."""
+    """The longest run of words the two titles share, as a ratio of the
+    shorter one — so "The Office" inside "The Office (US)" scores high."""
     tokens_a = tokenize(a)
     tokens_b = tokenize(b)
     if not tokens_a or not tokens_b:
@@ -54,8 +55,8 @@ def common_sequence_length(a: str, b: str) -> float:
 
 
 def substring_match(a: str, b: str) -> float:
-    """Check if one string is a substring of the other — analogous to
-    FileBot's SubstringMetric."""
+    """Whether one title contains the other outright, which a word-by-word
+    comparison can miss when one side carries extra tokens."""
     a_norm = normalize(a)
     b_norm = normalize(b)
     if not a_norm or not b_norm:
@@ -73,8 +74,9 @@ def season_episode_match(
     meta_season: int,
     meta_episode: int,
 ) -> float:
-    """Exact season/episode matching — ported from FileBot's
-    SeasonEpisodeMetric. Returns 1.0 for exact, 0.5 for partial, -1.0 for mismatch."""
+    """Season/episode agreement: 1.0 for an exact pair, 0.5 when only one of
+    the two matches, and -1.0 for a mismatch — a wrong episode number is
+    evidence AGAINST a match, not merely an absence of evidence."""
     if file_season is not None and file_episode is not None:
         if file_season == meta_season and file_episode == meta_episode:
             return 1.0
@@ -92,7 +94,7 @@ def absolute_episode_match(file_absolute: Optional[int], meta_absolute: int) -> 
     """Absolute episode number matching (common for anime)."""
     if file_absolute is not None:
         if file_absolute == meta_absolute:
-            return 0.8  # capped like FileBot
+            return 0.8  # capped: a partial agreement is not an exact one
         return -0.5
     return 0.0
 

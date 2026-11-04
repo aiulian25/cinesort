@@ -6654,7 +6654,7 @@ window.R = {
         }
     },
 
-    /* ─── Manual rename (FileBot-style inline edit) ────────── */
+    /* ─── Manual rename (inline edit) ─────────────────────── */
     startInlineEdit(idx) {
         if (activeJob?.kind === "rename") return;
         const f = scannedFiles[idx];

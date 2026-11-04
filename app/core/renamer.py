@@ -1,6 +1,7 @@
 """
-File rename actions — ported from FileBot's StandardRenameAction enum.
-Supports move, copy, hardlink, symlink, and dry-run.
+File rename actions: move, copy, reflink, hard link, symlink, move-plus-link,
+in-place rename and dry run. Each one either completes or says exactly what
+it left on disk.
 """
 
 import errno

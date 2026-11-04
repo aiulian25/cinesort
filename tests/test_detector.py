@@ -485,3 +485,139 @@ def test_the_album_folder_year_beats_a_year_in_the_title():
     assert result.year == 1995
     assert result.album == "Mellon Collie"
     assert result.artist == "Smashing Pumpkins"
+
+
+# ── FIX-019: a season-qualified multi-episode file keeps both bounds ─────
+#
+# SXE_PATTERNS tried the standard "S01E01" before the consecutive form, so a
+# two-parter matched only its own prefix: `Show.S01E01E02.mkv` detected
+# episode 1 with no end, got a single-episode filename, and lost the second
+# number the range naming and the joined title both need. The seasonless
+# `Show.E01E02.mkv` had worked all along, which is what made the gap visible.
+
+def bounds(filename, folder="/m/Show"):
+    info = detect(Path(f"{folder}/{filename}")).episode_info
+    if info is None:
+        return None
+    return info.season, info.episode, info.episode_end
+
+
+@pytest.mark.parametrize("filename, expected", [
+    # The reported case, and the same shape as it is really written.
+    ("Show.S01E01E02.mkv", (1, 1, 2)),
+    ("Show.s01e05e06.1080p.WEB-DL.mkv", (1, 5, 6)),
+    ("Show S01E01E02 1080p.mkv", (1, 1, 2)),
+    ("Show_S01E01E02.mkv", (1, 1, 2)),
+    # A dot between the episodes is the same claim.
+    ("Show.S01E01.E02.mkv", (1, 1, 2)),
+    # Three and four parts.
+    ("Show.S01E01E02E03.mkv", (1, 1, 3)),
+    ("Show.S01E09E10E11E12.mkv", (1, 9, 12)),
+    # Two digits either side of the season, and a dash before the first E.
+    ("Show.S01E12E13.720p.mkv", (1, 12, 13)),
+    ("Show.S01-E01E02.mkv", (1, 1, 2)),
+    # Season 0: specials keep working exactly as the single form does.
+    ("Show.S00E01E02.mkv", (0, 1, 2)),
+])
+def test_a_consecutive_multi_episode_file_keeps_both_bounds(filename, expected):
+    assert bounds(filename) == expected
+
+
+@pytest.mark.parametrize("filename, expected", [
+    # A gap means the file does not hold the episode in between, and nothing
+    # in the name says which of the two it is — so no span is claimed.
+    ("Show.S01E01E03.mkv", (1, 1, None)),
+    ("Show.S01E01E04E05.mkv", (1, 1, None)),
+    # Descending and repeated numbers are not a run either.
+    ("Show.S01E03E02.mkv", (1, 3, None)),
+    ("Show.S01E01E01.mkv", (1, 1, None)),
+    # The seasonless form is the same rule, from the same helper.
+    ("Show.E01E03.mkv", (None, 1, None)),
+])
+def test_a_non_consecutive_sequence_is_not_turned_into_a_range(filename, expected):
+    assert bounds(filename) == expected
+
+
+@pytest.mark.parametrize("filename, expected", [
+    # Dash spans are the range pattern and keep meaning "all of these".
+    ("Show.S01E02-E05.mkv", (1, 2, 5)),
+    ("Show.S01E02-05.mkv", (1, 2, 5)),
+    # Single episodes, untouched.
+    ("Show.S01E01.mkv", (1, 1, None)),
+    ("Show.S01E01.1080p.mkv", (1, 1, None)),
+    # The seasonless consecutive form that already worked.
+    ("Show.E01E02.mkv", (None, 1, 2)),
+    # Other notations are unaffected by the insertion.
+    ("Show.1x02.mkv", (1, 2, None)),
+    ("Show.1x02-05.mkv", (1, 2, 5)),
+    ("Show.SP01.mkv", (0, 1, None)),
+])
+def test_every_other_episode_form_is_unchanged(filename, expected):
+    assert bounds(filename) == expected
+
+
+def test_a_special_is_still_flagged_as_one():
+    assert detect(Path("/m/Show/Show.SP01.mkv")).episode_info.special is True
+    # S00 never set the flag — only the SP form does — and that is unchanged.
+    assert detect(Path("/m/Show/Show.S00E01E02.mkv")).episode_info.special is False
+
+
+def test_the_title_still_cuts_at_the_marker():
+    """clean_name() scans the same pattern list, so a new pattern that matched
+    earlier in the string would silently shorten every title."""
+    assert clean_name("Show.Name.S01E01E02.1080p.mkv") == "Show Name"
+    assert clean_name("Show.Name.S01E01E02E03.mkv") == "Show Name"
+    assert clean_name("Show.Name.S01E01.mkv") == "Show Name"
+
+
+def test_a_numeric_film_outside_a_season_folder_is_still_a_film():
+    """The compact 3-digit pattern sits after the new one; 300 must not become
+    a season/episode on the way past it."""
+    result = detect(Path("/m/Movies/300.mkv"))
+    assert result.media_type is MediaType.MOVIE
+    assert result.episode_info is None
+
+
+def test_a_season_folder_fills_in_a_missing_season_only():
+    """Filename precedence is unchanged: the folder supplies a season the name
+    does not carry, and never overrides one it does."""
+    from_folder = detect(Path("/m/Show/Season 4/Show.E01E02.mkv"))
+    assert (from_folder.episode_info.season,
+            from_folder.episode_info.episode,
+            from_folder.episode_info.episode_end) == (4, 1, 2)
+
+    explicit = detect(Path("/m/Show/Season 4/Show.S01E01E02.mkv"))
+    assert explicit.episode_info.season == 1          # the filename wins
+    assert explicit.episode_info.episode_end == 2
+
+
+# ── A title that IS a noise word (open finding 4) ─────────────────────────
+
+@pytest.mark.parametrize("filename,expected", [
+    ("Hybrid.2007.1080p.BluRay.x264.mkv", "Hybrid"),
+    ("IMAX.2020.mkv", "IMAX"),
+    ("Extended.2019.mkv", "Extended"),
+    ("Remastered.2018.mkv", "Remastered"),
+    ("Proper.2015.mkv", "Proper"),
+    ("Hybrid.mkv", "Hybrid"),
+])
+def test_noise_stripping_never_empties_a_title(filename, expected):
+    """These are real films whose titles are also release tags. Stripping the
+    tag erased the whole name, and detect() then fell back to the PARENT
+    FOLDER — so "Movies/Hybrid.2007.mkv" was searched as a film called
+    "Movies" and matched something unrelated with confidence."""
+    assert clean_name(filename) == expected
+    assert detect(Path("/m/Movies/" + filename)).clean_name == expected
+
+
+@pytest.mark.parametrize("filename,expected", [
+    ("The.Matrix.1999.1080p.BluRay.x264-SPARKS.mkv", "The Matrix"),
+    ("Sleep.2023.1080p.mkv", "Sleep"),
+    ("Show.Name.S01E01.1080p.HDR10.mkv", "Show Name"),
+    ("Movie.Name.2020.Extended.1080p.mkv", "Movie Name"),
+    ("Film.2021.REMUX.2160p.mkv", "Film"),
+])
+def test_a_name_with_real_title_text_is_stripped_as_before(filename, expected):
+    """The guard above must fire only when nothing survives: a title that
+    merely CONTAINS a noise word keeps losing it."""
+    assert clean_name(filename) == expected

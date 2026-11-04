@@ -10,9 +10,11 @@ match-progress polling keeps that visible.
 """
 
 import asyncio
+import re
 import time
 import httpx
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from typing import Optional
 
 from app import __version__
@@ -36,12 +38,76 @@ class MBRecording:
     # True when `album` came from an official studio album (release-group
     # primary-type Album, no secondary types like Live/Compilation).
     album_is_studio: bool = False
+    # True when this came from an id the FILE carried rather than from a
+    # text search, so the caller can stop guessing about identity.
+    exact: bool = False
+    # Which records this actually is. Without them a match could be repeated
+    # but never re-examined: "the album is OK Computer" does not say which of
+    # the thirty-nine OK Computers, and a two-disc release has two track 1s.
+    recording_id: Optional[str] = None
+    release_id: Optional[str] = None
+    release_group_id: Optional[str] = None
+    album_artist: Optional[str] = None
+    disc: Optional[int] = None
+    disc_total: Optional[int] = None
+
+
+@dataclass
+class MBTrack:
+    """One track on one medium of one release."""
+    position: int
+    number: str
+    title: str
+    recording_id: Optional[str] = None
+    length_ms: Optional[int] = None
+    artist: Optional[str] = None     # differs from the album artist on compilations
+
+
+@dataclass
+class MBMedium:
+    """A disc. `position` is what "Disc 2" means."""
+    position: int
+    format: Optional[str] = None
+    track_count: int = 0
+    tracks: list = field(default_factory=list)
+
+
+@dataclass
+class MBRelease:
+    """One edition. Two releases of the same album differ in exactly the ways
+    a collector cares about: year, country, label, and track layout."""
+    id: str
+    title: str
+    artist: str                      # the album artist, joined credit
+    year: Optional[int] = None
+    date: Optional[str] = None
+    country: Optional[str] = None
+    status: Optional[str] = None
+    disambiguation: Optional[str] = None
+    release_group_id: Optional[str] = None
+    track_count: int = 0
+    formats: Optional[str] = None    # "CD", "2×CD", "Vinyl + CD"
+    media: list = field(default_factory=list)
+
+    @property
+    def disc_total(self) -> int:
+        return len(self.media) or 1
 
 
 def _lucene_escape(s: str) -> str:
     """Escape the quote/backslash characters that would break a quoted
     Lucene phrase — filenames feed straight into the query string."""
     return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+_MBID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                      r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def _looks_like_mbid(value: str) -> bool:
+    """A UUID shape. The id comes out of a file somebody else wrote, and it
+    is about to be interpolated into a URL path."""
+    return bool(_MBID_RE.match(value))
 
 
 def _pick_release(releases: list) -> Optional[dict]:
@@ -66,6 +132,69 @@ def _pick_release(releases: list) -> Optional[dict]:
         return (primary == "album", not secondary, bool(r.get("date")))
 
     return max(releases, key=rank)
+
+
+def _credit_name(credits: list) -> str:
+    """The joined artist credit — "Artist feat. Other", not just the first."""
+    parts = []
+    for credit in credits or []:
+        parts.append(credit.get("name") or (credit.get("artist") or {}).get("name") or "")
+        parts.append(credit.get("joinphrase") or "")
+    return "".join(parts).strip()
+
+
+def _year_of(date: Optional[str]) -> Optional[int]:
+    date = date or ""
+    return int(date[:4]) if len(date) >= 4 and date[:4].isdigit() else None
+
+
+def _format_summary(media: list) -> Optional[str]:
+    """"2×CD", "Vinyl + CD" — what the edition physically is."""
+    names = [m.get("format") for m in media or [] if m.get("format")]
+    if not names:
+        return None
+    counted = Counter(names)
+    return " + ".join(f"{count}×{name}" if count > 1 else name
+                      for name, count in counted.items())
+
+
+def _release_from(payload: dict, *, with_tracks: bool) -> MBRelease:
+    media = payload.get("media") or []
+    return MBRelease(
+        id=payload.get("id") or "",
+        title=payload.get("title") or "",
+        artist=_credit_name(payload.get("artist-credit")),
+        year=_year_of(payload.get("date")),
+        date=payload.get("date") or None,
+        country=payload.get("country") or None,
+        status=payload.get("status") or None,
+        disambiguation=payload.get("disambiguation") or None,
+        release_group_id=(payload.get("release-group") or {}).get("id"),
+        track_count=payload.get("track-count") or sum(m.get("track-count") or 0 for m in media),
+        formats=_format_summary(media),
+        media=[_medium_from(m, with_tracks=with_tracks) for m in media],
+    )
+
+
+def _medium_from(payload: dict, *, with_tracks: bool) -> MBMedium:
+    tracks = []
+    if with_tracks:
+        for track in payload.get("tracks") or []:
+            recording = track.get("recording") or {}
+            tracks.append(MBTrack(
+                position=track.get("position") or 0,
+                number=str(track.get("number") or track.get("position") or ""),
+                title=track.get("title") or recording.get("title") or "",
+                recording_id=recording.get("id"),
+                length_ms=track.get("length") or recording.get("length"),
+                artist=_credit_name(track.get("artist-credit")) or None,
+            ))
+    return MBMedium(
+        position=payload.get("position") or 0,
+        format=payload.get("format") or None,
+        track_count=payload.get("track-count") or len(tracks),
+        tracks=tracks,
+    )
 
 
 class MusicBrainzClient:
@@ -160,6 +289,11 @@ class MusicBrainzClient:
                 year=year,
                 score=rec.get("score", 0) or 0,
                 album_is_studio=album_is_studio,
+                recording_id=rec.get("id"),
+                release_id=release.get("id") if release else None,
+                release_group_id=((release.get("release-group") or {}).get("id")
+                                  if release else None),
+                album_artist=_credit_name((release or {}).get("artist-credit")) or None,
             ))
 
         # Deterministic order for the caller's best-pick loop: relevance
@@ -171,6 +305,94 @@ class MusicBrainzClient:
         results.sort(key=lambda r: (-r.score, not r.album_is_studio,
                                     r.year if r.year is not None else 9999))
         return results
+
+    # A MusicBrainz id is an identity, not a guess: a file tagged by Picard
+    # already knows which recording it is, and searching for its title again
+    # can only do worse. Looked up directly, with the same throttle.
+    MBID_LENGTH = 36
+
+    async def lookup_recording(self, recording_id: str) -> Optional[MBRecording]:
+        """The recording with this MBID, or None when it is not one/not found.
+
+        A bad id is not an error worth a failed match: the caller falls back
+        to searching, which is what it would have done anyway.
+        """
+        recording_id = (recording_id or "").strip()
+        if len(recording_id) != self.MBID_LENGTH or not _looks_like_mbid(recording_id):
+            return None
+        resp = await self._throttled_get(
+            f"/recording/{recording_id}",
+            {"inc": "artist-credits+releases+release-groups"})
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        rec = resp.json()
+
+        credits = rec.get("artist-credit") or []
+        release = _pick_release(rec.get("releases") or [])
+        album = release.get("title") if release else None
+        album_is_studio = False
+        if release:
+            rg = release.get("release-group") or {}
+            album_is_studio = ((rg.get("primary-type") or "").lower() == "album"
+                               and not (rg.get("secondary-types") or []))
+        return MBRecording(
+            artist=(credits[0].get("name", "") if credits else "") or "",
+            title=rec.get("title", "") or "",
+            album=album,
+            track_no=None,            # a lookup has no track-offset to read
+            year=_year_of(rec.get("first-release-date")),
+            score=100,
+            album_is_studio=album_is_studio,
+            exact=True,
+            recording_id=rec.get("id") or recording_id,
+            release_id=release.get("id") if release else None,
+            release_group_id=((release.get("release-group") or {}).get("id")
+                              if release else None),
+            album_artist=_credit_name((release or {}).get("artist-credit")) or None,
+        )
+
+    # ── releases: which EDITION, not just which recording ────────────────
+    # A recording search answers "what song is this"; a collector also needs
+    # "which pressing", because that decides the album artist, the track
+    # order and whether there is a disc 2 at all.
+
+    RELEASE_SEARCH_LIMIT = 25
+    RELEASE_DETAIL_INCLUDES = "artist-credits+recordings+release-groups"
+
+    async def search_releases(self, artist: Optional[str], album: str,
+                              limit: int = 10) -> list[MBRelease]:
+        """Editions of `album`, best match first. [] when album is empty."""
+        album = (album or "").strip()
+        if not album:
+            return []
+        query = f'release:"{_lucene_escape(album)}"'
+        if artist:
+            query = f'artist:"{_lucene_escape(artist)}" AND {query}'
+
+        limit = max(1, min(limit, self.RELEASE_SEARCH_LIMIT))
+        resp = await self._throttled_get("/release", {"query": query, "limit": str(limit)})
+        resp.raise_for_status()
+        releases = [_release_from(item, with_tracks=False)
+                    for item in resp.json().get("releases", [])]
+        # Official first, then earliest — the original pressing before the
+        # anniversary boxes, which is what "the album" usually means. Search
+        # relevance breaks ties; MusicBrainz returns equal scores unordered.
+        releases.sort(key=lambda r: ((r.status or "").lower() != "official",
+                                     r.year if r.year is not None else 9999))
+        return releases
+
+    async def get_release(self, release_id: str) -> Optional[MBRelease]:
+        """One edition with its discs and tracks, or None when unknown."""
+        release_id = (release_id or "").strip()
+        if not _looks_like_mbid(release_id):
+            return None
+        resp = await self._throttled_get(f"/release/{release_id}",
+                                         {"inc": self.RELEASE_DETAIL_INCLUDES})
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        return _release_from(resp.json(), with_tracks=True)
 
     async def close(self):
         await self._client.aclose()

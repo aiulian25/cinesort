@@ -16,7 +16,9 @@ as a reportable warning.
 """
 
 import asyncio
+import os
 import re
+import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Optional
@@ -25,6 +27,8 @@ from urllib.parse import urlparse
 import httpx
 
 from app.core.matcher import normalize
+from app.core.renamer import claim_path, commit_to, describe_path
+from app.core.scope import require
 
 
 # Poster hosts we will fetch from. The URL reaches us inside the rename
@@ -49,6 +53,27 @@ _TMDB_SIZE_RE = re.compile(r"/t/p/w\d+/")
 POSTER_WIDTH = "w342"
 
 TMP_SUFFIX = ".cinesort-tmp"
+
+# Sidecars are read by a media server that is often another user (Jellyfin in
+# a container, Plex under its own account), so they are world-readable.
+# mkstemp creates at 0600, which would make the file the server cannot read.
+SIDECAR_MODE = 0o644
+
+
+def _unique_temp(path: Path) -> Path:
+    """An exclusively created temporary file beside `path`.
+
+    Same directory, so promoting it with os.replace is atomic. The name comes
+    from mkstemp rather than a predictable suffix: a predictable one can be
+    pre-created as a symlink by anything that can write to the media folder,
+    and the "atomic write" then lands wherever that link points.
+    """
+    descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".",
+                                        suffix=TMP_SUFFIX)
+    os.close(descriptor)
+    temp = Path(name)
+    temp.chmod(SIDECAR_MODE)
+    return temp
 
 
 # ── XML writing ───────────────────────────────────────────────────────────
@@ -78,19 +103,41 @@ def _unique_ids(parent: ET.Element, meta: dict) -> None:
 
 
 def _write_xml(path: Path, root: ET.Element, force: bool) -> Optional[Path]:
-    """Atomic write; returns the path written, or None when one already exists.
+    """No-clobber write; returns the path written, or None when one is there.
 
     Existing sidecars are left alone: they may have been hand-corrected, and
     silently overwriting a user's curation is the one failure mode this
-    feature must not have.
+    feature must not have. describe_path, not exists(), so a symlink the user
+    put there counts as something to leave alone even when it dangles.
     """
-    if path.exists() and not force:
+    if describe_path(path) is not None and not force:
         return None
+    # tvshow.nfo and poster.jpg are derived by walking UP from the video
+    # (title_folder_for), so a sidecar can name a folder the video itself does
+    # not sit in. The path policy has to be asked about the file that is
+    # actually written. A no-op unless the scope flag is set.
+    require(path, "This sidecar")
     ET.indent(root, space="  ")
     body = ET.tostring(root, encoding="unicode")
-    tmp = path.with_name(path.name + TMP_SUFFIX)
-    tmp.write_text(f"<?xml version='1.0' encoding='utf-8'?>\n{body}\n", encoding="utf-8")
-    tmp.replace(path)
+    payload = f"<?xml version='1.0' encoding='utf-8'?>\n{body}\n".encode("utf-8")
+
+    if not force:
+        # The reservation IS the collision check: it either takes the name or
+        # fails, with no window in between for another writer, and it refuses
+        # a symlink regardless of where the link points.
+        commit_to(path, lambda: path.write_bytes(payload))
+        return path
+
+    # The caller explicitly asked to replace an existing sidecar, so the
+    # content is staged and promoted — a reader must never see a half-written
+    # file where a complete one was.
+    temp = _unique_temp(path)
+    try:
+        temp.write_bytes(payload)
+        os.replace(temp, path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
     return path
 
 
@@ -168,25 +215,38 @@ async def download_poster(url: str, dest: Path, client: httpx.AsyncClient,
     instead. The size cap is applied while streaming, not after.
     """
     _check_poster_url(url)
-    if dest.exists() and not force:
+    if describe_path(dest) is not None and not force:
         return None
+    require(dest, "This poster")
 
-    tmp = dest.with_name(dest.name + TMP_SUFFIX)
+    # Reserved before the first byte arrives: two fetches racing for one
+    # poster cannot interleave into a single file, and neither can land on art
+    # that is already there or write through a link standing in its place.
+    # With force the download is staged beside the target and promoted at the
+    # end, so the existing art is replaced only by a complete image.
+    target = dest
+    if force:
+        target = _unique_temp(dest)
+    else:
+        claim_path(dest)
     written = 0
     try:
         async with client.stream("GET", url, timeout=POSTER_TIMEOUT_SECONDS) as resp:
             resp.raise_for_status()
-            with tmp.open("wb") as fh:
+            with target.open("wb") as fh:
                 async for chunk in resp.aiter_bytes():
                     written += len(chunk)
                     if written > MAX_POSTER_BYTES:
                         raise ValueError(
                             f"Poster exceeds {MAX_POSTER_BYTES // (1024 * 1024)} MB: {url}")
                     fh.write(chunk)
-        tmp.replace(dest)
+        if force:
+            os.replace(target, dest)
         return dest
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        # Partial art is worse than none, and the reservation means the file
+        # at `target` is this download's own.
+        target.unlink(missing_ok=True)
         raise
 
 

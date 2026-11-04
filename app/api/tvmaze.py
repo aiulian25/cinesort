@@ -9,6 +9,8 @@ import httpx
 from dataclasses import dataclass
 from typing import Optional
 
+from app.api.retry import MalformedResponse
+
 
 API_BASE = "https://api.tvmaze.com"
 
@@ -44,6 +46,22 @@ class TVMazeEpisode:
     summary: str = ""
 
 
+def _rows(resp) -> list:
+    """The JSON array a TVmaze list endpoint carries.
+
+    TVmaze answers these with an array. A 200 carrying anything else — a proxy
+    error page, an object — used to be iterated anyway, raising from inside the
+    parse loop as an unclassifiable crash instead of a provider failure.
+    """
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise MalformedResponse(f"TVmaze sent a body that is not JSON: {exc}") from None
+    if not isinstance(data, list):
+        raise MalformedResponse(f"TVmaze sent {type(data).__name__}, expected a list")
+    return data
+
+
 class TVMazeClient:
     def __init__(self):
         self._client = httpx.AsyncClient(
@@ -55,10 +73,14 @@ class TVMazeClient:
     async def search_shows(self, query: str) -> list[TVMazeShow]:
         resp = await self._client.get("/search/shows", params={"q": query})
         resp.raise_for_status()
-        data = resp.json()
+        data = _rows(resp)
         results = []
         for item in data:
-            show = item.get("show", {})
+            if not isinstance(item, dict):
+                continue
+            show = item.get("show") or {}
+            if not isinstance(show, dict) or show.get("id") is None:
+                continue        # a row this app cannot address is not a result
             premiered = show.get("premiered", "") or ""
             image = show.get("image") or {}
             results.append(TVMazeShow(
@@ -86,10 +108,12 @@ class TVMazeClient:
             f"/shows/{show_id}/episodes", params={"specials": "1"}
         )
         resp.raise_for_status()
-        data = resp.json()
+        data = _rows(resp)
         episodes = []
         special_no = 0
         for ep in data:
+            if not isinstance(ep, dict):
+                continue
             if ep.get("number") is None or (ep.get("type") or "").endswith("special"):
                 special_no += 1
                 episodes.append(TVMazeEpisode(

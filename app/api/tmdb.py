@@ -9,6 +9,8 @@ import httpx
 from dataclasses import dataclass, field
 from typing import Optional
 
+from app.api.retry import MalformedResponse
+
 
 API_BASE = "https://api.themoviedb.org/3"
 IMAGE_BASE = "https://image.tmdb.org/t/p"
@@ -57,6 +59,43 @@ class TMDbEpisode:
     still_path: Optional[str] = None
 
 
+@dataclass
+class _SearchPage:
+    """What one search page says about the whole result set.
+
+    TMDb paginates and this app reads page 1 only. Keeping the totals means a
+    caller can say the list is a slice instead of presenting twenty of a
+    hundred as everything there is.
+    """
+    returned: int = 0
+    total: Optional[int] = None
+    pages: Optional[int] = None
+
+    @property
+    def truncated(self) -> bool:
+        return bool(self.total and self.total > self.returned)
+
+
+def _payload(resp, expect: str = "") -> dict:
+    """The JSON object a TMDb response carries.
+
+    A 200 whose body is not an object — an HTML error page from a proxy, a
+    truncated reply — used to walk into `.get("results")` and raise a
+    TypeError/AttributeError from the middle of a parse loop, which reached
+    the caller as an unclassifiable crash. MalformedResponse is a provider
+    failure like any other.
+    """
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise MalformedResponse(f"TMDb sent a body that is not JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise MalformedResponse(f"TMDb sent {type(data).__name__}, expected an object")
+    if expect and not isinstance(data.get(expect), list):
+        raise MalformedResponse(f"TMDb response has no {expect!r} list")
+    return data
+
+
 class TMDbClient:
     def __init__(self, api_key: Optional[str] = None):
         # Priority: 1) Provided key, 2) Environment variable, 3) None (disabled)
@@ -95,9 +134,18 @@ class TMDbClient:
             params["year"] = str(year)
         resp = await self._client.get("/search/movie", params=params)
         resp.raise_for_status()
-        data = resp.json()
+        data = _payload(resp, "results")
+        # One page is what this app asks for and all it uses; record what was
+        # left so a caller can say "the first 20 of 134" instead of implying
+        # the list is complete.
+        self.last_search = _SearchPage(
+            returned=len(data.get("results") or []),
+            total=data.get("total_results"),
+            pages=data.get("total_pages"))
         results = []
         for item in data.get("results", []):
+            if not isinstance(item, dict) or item.get("id") is None:
+                continue        # a row this app cannot address is not a result
             release = item.get("release_date", "") or ""
             results.append(TMDbResult(
                 id=item["id"],
@@ -119,9 +167,15 @@ class TMDbClient:
             params["first_air_date_year"] = str(year)
         resp = await self._client.get("/search/tv", params=params)
         resp.raise_for_status()
-        data = resp.json()
+        data = _payload(resp, "results")
+        self.last_search = _SearchPage(
+            returned=len(data.get("results") or []),
+            total=data.get("total_results"),
+            pages=data.get("total_pages"))
         results = []
         for item in data.get("results", []):
+            if not isinstance(item, dict) or item.get("id") is None:
+                continue
             first_air = item.get("first_air_date", "") or ""
             results.append(TMDbResult(
                 id=item["id"],
@@ -138,9 +192,11 @@ class TMDbClient:
     async def get_tv_season(self, tv_id: int, season: int) -> list[TMDbEpisode]:
         resp = await self._client.get(f"/tv/{tv_id}/season/{season}")
         resp.raise_for_status()
-        data = resp.json()
+        data = _payload(resp, "episodes")
         episodes = []
         for ep in data.get("episodes", []):
+            if not isinstance(ep, dict):
+                continue
             episodes.append(TMDbEpisode(
                 season=ep.get("season_number", season),
                 episode=ep.get("episode_number", 0),
@@ -154,7 +210,7 @@ class TMDbClient:
     async def get_tv_details(self, tv_id: int) -> dict:
         resp = await self._client.get(f"/tv/{tv_id}")
         resp.raise_for_status()
-        return resp.json()
+        return _payload(resp)
 
     async def get_tv_external_ids(self, tv_id: int) -> dict:
         """A show's ids on other databases: ``{'imdb_id': 'tt0903747', …}``.
@@ -168,12 +224,12 @@ class TMDbClient:
             return {}
         resp = await self._client.get(f"/tv/{int(tv_id)}/external_ids")
         resp.raise_for_status()
-        return resp.json()
+        return _payload(resp)
 
     async def get_movie_details(self, movie_id: int) -> dict:
         resp = await self._client.get(f"/movie/{movie_id}")
         resp.raise_for_status()
-        return resp.json()
+        return _payload(resp)
 
     async def find_by_imdb_id(self, imdb_id: str) -> dict:
         """TMDb records for an IMDb tt-ID:
@@ -191,7 +247,7 @@ class TMDbClient:
         resp = await self._client.get(
             f"/find/{imdb_id}", params={"external_source": "imdb_id"})
         resp.raise_for_status()
-        return resp.json()
+        return _payload(resp)
 
     async def close(self):
         await self._client.aclose()

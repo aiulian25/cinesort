@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -470,3 +471,370 @@ def test_an_absolute_number_does_not_override_the_shifted_pair():
                      selected_show_id=1396, selected_show_name="Breaking Bad",
                      template="{n} - {s00e00} - {t}")
     assert data["results"][0]["new_name"] == "Breaking Bad - S01E01 - Pilot.mkv"
+
+
+# ── FIX-011: a pick answers for the group it was made for ────────────────
+
+def two_films():
+    return [movie_file(clean_name="Alpha", path="/media/movies/Alpha.mkv"),
+            movie_file(clean_name="Beta", path="/media/movies/Beta.mkv")]
+
+
+def test_a_pick_named_for_one_group_leaves_the_others_alone(monkeypatch):
+    """R12: one selected id applied inside every group — Alpha AND Beta became
+    Inception, both pinned, both remembered."""
+    from app.core.aliases import context_key, load_aliases
+
+    alpha_group = context_key("Alpha", "movie", None)
+    data = run_match(files=two_films(), datasource="tmdb",
+                     selected_movie_id="tt1375666", selected_movie_source="omdb",
+                     selected_group=alpha_group)
+    by_name = {Path(r["original"]).name: r for r in data["results"]}
+
+    assert by_name["Alpha.mkv"]["new_name"].startswith("Inception")
+    assert by_name["Alpha.mkv"]["pinned"] is True
+    assert by_name["Beta.mkv"].get("pinned") is not True
+    assert not (by_name["Beta.mkv"].get("new_name") or "").startswith("Inception")
+    assert list(load_aliases()) == [alpha_group]
+
+
+def test_without_a_named_group_a_pick_applies_to_the_whole_request():
+    """What the CLI's --movie-id means: "these files are this title"."""
+    data = run_match(files=two_films(), datasource="tmdb",
+                     selected_movie_id="tt1375666", selected_movie_source="omdb")
+    assert all(r["new_name"].startswith("Inception") for r in data["results"])
+
+
+def test_two_remakes_in_one_request_are_two_groups():
+    """Same title, different years: grouping by title alone searched with the
+    first file's year and applied one answer to both."""
+    from app.core.aliases import context_key
+
+    files = [movie_file(clean_name="Alpha", year=1955, path="/m/Alpha.1955.mkv"),
+             movie_file(clean_name="Alpha", year=2010, path="/m/Alpha.2010.mkv")]
+    data = run_match(files=files, datasource="tmdb",
+                     selected_movie_id="tt1375666", selected_movie_source="omdb",
+                     selected_group=context_key("Alpha", "movie", 2010))
+    by_name = {Path(r["original"]).name: r for r in data["results"]}
+
+    assert by_name["Alpha.2010.mkv"]["pinned"] is True
+    assert by_name["Alpha.1955.mkv"].get("pinned") is not True
+
+
+def test_a_film_and_a_series_with_one_name_are_two_groups():
+    from app.core.aliases import context_key
+
+    files = [movie_file(clean_name="Breaking Bad", path="/m/Breaking.Bad.mkv"),
+             episode_file()]
+    data = run_match(files=files, datasource="tmdb",
+                     selected_show_id=1396, selected_show_name="Breaking Bad",
+                     selected_group=context_key("Breaking Bad", "series", None))
+    by_name = {Path(r["original"]).name: r for r in data["results"]}
+
+    assert by_name["Breaking.Bad.S01E01.mkv"]["pinned"] is True
+    assert by_name["Breaking.Bad.mkv"].get("pinned") is not True
+
+
+class AmbiguousShow:
+    def __init__(self, show_id, year):
+        self.id, self.title, self.year = show_id, "Ambiguous", year
+        self.poster_url_small, self.overview, self.vote_average = None, "", 0.0
+
+
+class StubTMDbWithTwoAmbiguousShows(StubTMDb):
+    async def search_tv(self, query, year=None):
+        if "ambiguous" in query.lower():
+            return [AmbiguousShow(1, 2001), AmbiguousShow(2, 2011)]
+        return []
+
+
+def test_a_prompt_no_longer_discards_the_other_groups(monkeypatch):
+    """One ambiguous title used to return from the whole match, so every
+    other group's answer was thrown away and had to be re-requested — with
+    the pick then applied to all of it."""
+    monkeypatch.setattr(main, "tmdb", StubTMDbWithTwoAmbiguousShows())
+    ambiguous = {"path": "/media/tv/Ambiguous.S01E01.mkv",
+                 "filename": "Ambiguous.S01E01.mkv", "media_type": "series",
+                 "clean_name": "Ambiguous", "season": 1, "episode": 1, "year": None}
+    film = movie_file(clean_name="xzqvw", year=1955)
+
+    data = run_match(files=[ambiguous, film], datasource="tmdb",
+                     selected_movie_id="tt1375666", selected_movie_source="omdb",
+                     selected_group=main.context_key("xzqvw", "movie", 1955))
+
+    by_name = {Path(r["original"]).name: r for r in data["results"]}
+    assert by_name[Path(film["path"]).name]["matched"] is True       # kept
+    assert by_name["Ambiguous.S01E01.mkv"]["needs_selection"] is True
+    assert data["needs_selection"] is True                          # top level, for old clients
+    [selection] = data["selections"]
+    assert selection["group_files"] == [ambiguous["path"]]
+    assert selection["group_key"] == main.context_key("Ambiguous", "series", None)
+
+
+# ── FIX-019: a detected multi-episode span reaches the filename ───────────
+#
+# The detector's episode_end is what {s00e00} ranges and the joined {t} are
+# built from. `Show.S01E01E02.mkv` detected no end at all, so a two-parter was
+# scanned, matched and renamed as a single episode — the span never reached
+# the template because it was lost one layer earlier.
+
+class StubTMDbTwoParter(StubTMDb):
+    """A season whose first two episodes are the halves of one story."""
+
+    async def get_tv_season(self, tv_id, season):
+        return [StubTMDbEpisode(1, 1, "Pilot"), StubTMDbEpisode(1, 2, "Cat's in the Bag")]
+
+
+def scanned(path):
+    """What the scanner hands the matcher, from the real detector."""
+    from app.core.detector import detect
+    result = detect(Path(path))
+    info = result.episode_info
+    return {"path": path, "filename": Path(path).name, "media_type": "series",
+            "clean_name": result.clean_name, "season": info.season,
+            "episode": info.episode, "episode_end": info.episode_end, "year": None}
+
+
+def test_a_two_parter_is_named_as_a_range(monkeypatch):
+    monkeypatch.setattr(main, "tmdb", StubTMDbTwoParter())
+    data = run_match(files=[scanned("/media/tv/Breaking.Bad.S01E01E02.mkv")],
+                     datasource="tmdb", selected_show_id=1396,
+                     selected_show_name="Breaking Bad",
+                     template="{n} - {s00e00} - {t}")
+    result = data["results"][0]
+
+    assert result["matched"] is True
+    # Both bounds survive detection, matching and rendering.
+    assert result["new_name"] == "Breaking Bad - S01E01-E02 - Pilot & Cat's in the Bag.mkv"
+    assert result["metadata"]["episode"] == 1
+
+
+def test_the_same_file_without_the_second_episode_is_named_singly(monkeypatch):
+    """The contrast that makes the range meaningful."""
+    monkeypatch.setattr(main, "tmdb", StubTMDbTwoParter())
+    data = run_match(files=[scanned("/media/tv/Breaking.Bad.S01E01.mkv")],
+                     datasource="tmdb", selected_show_id=1396,
+                     selected_show_name="Breaking Bad",
+                     template="{n} - {s00e00} - {t}")
+
+    assert data["results"][0]["new_name"] == "Breaking Bad - S01E01 - Pilot.mkv"
+
+
+def test_the_end_token_carries_the_detected_end(monkeypatch):
+    monkeypatch.setattr(main, "tmdb", StubTMDbTwoParter())
+    data = run_match(files=[scanned("/media/tv/Breaking.Bad.S01E01E02.mkv")],
+                     datasource="tmdb", selected_show_id=1396,
+                     selected_show_name="Breaking Bad",
+                     template="{n} S{s}E{e}-E{e_end}")
+
+    assert data["results"][0]["new_name"] == "Breaking Bad S1E1-E2.mkv"
+
+
+# ── FIX-020: a subtitle belongs to one video, in one folder ──────────────
+#
+# The stem lookup held ONE result per lowercase stem, so a recursive scan over
+# a library laid out as one folder per film — `/A/Movie.mkv`, `/B/Movie.mkv` —
+# let whichever video arrived last win: `/A/Movie.en.srt` was renamed into
+# `/B`'s film, carrying `/B`'s metadata. These drive `_pair_subtitles`
+# directly, because the defect is in the pairing rather than in the matching.
+
+def paired(subtitles, videos, results):
+    """`_pair_subtitles` with the rows it appends split back out."""
+    unpaired = main._pair_subtitles(subtitles, videos, results)
+    rows = {r["original"]: r for r in results if r.get("is_subtitle")}
+    return rows, [u["path"] for u in unpaired]
+
+
+def video(path, clean_name, destination, season=None, episode=None):
+    return (
+        {"path": path, "filename": Path(path).name, "clean_name": clean_name,
+         "season": season, "episode": episode},
+        {"original": path, "filename": Path(path).name, "matched": True,
+         "new_path": destination, "score": 1.0, "pinned": False,
+         "metadata": {"title": clean_name}},
+    )
+
+
+def subtitle(path, clean_name, season=None, episode=None):
+    return {"path": path, "filename": Path(path).name, "clean_name": clean_name,
+            "season": season, "episode": episode}
+
+
+def test_two_films_with_the_same_basename_keep_their_own_subtitles():
+    first_file, first_result = video("/fixture/A/Movie.mkv", "Movie A",
+                                     "/library/Movie A (2001)/Movie A (2001).mkv")
+    second_file, second_result = video("/fixture/B/Movie.mkv", "Movie B",
+                                       "/library/Movie B (2009)/Movie B (2009).mkv")
+    rows, unpaired = paired(
+        [subtitle("/fixture/A/Movie.en.srt", "Movie A"),
+         subtitle("/fixture/B/Movie.en.srt", "Movie B")],
+        [first_file, second_file], [first_result, second_result])
+
+    assert rows["/fixture/A/Movie.en.srt"]["new_path"] == \
+        "/library/Movie A (2001)/Movie A (2001).en.srt"
+    assert rows["/fixture/B/Movie.en.srt"]["new_path"] == \
+        "/library/Movie B (2009)/Movie B (2009).en.srt"
+    assert unpaired == []
+    # Each row carries ITS OWN film's metadata, not the last one indexed.
+    assert rows["/fixture/A/Movie.en.srt"]["metadata"]["title"] == "Movie A"
+
+
+def test_a_subtitle_whose_own_folder_has_no_video_is_refused_when_ambiguous():
+    """The broader lookup must refuse what it cannot tell apart: two films
+    named `Movie` and a loose `Movie.en.srt` elsewhere is not a pairing."""
+    first_file, first_result = video("/fixture/A/Movie.mkv", "Movie A",
+                                     "/library/Movie A (2001)/Movie A (2001).mkv")
+    second_file, second_result = video("/fixture/B/Movie.mkv", "Movie B",
+                                       "/library/Movie B (2009)/Movie B (2009).mkv")
+    rows, unpaired = paired([subtitle("/fixture/Subs/Movie.en.srt", "Movie")],
+                            [first_file, second_file], [first_result, second_result])
+    row = rows["/fixture/Subs/Movie.en.srt"]
+
+    assert row["matched"] is False and row["new_path"] is None
+    assert "2 videos in different folders are named 'Movie'" in row["reason"]
+    assert unpaired == []
+
+
+def test_a_unique_match_in_another_folder_is_still_honoured():
+    """Subtitles kept in a sibling folder are a real layout, and one candidate
+    is not an ambiguity."""
+    video_file, result = video("/fixture/Film/Movie.mkv", "Movie",
+                               "/library/Movie (2001)/Movie (2001).mkv")
+    rows, unpaired = paired([subtitle("/fixture/Subs/Movie.en.srt", "Movie")],
+                            [video_file], [result])
+
+    assert rows["/fixture/Subs/Movie.en.srt"]["new_path"] == \
+        "/library/Movie (2001)/Movie (2001).en.srt"
+    assert unpaired == []
+
+
+def test_two_videos_in_one_folder_sharing_a_stem_are_refused():
+    """`Movie.mkv` beside `Movie.avi`: the strongest lookup is ambiguous too,
+    and it used to silently keep whichever came last."""
+    mkv_file, mkv_result = video("/fixture/A/Movie.mkv", "Movie",
+                                 "/library/Movie (2001)/Movie (2001).mkv")
+    avi_file, avi_result = video("/fixture/A/Movie.avi", "Movie",
+                                 "/library/Movie (2001)/Movie (2001).avi")
+    rows, _unpaired = paired([subtitle("/fixture/A/Movie.en.srt", "Movie")],
+                             [mkv_file, avi_file], [mkv_result, avi_result])
+    row = rows["/fixture/A/Movie.en.srt"]
+
+    assert row["matched"] is False
+    assert "2 videos in this folder are named 'Movie'" in row["reason"]
+
+
+def test_an_episode_subtitle_prefers_the_video_in_its_own_folder():
+    """Two quality doubles of one episode, in different folders: the detection
+    fallback used to see both and refuse. The one sitting beside the subtitle
+    is not a guess."""
+    here_file, here_result = video("/fixture/S01/Show.S01E01.1080p.mkv", "Show",
+                                   "/library/Show/Season 1/Show - S01E01.mkv", 1, 1)
+    there_file, there_result = video("/fixture/Old/Show.S01E01.720p.mkv", "Show",
+                                     "/library/Old/Show - S01E01.mkv", 1, 1)
+    rows, _unpaired = paired(
+        [subtitle("/fixture/S01/Show.S01E01.different.release.en.srt", "Show", 1, 1)],
+        [here_file, there_file], [here_result, there_result])
+    row = rows["/fixture/S01/Show.S01E01.different.release.en.srt"]
+
+    assert row["matched"] is True
+    assert row["new_path"] == "/library/Show/Season 1/Show - S01E01.en.srt"
+
+
+def test_quality_doubles_in_the_same_folder_are_still_refused():
+    """The pre-existing guard, unchanged: both candidates sit beside the
+    subtitle, so neither is more plausible than the other."""
+    one_file, one_result = video("/fixture/S01/Show.S01E01.1080p.mkv", "Show",
+                                 "/library/Show - S01E01 1080p.mkv", 1, 1)
+    two_file, two_result = video("/fixture/S01/Show.S01E01.720p.mkv", "Show",
+                                 "/library/Show - S01E01 720p.mkv", 1, 1)
+    rows, _unpaired = paired(
+        [subtitle("/fixture/S01/Show.S01E01.different.release.en.srt", "Show", 1, 1)],
+        [one_file, two_file], [one_result, two_result])
+    row = rows["/fixture/S01/Show.S01E01.different.release.en.srt"]
+
+    assert row["matched"] is False
+    assert "multiple videos match S01E01" in row["reason"]
+
+
+def test_a_subtitle_with_no_candidate_at_all_is_left_to_match_itself():
+    """Unchanged: nothing in the batch claims it, so the caller runs it
+    through the normal pipeline rather than abandoning it."""
+    video_file, result = video("/fixture/A/Other.mkv", "Other",
+                               "/library/Other (2001)/Other (2001).mkv")
+    rows, unpaired = paired([subtitle("/fixture/A/Movie.en.srt", "Movie")],
+                            [video_file], [result])
+
+    assert rows == {}
+    assert unpaired == ["/fixture/A/Movie.en.srt"]
+
+
+# ── A request that carries only paths (the 500 nobody saw) ────────────────
+
+def test_a_file_entry_of_only_a_path_is_completed():
+    """`MatchRequest.files` is a list of plain dicts, and the pipeline reads
+    the fields /api/scan produces. A hand-made request — the CLI, a script, an
+    imported plan — carrying only a path reached `f["filename"]` deep inside
+    the matcher and failed the WHOLE request with `KeyError: 'filename'`, so
+    one partial entry lost the answer for every other file with it."""
+    request = main.MatchRequest(files=[{"path": "/media/tv/Breaking.Bad.S01E01.1080p.mkv"}],
+                                datasource="tmdb")
+    entry = request.files[0]
+
+    assert entry["filename"] == "Breaking.Bad.S01E01.1080p.mkv"
+    assert entry["clean_name"] == "Breaking Bad"
+    assert entry["media_type"] == "series"
+    assert (entry["season"], entry["episode"]) == (1, 1)
+    assert entry["size"] is None          # not on disk, and that is not an error
+
+
+def test_a_partial_entry_does_not_lose_the_whole_batch():
+    data = run_match(files=[{"path": "/media/tv/Breaking.Bad.S01E01.mkv"}, episode_file()],
+                     datasource="tmdb")
+    assert len(data["results"]) == 2
+    assert all(result["filename"] for result in data["results"])
+
+
+def test_what_the_caller_sent_is_never_overwritten():
+    """A corrected season or a shifted episode number is a decision, not a
+    gap to fill — detection must not win over it."""
+    request = main.MatchRequest(
+        files=[{"path": "/media/tv/Breaking.Bad.S01E01.mkv", "season": 4, "episode": 7}],
+        datasource="tmdb")
+    entry = request.files[0]
+
+    assert (entry["season"], entry["episode"]) == (4, 7)
+    assert entry["clean_name"] == "Breaking Bad"       # still filled in
+
+
+@pytest.mark.parametrize("files", [[{}], [{"path": "  "}], ["/media/tv/x.mkv"]])
+def test_an_entry_with_no_usable_path_is_refused(files):
+    """Refused while refusing is free: a 422 before the endpoint body runs,
+    not a 500 from inside the matching loop."""
+    with pytest.raises(ValidationError):
+        main.MatchRequest(files=files, datasource="tmdb")
+
+
+def test_a_show_picked_by_id_alone_is_used():
+    """`--show-id` without `--show-name` fell through to a title search and
+    the pick did nothing — silently, which is the worst way for an override to
+    fail. This stub's search_tv returns nothing, so a match here can only have
+    come from the id."""
+    data = run_match(files=[episode_file()], datasource="tmdb", selected_show_id=1396)
+    result = data["results"][0]
+
+    assert result["matched"] is True
+    assert result["pinned"] is True
+    assert result["metadata"]["show"] == "Breaking Bad"
+
+
+def test_a_show_pick_still_overrides_a_movie_detection_without_a_name():
+    """The media_type override was gated on the name too, so the one case the
+    override exists for — detection got the type wrong — needed a name to
+    work."""
+    movie_detected = {"path": "/media/x/Deep4K/Something.mkv", "filename": "Something.mkv",
+                      "media_type": "movie", "clean_name": "Something", "year": None,
+                      "season": 1, "episode": 1}
+    data = run_match(files=[movie_detected], datasource="tmdb", selected_show_id=1396)
+
+    assert data["results"][0]["matched"] is True
+    assert data["results"][0]["metadata"]["show"] == "Breaking Bad"

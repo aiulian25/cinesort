@@ -145,7 +145,8 @@ FULL_BINDINGS = {
     "part": 2, "partN": " - Part 2", "id": 1396, "tmdbid": 1396,
     "collection": "Iron Man Collection", "collectionN": "Iron Man Collection/",
     "imdbid": "tt0903747", "artist": "Radiohead", "album": "OK Computer",
-    "track": "03",
+    "track": "03", "albumartist": "Various Artists", "disc": 2,
+    "discN": "Disc 2/",
 }
 
 
@@ -211,3 +212,265 @@ def test_the_bare_collection_token_renders_the_name_only():
         "James Bond Collection"
     assert apply_template("{n} ({y}) [{collection}]",
                           {"n": "Inception", "y": 2010, "collection": ""}) == "Inception (2010)"
+
+
+# ── FIX-021: the template owns the separators, metadata owns the text ────
+#
+# apply_template substituted values into the template and build_new_path then
+# split the WHOLE string on "/", so a provider's slash became structure: the
+# artist AC/DC rendered as two directories, and a film called Face/Off as two
+# levels of wrongness. Values are now substituted per component, and a slash
+# inside a value is part of a name.
+
+from app.core.formatter import (   # noqa: E402
+    EmptyName, PATH_TOKENS, SEPARATOR_REPLACEMENT, sanitize_filename,
+)
+
+MUSIC_SOURCE = Path("/media/music/track.flac")
+LIBRARY = Path("/library")
+
+
+def built(template, bindings, source=SOURCE, base=LIBRARY):
+    return components(build_new_path(source, template, bindings, base), base)
+
+
+def test_an_artist_with_a_slash_is_one_directory():
+    """R10, which the music template reaches on the way to every album."""
+    parts = built(TEMPLATES["music"],
+                  {"artist": "AC/DC", "album": "Back in Black",
+                   "track": "01", "title": "Hells Bells"},
+                  source=MUSIC_SOURCE)
+
+    assert parts == ("AC-DC", "Back in Black", "01 - Hells Bells.flac")
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("AC/DC", "AC-DC"),
+    ("Face/Off", "Face-Off"),
+    ("AC\\DC", "AC-DC"),            # a backslash means the same thing
+    ("A//B", "A-B"),                # a run of them is one separator
+    ("/leading", "leading"),         # the strip at the end of apply_template
+])
+def test_a_separator_inside_a_value_is_part_of_the_name(value, expected):
+    assert built("{n} ({y})/{n} ({y})", {"n": value, "y": 2001})[0] == f"{expected} (2001)"
+
+
+def test_an_episode_title_with_a_slash_does_not_create_a_folder():
+    parts = built("{n}/{s00e00} - {t}",
+                  {"n": "Show", "t": "Him/Her", "s": 1, "e": 1})
+    assert parts == ("Show", "S01E01 - Him-Her.mkv")
+
+
+@pytest.mark.parametrize("name", ["/etc/passwd", "../../etc/passwd", "..", "."])
+def test_metadata_cannot_add_levels_or_escape_the_base(name):
+    parts = built("{n} ({y})/{n} ({y})", {"n": name, "y": 2001})
+
+    assert len(parts) == 2, f"{name!r} produced {parts}"
+    assert not any(part in ("", ".", "..") for part in parts)
+    assert build_new_path(SOURCE, "{n} ({y})/{n} ({y})",
+                          {"n": name, "y": 2001}, LIBRARY).is_relative_to(LIBRARY)
+
+
+def test_the_separator_a_user_types_still_splits():
+    """The other half of the rule: template structure is untouched."""
+    assert built("{artist}/{album}/{track}",
+                 {"artist": "Radiohead", "album": "OK Computer", "track": "03"},
+                 source=MUSIC_SOURCE) == ("Radiohead", "OK Computer", "03.flac")
+
+
+def test_only_the_n_tokens_may_add_a_level():
+    """Two tokens exist to add exactly one folder — {collectionN} for a
+    franchise, {discN} for a multi-disc release. Every other token is text,
+    and a slash inside it is part of a name."""
+    assert PATH_TOKENS == {"collectionN", "discN"}
+
+
+def test_the_collection_token_nests_a_franchise_film():
+    parts = built("{collectionN}{n} ({y})/{n} ({y})",
+                  {"n": "Iron Man", "y": 2008, "collectionN": "Iron Man Collection/"})
+
+    assert parts == ("Iron Man Collection", "Iron Man (2008)", "Iron Man (2008).mkv")
+
+
+def test_the_disc_token_nests_only_a_multi_disc_release():
+    """The whole point of the N form: disc 2 of a double album gets its own
+    folder, and a single-disc album is not buried in a "Disc 1" nobody asked
+    for — the binding is simply empty there."""
+    multi = built("{albumartist}/{album}/{discN}{track} - {title}",
+                  {"albumartist": "Radiohead", "album": "OK Computer",
+                   "discN": "Disc 2/", "track": "01", "title": "Polyethylene"})
+    single = built("{albumartist}/{album}/{discN}{track} - {title}",
+                   {"albumartist": "Radiohead", "album": "OK Computer",
+                    "discN": "", "track": "01", "title": "Airbag"})
+
+    assert multi == ("Radiohead", "OK Computer", "Disc 2", "01 - Polyethylene.mkv")
+    assert single == ("Radiohead", "OK Computer", "01 - Airbag.mkv")
+
+
+def test_a_standalone_film_is_not_nested_by_the_collection_token():
+    assert built("{collectionN}{n} ({y})/{n} ({y})",
+                 {"n": "Memento", "y": 2000, "collectionN": ""}) == \
+        ("Memento (2000)", "Memento (2000).mkv")
+
+
+def test_a_slash_in_a_collection_name_is_still_text():
+    """The token's own value may add ONE level — the trailing slash main.py
+    appends — not however many the franchise name happens to contain."""
+    parts = built("{collectionN}{n} ({y})/{n} ({y})",
+                  {"n": "Film", "y": 2001, "collectionN": "AC/DC Films/"})
+
+    assert parts == ("AC-DC Films", "Film (2001)", "Film (2001).mkv")
+
+
+# ── a template that names nothing is refused, not pointed at a folder ────
+
+@pytest.mark.parametrize("template, bindings", [
+    ("{episode}", {"n": "Show"}),           # a typo: unknown token
+    ("{edition}", {"n": "Show"}),           # a real token with no value here
+    ("{n}", {"n": ""}),                      # nothing to say
+    ("   ", {"n": "Show"}),
+    ("/", {"n": "Show"}),
+])
+def test_a_template_that_produces_no_name_is_refused(template, bindings):
+    """It used to return the destination DIRECTORY as the new path, which then
+    failed the rename with "a folder already exists there"."""
+    with pytest.raises(EmptyName) as raised:
+        build_new_path(SOURCE, template, bindings, LIBRARY)
+
+    assert "produced no filename" in str(raised.value)
+    assert SOURCE.name in str(raised.value)
+
+
+def test_a_template_whose_last_component_is_empty_still_names_the_file():
+    """"{n}/{t}" with an unusable title degrades to the part that HAS a value,
+    rather than targeting the folder it would have created."""
+    assert built("{n}/{t}", {"n": "Show", "t": ""}) == ("Show.mkv",)
+
+
+def test_a_name_that_sanitizes_to_nothing_is_refused():
+    assert sanitize_filename("???") == ""
+    with pytest.raises(EmptyName):
+        build_new_path(SOURCE, "{n}", {"n": "???"}, LIBRARY)
+
+
+# ── the byte budget, now that values cannot split components ─────────────
+
+def test_a_cjk_name_with_a_separator_fits_one_component():
+    """A long CJK value used to be able to slip past the per-component limit
+    by splitting itself into two components."""
+    half = "字" * 120
+    parts = built("{n} ({y})/{n} ({y})", {"n": f"{half}/{half}", "y": 2024})
+
+    assert len(parts) == 2
+    for part in parts:
+        assert len(part.encode("utf-8")) <= MAX_NAME_BYTES, part
+    assert SEPARATOR_REPLACEMENT in parts[0] or len(parts[0].encode("utf-8")) == MAX_NAME_BYTES
+
+
+# ── FIX-021: a hand-typed name goes through the same rules ───────────────
+#
+# The browser had its own sanitizer, its own 200-CHARACTER cap and its own
+# idea of where the file goes (always the source folder), so a hand-named file
+# ignored the chosen Destination and a 200-character CJK name — about 600
+# bytes — was previewed happily and then failed the rename. POST /api/name is
+# the one answer, from the code that builds every other name.
+
+from fastapi.testclient import TestClient      # noqa: E402
+
+from conftest import LOOPBACK_BASE_URL          # noqa: E402
+
+import app.main as main                         # noqa: E402
+
+
+@pytest.fixture
+def named(tmp_path):
+    """Ask the endpoint for a name, with a real file to name."""
+    source = tmp_path / "in" / "ugly.release.name.mkv"
+    source.parent.mkdir()
+    source.write_bytes(b"\0")
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+
+    def ask(stem, **extra):
+        return client.post("/api/name", json={"original": str(source),
+                                              "stem": stem, **extra})
+    ask.source = source
+    ask.library = tmp_path / "library"
+    ask.library.mkdir()
+    return ask
+
+
+def test_a_hand_typed_name_keeps_the_extension(named):
+    body = named("Breaking Bad - S01E01").json()
+
+    assert body["new_name"] == "Breaking Bad - S01E01.mkv"
+    assert body["new_path"] == str(named.source.parent / body["new_name"])
+    assert body["truncated"] is False and body["sanitized"] is False
+
+
+def test_a_long_cjk_name_is_cut_to_the_byte_budget(named):
+    body = named("字" * 200).json()
+
+    assert body["truncated"] is True
+    assert len(Path(body["new_name"]).stem.encode("utf-8")) <= body["limit_bytes"]
+    assert len(body["new_name"].encode("utf-8")) <= MAX_NAME_BYTES
+    assert body["new_name"].endswith(".mkv")
+    # The old 200-CHARACTER cap let this through at ~600 bytes.
+    assert len(("字" * 200).encode("utf-8")) > MAX_NAME_BYTES
+
+
+def test_characters_a_filename_cannot_hold_are_reported_not_hidden(named):
+    body = named('Show: "Pilot" <1/2>').json()
+
+    assert body["sanitized"] is True
+    assert not set(body["new_name"]) & set('<>:"/\\|?*')
+
+
+def test_a_name_that_is_only_forbidden_characters_is_refused(named):
+    response = named("???")
+
+    assert response.status_code == 422
+    assert "empty once the characters" in response.json()["detail"]
+
+
+def test_the_chosen_destination_is_honoured(named):
+    """The browser forced the source folder, so a hand-named file quietly
+    stayed put while every matched file moved."""
+    body = named("Movie (2001)", output_dir=str(named.library), action="move").json()
+
+    assert body["new_path"] == str(named.library / "Movie (2001).mkv")
+
+
+def test_rename_in_place_ignores_a_destination(named):
+    """That action never leaves the file's folder — that is what it means."""
+    body = named("Movie (2001)", output_dir=str(named.library), action="rename").json()
+
+    assert body["new_path"] == str(named.source.parent / "Movie (2001).mkv")
+
+
+def test_an_unknown_action_is_refused(named):
+    assert named("Movie", action="teleport").status_code == 422
+
+
+def test_a_file_outside_the_allowed_roots_is_refused(named, monkeypatch):
+    """The deployment path policy applies here like everywhere else — a
+    no-op unless the flag is set (FIX-008)."""
+    monkeypatch.setenv("CINESORT_BROWSE_ROOTS", str(named.library))
+    monkeypatch.setenv("CINESORT_SCOPE_TO_BROWSE_ROOTS", "1")
+
+    assert named("Movie").status_code == 403
+    # And the destination is checked too, not just the source.
+    inside = named("Movie", output_dir="/etc")
+    assert inside.status_code == 403
+
+
+def test_the_live_preview_says_when_a_template_names_nothing():
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+
+    empty = client.post("/api/preview-template",
+                        json={"template": "{episode}", "sample": {}}).json()
+    assert empty["empty"] is True
+    assert empty["unknown"] == ["episode"]
+
+    fine = client.post("/api/preview-template",
+                       json={"template": "{n} ({y})", "sample": {}}).json()
+    assert fine["empty"] is False

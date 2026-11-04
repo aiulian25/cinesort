@@ -249,3 +249,137 @@ def test_poster_download_does_not_follow_redirects(tmp_path):
     with pytest.raises(httpx.HTTPStatusError):
         asyncio.run(go())
     assert list(tmp_path.iterdir()) == []
+
+
+# ── FIX-002: a sidecar write must not be redirected or raced ─────────────
+
+def test_a_dangling_link_where_the_nfo_goes_is_left_alone(tmp_path):
+    """exists() follows links, so a broken one read as free and the write
+    replaced the link the user had put there."""
+    video = tmp_path / "Inception (2010).mkv"
+    link = tmp_path / "Inception (2010).nfo"
+    link.symlink_to(tmp_path / "somewhere" / "gone.nfo")
+
+    assert write_movie_nfo(video, MOVIE_META) is None
+    assert link.is_symlink()
+    assert not (tmp_path / "somewhere").exists()
+
+
+def test_a_live_link_where_the_nfo_goes_is_left_alone(tmp_path):
+    video = tmp_path / "Inception (2010).mkv"
+    curated = tmp_path / "kept.nfo"
+    curated.write_text("<movie><title>Hand corrected</title></movie>", encoding="utf-8")
+    link = tmp_path / "Inception (2010).nfo"
+    link.symlink_to(curated)
+
+    assert write_movie_nfo(video, MOVIE_META) is None
+    assert "Hand corrected" in curated.read_text(encoding="utf-8")
+
+
+def test_the_staging_name_cannot_be_guessed_and_redirected(tmp_path):
+    """The old staging name was the sidecar's own plus a fixed suffix. Anything
+    that could write to the media folder could pre-create it as a symlink and
+    turn an "atomic write" into a write to any path the server can reach."""
+    from app.core.sidecar import TMP_SUFFIX
+
+    video = tmp_path / "Inception (2010).mkv"
+    nfo = tmp_path / "Inception (2010).nfo"
+    elsewhere = tmp_path / "elsewhere.txt"
+    (tmp_path / (nfo.name + TMP_SUFFIX)).symlink_to(elsewhere)
+
+    assert write_movie_nfo(video, MOVIE_META) == nfo
+
+    assert not elsewhere.exists()
+    assert "<title>Inception</title>" in nfo.read_text(encoding="utf-8")
+
+
+def test_a_forced_rewrite_stages_under_an_unguessable_name(tmp_path):
+    """force=True still replaces an existing sidecar — through a staging file
+    whose name the attacker above cannot have pre-created."""
+    from app.core.sidecar import TMP_SUFFIX
+
+    video = tmp_path / "Inception (2010).mkv"
+    nfo = tmp_path / "Inception (2010).nfo"
+    nfo.write_text("<movie><title>Old</title></movie>", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere.txt"
+    (tmp_path / (nfo.name + TMP_SUFFIX)).symlink_to(elsewhere)
+
+    assert write_movie_nfo(video, MOVIE_META, force=True) == nfo
+
+    assert not elsewhere.exists()
+    assert "<title>Inception</title>" in nfo.read_text(encoding="utf-8")
+    assert nfo.stat().st_mode & 0o044          # the media server can read it
+
+
+def test_a_competing_writer_turns_into_a_reported_error(tmp_path, monkeypatch):
+    """A sidecar that appears between the check and the write is somebody
+    else's file: it is left alone and the batch reports it."""
+    # commit_to resolves claim_path inside app.core.renamer, which is where the
+    # one shared reservation lives — patching the copy sidecar imported would
+    # only reach its poster path.
+    import app.core.renamer as primitives
+    video = tmp_path / "Inception (2010).mkv"
+    nfo = tmp_path / "Inception (2010).nfo"
+    real_claim = primitives.claim_path
+
+    def claim_after_a_competitor(path: Path) -> None:
+        path.write_bytes(b"<movie><title>Theirs</title></movie>")
+        real_claim(path)
+
+    monkeypatch.setattr(primitives, "claim_path", claim_after_a_competitor)
+    written, errors = write_nfos_for(video, MOVIE_META)
+
+    assert written == []
+    assert len(errors) == 1 and "FileExistsError" in errors[0]
+    assert b"Theirs" in nfo.read_bytes()
+
+
+def test_a_poster_cannot_be_written_through_a_link(tmp_path):
+    poster = tmp_path / "poster.jpg"
+    poster.symlink_to(tmp_path / "elsewhere" / "victim.jpg")
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(
+                lambda r: httpx.Response(200, content=b"theirs"))) as client:
+            return await download_poster(
+                "https://image.tmdb.org/t/p/w342/x.jpg", poster, client)
+
+    assert asyncio.run(go()) is None
+    assert not (tmp_path / "elsewhere").exists()
+
+
+def test_a_poster_name_is_reserved_before_the_first_byte(tmp_path):
+    """Two fetches racing for one poster must not interleave into one file:
+    the second one finds the name taken."""
+    poster = tmp_path / "poster.jpg"
+    reached = []
+
+    def handler(request):
+        reached.append(1)
+        assert poster.exists()          # reserved while the body is streaming
+        return httpx.Response(200, content=b"\xff\xd8 jpeg")
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await download_poster(
+                "https://image.tmdb.org/t/p/w342/x.jpg", poster, client)
+
+    assert asyncio.run(go()) == poster
+    assert reached == [1]
+    assert poster.read_bytes() == b"\xff\xd8 jpeg"
+
+
+def test_a_failed_poster_download_leaves_nothing_behind(tmp_path):
+    """The reservation is given back: a 0-byte poster.jpg would otherwise sit
+    there looking like art to every media server."""
+    def handler(request):
+        return httpx.Response(500, content=b"")
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await download_poster(
+                "https://image.tmdb.org/t/p/w342/x.jpg", tmp_path / "poster.jpg", client)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(go())
+    assert list(tmp_path.iterdir()) == []

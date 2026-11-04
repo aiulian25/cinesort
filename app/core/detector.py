@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 from enum import Enum
 
+from app.core import audio_tags
+
 
 class MediaType(str, Enum):
     SERIES = "series"
@@ -44,11 +46,23 @@ class DetectionResult:
     # Multi-part movies ({part}/{partN}); None for a single-file release.
     part: Optional[int] = None
     original_filename: str = ""
-    # Music-only fields (parse_music_info); None for video/subtitle files.
+    # Music-only fields; None for video/subtitle files. These hold the
+    # CHOSEN value — the file's own tags where it has them, the filename and
+    # folders where it does not.
     artist: Optional[str] = None
     album: Optional[str] = None
     track: Optional[int] = None
     title: Optional[str] = None
+    # The two sources of that choice, kept apart on purpose: a tag and a
+    # folder that disagree is information, and overwriting one with the other
+    # silently is how a user loses the spelling they curated. `tags` is what
+    # the file said (empty when it said nothing), `filename_evidence` what the
+    # name and folders said, and `tag_conflicts` names the fields where they
+    # differ. The UI shows them side by side; nothing here decides for the
+    # user beyond preferring the tag.
+    tags: dict = field(default_factory=dict)
+    filename_evidence: dict = field(default_factory=dict)
+    tag_conflicts: list = field(default_factory=list)
 
 
 # ---------- Video file extensions ----------
@@ -235,26 +249,37 @@ SXE_PATTERNS = [
         r'S(\d{1,4})[.\s_-]*E(\d{2,3})[.\s_-]*[-–]\s*E?(\d{2,4})',
         re.IGNORECASE,
     ),
-    # 3. Standard: S01E02
+    # 3. Season-qualified consecutive: S01E01E02, S01E01.E02, S01E01E02E03.
+    # BEFORE the standard form below, which matches only its "S01E01" prefix:
+    # a two-parter kept the first number, lost the second, and was renamed as
+    # a single episode. The separator between the E groups excludes the dash
+    # on purpose — a dashed span is the range pattern above, which means
+    # "everything from here to there", while this form lists exactly the
+    # episodes the file holds.
+    re.compile(
+        r'S(\d{1,4})[.\s_-]*E(\d{1,3})(?:[.\s_]*E(\d{1,3}))+',
+        re.IGNORECASE,
+    ),
+    # 4. Standard: S01E02
     re.compile(
         r'S(\d{1,4})[.\s_-]*E(\d{1,3})',
         re.IGNORECASE,
     ),
-    # 4. X notation range: 1x02-05 or 1x02-1x05
+    # 5. X notation range: 1x02-05 or 1x02-1x05
     re.compile(
         r'(?<!\d)(\d{1,2})x(\d{2,3})\s*[-–]\s*(?:\d{1,2}x)?(\d{2,3})(?!\d)',
         re.IGNORECASE,
     ),
-    # 5. Numbered: 1x02, 01x02
+    # 6. Numbered: 1x02, 01x02
     re.compile(
         r'(?<!\d)(\d{1,2})x(\d{2,3})(?!\d)',
         re.IGNORECASE,
     ),
-    # 6. Dot notation: 1.02 (only in context)
+    # 7. Dot notation: 1.02 (only in context)
     re.compile(
         r'(?<=[\s._-])(\d{1,2})\.(\d{2})(?=[\s._-])',
     ),
-    # 7. Episode only: EP02, Episode 02
+    # 8. Episode only: EP02, Episode 02
     # The left boundary is load-bearing: without it "ep" matches INSIDE a word,
     # so Deep4K, Step4, sleep12 and the 2023 film Sleep.2023 all parsed as
     # "Episode N". classify_file() reads the parent folder too, so one folder
@@ -263,31 +288,50 @@ SXE_PATTERNS = [
         r'(?<![A-Za-z])(?:EP|Episode)[.\s_-]*(\d{1,4})',
         re.IGNORECASE,
     ),
-    # 8. Range without season: 02-05
+    # 9. Range without season: 02-05
     re.compile(
         r'(?<=[\s._-])(\d{2,3})\s*[-–]\s*(\d{2,3})(?=[\s._-])',
     ),
-    # 9. Special episodes: SP01, SP 01
-    # Same word-interior trap as pattern 7: Gasp.2019, Crisp.2 and Grasp.1
+    # 10. Special episodes: SP01, SP 01
+    # Same word-interior trap as pattern 8: Gasp.2019, Crisp.2 and Grasp.1
     # matched "sp" mid-word and became specials.
     re.compile(
         r'(?<![A-Za-z])SP[.\s_-]*(\d{1,2})',
         re.IGNORECASE,
     ),
-    # 10. Multi-episode consecutive: E01E02 or E01E02E03
+    # 11. Multi-episode consecutive without a season: E01E02 or E01E02E03
     re.compile(
         r'E(\d{2,3})(?:\s*E(\d{2,3}))+',
         re.IGNORECASE,
     ),
-    # 11. " - 42" absolute numbering (common in anime)
+    # 12. " - 42" absolute numbering (common in anime)
     re.compile(
         r'(?<=\s-\s)(\d{1,4})(?:\s*v\d)?(?=[\s._\[\(-]|$)',
     ),
-    # 12. Compact 3-digit: show.102 = season 1, episode 02
+    # 13. Compact 3-digit: show.102 = season 1, episode 02
     re.compile(
         r'(?<=[\s._-])(\d)(\d{2})(?=[\s._-]|$)',
     ),
 ]
+
+# Every episode number in one matched multi-episode marker.
+EPISODE_NUMBER_RE = re.compile(r'E(\d{1,3})', re.IGNORECASE)
+
+
+def _consecutive_episodes(marker: str) -> list[int]:
+    """The episode numbers in `marker` when they form one unbroken run.
+
+    `S01E01E02E03` holds episodes 1 to 3. `S01E01E03` does not hold episode 2,
+    and nothing in the name says which of the two it is — so a gap returns
+    nothing and the caller falls back to the single-episode reading rather
+    than inventing a span over an episode the file may not contain.
+    """
+    numbers = [int(n) for n in EPISODE_NUMBER_RE.findall(marker)]
+    if len(numbers) < 2:
+        return []
+    runs = all(later == earlier + 1 for earlier, later in zip(numbers, numbers[1:]))
+    return numbers if runs else []
+
 
 # ---------- Date pattern ----------
 DATE_PATTERN = re.compile(
@@ -543,48 +587,55 @@ def parse_episode_info(name: str) -> Optional[EpisodeInfo]:
         if i == 1:
             return EpisodeInfo(season=int(groups[0]), episode=int(groups[1]), episode_end=int(groups[2]))
 
-        # Pattern 2: S01E02
+        # Pattern 2: Season-qualified consecutive S01E01E02[E03…]
         if i == 2:
+            span = _consecutive_episodes(m.group(0))
+            if span:
+                return EpisodeInfo(season=int(groups[0]), episode=span[0], episode_end=span[-1])
+            # Non-consecutive: keep the first episode and claim no span.
             return EpisodeInfo(season=int(groups[0]), episode=int(groups[1]))
 
-        # Pattern 3: X notation range 1x02-05
+        # Pattern 3: S01E02
         if i == 3:
+            return EpisodeInfo(season=int(groups[0]), episode=int(groups[1]))
+
+        # Pattern 4: X notation range 1x02-05
+        if i == 4:
             return EpisodeInfo(season=int(groups[0]), episode=int(groups[1]), episode_end=int(groups[2]))
 
-        # Pattern 4: 1x02
-        if i == 4:
-            return EpisodeInfo(season=int(groups[0]), episode=int(groups[1]))
-
-        # Pattern 5: Dot notation 1.02
+        # Pattern 5: 1x02
         if i == 5:
             return EpisodeInfo(season=int(groups[0]), episode=int(groups[1]))
 
-        # Pattern 6: EP02 (no season)
+        # Pattern 6: Dot notation 1.02
         if i == 6:
+            return EpisodeInfo(season=int(groups[0]), episode=int(groups[1]))
+
+        # Pattern 7: EP02 (no season)
+        if i == 7:
             return EpisodeInfo(episode=int(groups[0]))
 
-        # Pattern 7: Range 02-05 (no season)
-        if i == 7:
+        # Pattern 8: Range 02-05 (no season)
+        if i == 8:
             return EpisodeInfo(episode=int(groups[0]), episode_end=int(groups[1]))
 
-        # Pattern 8: SP01 (special)
-        if i == 8:
+        # Pattern 9: SP01 (special)
+        if i == 9:
             return EpisodeInfo(season=0, episode=int(groups[0]), special=True)
 
-        # Pattern 9: Multi-episode E01E02E03
-        if i == 9:
-            # Extract all episode numbers from the match
-            all_eps = re.findall(r'E(\d{2,3})', m.group(0), re.IGNORECASE)
-            if len(all_eps) >= 2:
-                eps = [int(e) for e in all_eps]
-                return EpisodeInfo(episode=eps[0], episode_end=eps[-1])
-
-        # Pattern 10: Absolute numbering " - 42"
+        # Pattern 10: Multi-episode E01E02E03 without a season
         if i == 10:
+            span = _consecutive_episodes(m.group(0))
+            if span:
+                return EpisodeInfo(episode=span[0], episode_end=span[-1])
+            return EpisodeInfo(episode=int(groups[0]))
+
+        # Pattern 11: Absolute numbering " - 42"
+        if i == 11:
             return EpisodeInfo(absolute=int(groups[0]))
 
-        # Pattern 11: Compact 3-digit 102 = S1E02
-        if i == 11:
+        # Pattern 12: Compact 3-digit 102 = S1E02
+        if i == 12:
             s, e = int(groups[0]), int(groups[1])
             if 1 <= s <= 30 and 1 <= e <= 50:
                 return EpisodeInfo(season=s, episode=e)
@@ -653,8 +704,24 @@ def clean_name(name: str, episode_info: Optional[EpisodeInfo] = None) -> str:
     name = re.sub(r'^\[([^\]]+)\]\s*', '', name)
 
     # Strip noise
+    pre_noise = name
     for p in NOISE_PATTERNS:
         name = p.sub('', name)
+
+    # A title that IS a noise word is erased outright: "Hybrid" (pattern 7),
+    # "IMAX", "Extended", "Remastered", "Proper" (pattern 5). The name then
+    # came back empty and detect() fell back to the PARENT FOLDER, so
+    # "Movies/Hybrid.2007.1080p.mkv" was searched as a film called "Movies" —
+    # a confident match on something unrelated rather than a visible failure.
+    #
+    # The leading token is the title in every such name, so it is protected
+    # and the rest is stripped as usual. Doing this only when the strip left
+    # nothing keeps every name that has real title text unchanged.
+    if not _has_title_text(name):
+        head, separator, tail = _split_leading_token(pre_noise)
+        for p in NOISE_PATTERNS:
+            tail = p.sub('', tail)
+        name = head + separator + tail
 
     # A release group survives only when nothing cut the name short — a year
     # or SxE cut already removed everything after the title. Three conditions,
@@ -680,6 +747,22 @@ def clean_name(name: str, episode_info: Optional[EpisodeInfo] = None) -> str:
     name = name.strip(' -–')
 
     return name
+
+
+# What survives normalization: anything that is not a separator or a bracket.
+_TITLE_TEXT_RE = re.compile(r'[^\s._\-–—()\[\]]')
+_LEADING_TOKEN_RE = re.compile(r'([^\s._\-–—]*)([\s._\-–—]*)(.*)', re.DOTALL)
+
+
+def _has_title_text(name: str) -> bool:
+    """Is there anything here a provider could be asked about? Separators and
+    brackets alone are not a title."""
+    return bool(_TITLE_TEXT_RE.search(name or ""))
+
+
+def _split_leading_token(name: str) -> tuple[str, str, str]:
+    """(first word, the separators after it, the rest)."""
+    return _LEADING_TOKEN_RE.match(name or "").groups()
 
 
 def extract_release_group(filename: str) -> Optional[str]:
@@ -902,6 +985,60 @@ def classify_file(path: Path) -> MediaType:
     return MediaType.MOVIE
 
 
+def _music_evidence(parsed: tuple, tags: dict) -> tuple[dict, dict, list]:
+    """(chosen, from the filename, fields where the two disagree).
+
+    The tag wins where it exists, because a file that carries "Paranoid
+    Android" knows better than a stem reading "02". The loser is not
+    discarded: a conflict is reported so the user can see that the folder
+    said something else, which is the difference between a correction and a
+    silent overwrite.
+    """
+    artist, track, album, title, _ = parsed
+    from_filename = {"artist": artist, "album": album, "track": track, "title": title}
+
+    chosen, conflicts = {}, []
+    for field_name in ("artist", "album", "track", "title"):
+        tagged = tags.get(field_name)
+        named = from_filename[field_name]
+        chosen[field_name] = tagged if tagged not in (None, "") else named
+        if tagged and named and str(tagged).strip().lower() != str(named).strip().lower():
+            conflicts.append(field_name)
+    return chosen, {k: v for k, v in from_filename.items() if v is not None}, conflicts
+
+
+def _detect_music(path: Path, filename: str) -> DetectionResult:
+    parsed = parse_music_info(path)
+    folder_year = parsed[4]
+    # Read-only, bounded, and never fatal: an unreadable or untagged file
+    # simply has nothing to say and the filename parse stands alone.
+    tags = audio_tags.read_tags(path)
+    chosen, from_filename, conflicts = _music_evidence(parsed, tags)
+
+    # The name the matcher scores against. With tags this is the real
+    # "Artist - Title" even when the stem is "01", which is the whole point:
+    # an uninformative filename used to score against itself.
+    clean = " - ".join(x for x in (chosen["artist"], chosen["title"]) if x) or path.stem
+
+    return DetectionResult(
+        media_type=MediaType.MUSIC,
+        clean_name=clean,
+        episode_info=None,
+        # A tagged year is the release's own; the album folder's year beats a
+        # year scraped out of the filename ("01 - 1979.flac" is a Smashing
+        # Pumpkins track, not a 1979 release).
+        year=tags.get("year") or folder_year or extract_year(filename),
+        original_filename=filename,
+        artist=chosen["artist"],
+        album=chosen["album"],
+        track=chosen["track"],
+        title=chosen["title"],
+        tags=tags,
+        filename_evidence=from_filename,
+        tag_conflicts=conflicts,
+    )
+
+
 def detect(path: Path) -> DetectionResult:
     """Full detection pipeline for a media file."""
     filename = path.name
@@ -910,21 +1047,7 @@ def detect(path: Path) -> DetectionResult:
     # Audio files get music parsing — the video pipeline's SxE/noise stripping
     # would mangle "Artist - Title" stems.
     if media_type == MediaType.MUSIC:
-        artist, track, album, title, folder_year = parse_music_info(path)
-        clean = " - ".join(x for x in (artist, title) if x) or Path(filename).stem
-        return DetectionResult(
-            media_type=media_type,
-            clean_name=clean,
-            episode_info=None,
-            # The album folder's year beats a year scraped out of the filename:
-            # "01 - 1979.flac" is a Smashing Pumpkins track, not a 1979 release.
-            year=folder_year or extract_year(filename),
-            original_filename=filename,
-            artist=artist,
-            album=album,
-            track=track,
-            title=title,
-        )
+        return _detect_music(path, filename)
 
     ep = parse_episode_info(filename)
     name = clean_name(filename, ep)

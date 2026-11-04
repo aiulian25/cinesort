@@ -11,8 +11,13 @@ next cycle asked again, forever. An alias is the memory that promise needs.
 
 Keyed on the NORMALIZED clean name (matcher.normalize), so the key a match
 looks up is the same one a pick wrote regardless of punctuation, case or
-accents. Values are shape-checked on load: a hand-edited or truncated file
-degrades to "no aliases", never a crash mid-match.
+accents — and, since FIX-011, on the detected media type and year as well.
+A key of the title alone made one answer apply to everything that shared the
+name: measured, a pick for a 2010 film was applied to a file dated 1955, and
+a movie alias routed a same-named EPISODE into movie matching. See
+context_key and lookup_alias. Values are shape-checked on load: a
+hand-edited or truncated file degrades to "no aliases", never a crash
+mid-match.
 
 Aliases hold no filesystem paths and grant no capability — they only pre-answer
 a question the user was going to be asked anyway.
@@ -53,6 +58,59 @@ def alias_key(clean_name: str) -> str:
     that spells it "Marvels Daredevil" — the one thing this key exists to do.
     """
     return normalize(clean_name or "").replace(" ", "")
+
+
+# The keys written since FIX-011 carry their context; anything without this
+# prefix is a legacy title-only key, still read, never written.
+CONTEXT_KEY_PREFIX = "v2"
+CONTEXT_KEY_SEPARATOR = ":"
+NO_YEAR = "-"
+
+
+def context_key(clean_name: str, media_type: str, year: Optional[int]) -> str:
+    """The key a pick is remembered under: title, the media type DETECTED for
+    the files the user answered for, and their year.
+
+    The detected type, not the picked one: the alias has to fire again for
+    files that look like the ones the user was asked about. A folder whose
+    films were detected as series, and fixed by picking a movie, keeps being
+    fixed — while a genuinely different series with the same name does not
+    inherit the film. Empty when there is no title to key on.
+    """
+    title = alias_key(clean_name)
+    if not title:
+        return ""
+    year_part = str(year) if isinstance(year, int) else NO_YEAR
+    return CONTEXT_KEY_SEPARATOR.join(
+        (CONTEXT_KEY_PREFIX, str(media_type or "unknown"), year_part, title))
+
+
+def is_context_key(key: str) -> bool:
+    return str(key).startswith(CONTEXT_KEY_PREFIX + CONTEXT_KEY_SEPARATOR)
+
+
+def lookup_alias(clean_name: str, media_type: str, year: Optional[int],
+                 aliases: Optional[dict] = None) -> tuple:
+    """(entry, exact) for these files, or (None, False).
+
+    `exact` is a pick made for exactly this title, type and year — prior
+    consent for this context, which the caller may pin. A legacy title-only
+    alias is used only where it cannot conflict — the same media type, and no
+    year disagreement — and is returned as NOT exact, so the caller leaves the
+    confidence gate to review it: a key that once meant "this title" cannot be
+    taken as an answer for contexts nobody was asked about. It is never
+    rewritten or expanded into context keys.
+    """
+    aliases = load_aliases() if aliases is None else aliases
+    exact = aliases.get(context_key(clean_name, media_type, year))
+    if exact:
+        return exact, True
+    legacy = aliases.get(alias_key(clean_name))
+    if not legacy or legacy["media"] != media_type:
+        return None, False
+    if isinstance(year, int) and legacy.get("year") not in (None, year):
+        return None, False
+    return legacy, False
 
 
 def _clean(entry) -> Optional[dict]:
@@ -113,11 +171,13 @@ def _write(aliases: dict) -> None:
     tmp.replace(f)
 
 
-def save_alias(clean_name: str, entry: dict) -> Optional[dict]:
-    """Remember `clean_name → entry`. Returns the stored entry, or None when
-    the name or the entry is unusable (callers ignore the failure: not
-    remembering a pick is a missed convenience, never an error)."""
-    key = alias_key(clean_name)
+def save_alias(clean_name: str, media_type: str, year: Optional[int],
+               entry: dict) -> Optional[dict]:
+    """Remember a pick for files with this title, detected type and year.
+    Returns the stored entry, or None when the name or the entry is unusable
+    (callers ignore the failure: not remembering a pick is a missed
+    convenience, never an error)."""
+    key = context_key(clean_name, media_type, year)
     cleaned = _clean(entry)
     if not key or not cleaned:
         return None
@@ -133,10 +193,13 @@ def save_alias(clean_name: str, entry: dict) -> Optional[dict]:
 
 
 def forget_alias(key: str) -> bool:
-    """Drop one alias by its key. True when something was removed."""
+    """Drop one alias by its stored key — a context key, or a legacy title
+    key, which may be given un-normalized. True when something was removed."""
     aliases = load_aliases()
-    if key not in aliases:
+    candidates = [key] if is_context_key(key) else [key, alias_key(key)]
+    target = next((k for k in candidates if k in aliases), None)
+    if target is None:
         return False
-    del aliases[key]
+    del aliases[target]
     _write(aliases)
     return True

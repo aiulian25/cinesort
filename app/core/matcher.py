@@ -147,6 +147,13 @@ METRIC_LABELS = {
     "mb": "MusicBrainz relevance",
 }
 
+# The metrics that say WHICH show or film a file is. Season/episode, absolute
+# number and air date only say where a file sits inside a show — every show
+# has an S01E01 — so they can confirm an episode but never vouch for the show.
+IDENTITY_METRICS = frozenset({"name", "seq", "sub", "year"})
+IDENTITY_GROUP = "identity"
+POSITION_GROUP = "position"
+
 
 def _score_components(
     file_name: str,
@@ -166,6 +173,8 @@ def _score_components(
     cascade score. Shared by cascade_score() and cascade_breakdown() so the
     aggregate and the explanation can never drift apart."""
 
+    file_name = file_name or ""
+    meta_name = meta_name or ""
     scores: list[tuple[str, float, float]] = []
 
     # 1. Season/Episode match (highest weight)
@@ -230,12 +239,34 @@ def cascade_score(
     meta_absolute: int = 0,
     meta_year: Optional[int] = None,
 ) -> float:
-    """Cascading similarity score — ported from FileBot's EpisodeMetrics cascade.
-    Combines multiple metrics with weights, returns 0.0–1.0 overall confidence."""
-    return _aggregate(_score_components(
+    """The headline confidence of cascade_breakdown(), alone."""
+    return cascade_breakdown(
         file_name, file_season, file_episode, file_absolute, file_year,
         meta_name, meta_season, meta_episode, meta_absolute, meta_year,
-    ))
+    )["score"]
+
+
+def _confidence(scores: list[tuple[str, float, float]], compared_name: str) -> dict:
+    evidence = _aggregate(scores)
+    identity = _aggregate([s for s in scores if s[0] in IDENTITY_METRICS])
+    return {
+        # Conservative on purpose: strong episode evidence cannot lift a weak
+        # title, and a strong title cannot hide a contradicted episode.
+        "score": round(min(evidence, identity), 3),
+        "identity": round(identity, 3),
+        "evidence": round(evidence, 3),
+        "compared_name": compared_name,
+        "components": [
+            {
+                "metric": name,
+                "label": METRIC_LABELS.get(name, name),
+                "value": round(value, 3),
+                "weight": weight,
+                "group": IDENTITY_GROUP if name in IDENTITY_METRICS else POSITION_GROUP,
+            }
+            for (name, value, weight) in scores
+        ],
+    }
 
 
 def cascade_breakdown(
@@ -251,26 +282,29 @@ def cascade_breakdown(
     meta_year: Optional[int] = None,
     file_date: Optional[str] = None,
     meta_air_date: Optional[str] = None,
+    meta_original_name: Optional[str] = None,
 ) -> dict:
-    """Same computation as cascade_score(), but also returns the per-metric
-    contributions so the UI can explain *why* a match was chosen."""
-    scores = _score_components(
-        file_name, file_season, file_episode, file_absolute, file_year,
-        meta_name, meta_season, meta_episode, meta_absolute, meta_year,
-        file_date=file_date, meta_air_date=meta_air_date,
-    )
-    return {
-        "score": round(_aggregate(scores), 3),
-        "components": [
-            {
-                "metric": name,
-                "label": METRIC_LABELS.get(name, name),
-                "value": round(value, 3),
-                "weight": weight,
-            }
-            for (name, value, weight) in scores
-        ],
-    }
+    """The one confidence calculation: the headline score and every number the
+    UI shows to explain it.
+
+    `identity` is the weighted average of the title metrics, `evidence` that of
+    all metrics, and `score` the lower of the two. A file is compared with the
+    display title and with the original title, and the comparison that
+    identifies it better is the one reported, so a localized filename is
+    explained by the title it actually resembles.
+    """
+    names = [meta_name]
+    if meta_original_name and normalize(meta_original_name) != normalize(meta_name or ""):
+        names.append(meta_original_name)
+    breakdowns = [
+        _confidence(_score_components(
+            file_name, file_season, file_episode, file_absolute, file_year,
+            name, meta_season, meta_episode, meta_absolute, meta_year,
+            file_date=file_date, meta_air_date=meta_air_date,
+        ), name or "")
+        for name in names
+    ]
+    return max(breakdowns, key=lambda b: b["identity"])
 
 
 def find_best_match(

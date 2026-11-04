@@ -10,6 +10,8 @@ import httpx
 from dataclasses import dataclass, field
 from typing import Optional
 
+from app.api.retry import MalformedResponse
+
 
 API_BASE = "https://www.omdbapi.com"
 
@@ -24,6 +26,33 @@ class OMDbResult:
     media_type: str = "movie"   # "movie" | "series" | "episode"
     imdb_rating: Optional[float] = None
     genres: list[str] = field(default_factory=list)
+
+
+# OMDb says "wrong key" with HTTP 200 and a body flag, so the status code
+# cannot classify it. These are its wordings for a key problem.
+_OMDB_AUTH_ERRORS = ("invalid api key", "no api key", "request limit reached")
+
+
+def _payload(resp) -> dict:
+    """The JSON object an OMDb response carries, or MalformedResponse."""
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise MalformedResponse(f"OMDb sent a body that is not JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise MalformedResponse(f"OMDb sent {type(data).__name__}, expected an object")
+    return data
+
+
+def raise_if_auth_error(data: dict) -> None:
+    """Turn OMDb's 200-with-an-error-flag into the failure it actually is."""
+    message = str(data.get("Error") or "")
+    lowered = message.lower()
+    if any(fragment in lowered for fragment in _OMDB_AUTH_ERRORS):
+        request = httpx.Request("GET", API_BASE)
+        raise httpx.HTTPStatusError(
+            f"OMDb: {message}", request=request,
+            response=httpx.Response(401, request=request))
 
 
 class OMDbClient:
@@ -60,13 +89,20 @@ class OMDbClient:
 
         resp = await self._client.get("/", params=params)
         resp.raise_for_status()
-        data = resp.json()
+        data = _payload(resp)
 
         if data.get("Response") != "True":
+            # OMDb reports an invalid key with HTTP 200 and
+            # {"Response":"False","Error":"Invalid API key!"} — an auth
+            # failure that looked exactly like "no results" and sent the
+            # search cascade on to broaden a query that could never succeed.
+            raise_if_auth_error(data)
             return []
 
         results: list[OMDbResult] = []
-        for item in data.get("Search", []):
+        for item in data.get("Search") or []:
+            if not isinstance(item, dict):
+                continue
             raw_year = item.get("Year", "") or ""
             # Year can be "1978" or "1978–1980" — take the first 4 digits
             parsed_year: Optional[int] = None
@@ -102,9 +138,10 @@ class OMDbClient:
         params = {"apikey": self._api_key, "i": imdb_id, "plot": "short"}
         resp = await self._client.get("/", params=params)
         resp.raise_for_status()
-        data = resp.json()
+        data = _payload(resp)
 
         if data.get("Response") != "True":
+            raise_if_auth_error(data)
             return None
 
         raw_year = data.get("Year", "") or ""

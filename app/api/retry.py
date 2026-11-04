@@ -56,3 +56,63 @@ async def with_retry(coro_factory, *, retries: int = 1):
                 raise
             attempt += 1
             await asyncio.sleep(delay)
+
+
+# ── Failure classes ──────────────────────────────────────────────────────
+# A caller needs to tell these apart to do the right thing: a revoked key must
+# stop the work immediately (broadening the query five more times only hammers
+# the provider with the same refusal), a rate limit or timeout is worth one
+# more try, and an empty page is not a failure at all. The names are the
+# vocabulary the API and the UI use for a provider outcome.
+AUTH = "auth"              # 401/403 — the key is wrong, revoked or unauthorized
+NOT_FOUND = "not_found"    # 404 — this record does not exist
+RATE_LIMIT = "rate_limit"  # 429
+TIMEOUT = "timeout"        # the request did not finish in time
+UNAVAILABLE = "unavailable"  # 5xx — the provider is having a bad day
+MALFORMED = "malformed"    # a 200 whose body is not what the API documents
+NETWORK = "network"        # DNS, refused connection, TLS
+UNKNOWN = "unknown"
+
+# Failures that will not change by asking again, in any form: the same request
+# and every broader variant of it get the same answer.
+FATAL_CLASSES = frozenset({AUTH, NOT_FOUND})
+
+
+class MalformedResponse(Exception):
+    """A provider answered 200 with a body the client cannot read.
+
+    Raised by the clients themselves so a shape surprise is a classified
+    provider failure rather than a KeyError/TypeError escaping from the middle
+    of a parse loop.
+    """
+
+
+def classify(exc: Exception) -> str:
+    """Which failure class `exc` belongs to."""
+    if isinstance(exc, MalformedResponse):
+        return MALFORMED
+    if isinstance(exc, httpx.TimeoutException):
+        return TIMEOUT
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        status = exc.response.status_code
+        if status in (401, 403):
+            return AUTH
+        if status == 404:
+            return NOT_FOUND
+        if status == 429:
+            return RATE_LIMIT
+        if status >= 500:
+            return UNAVAILABLE
+        return UNKNOWN
+    if isinstance(exc, httpx.HTTPError):
+        return NETWORK
+    if isinstance(exc, (KeyError, TypeError, ValueError)):
+        # A parse that walked off the documented shape. Same meaning as
+        # MalformedResponse for a client that does not raise it explicitly.
+        return MALFORMED
+    return UNKNOWN
+
+
+def is_fatal(exc: Exception) -> bool:
+    """True when retrying or rephrasing this request cannot help."""
+    return classify(exc) in FATAL_CLASSES

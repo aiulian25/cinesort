@@ -70,11 +70,21 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cinesort-data"
           docker run -d --rm --name cinesort-ci -p 8888:8888 \
             -v "$RUNNER_TEMP/cinesort-data:/data" cinesort:ci
+          # The health check is served to loopback only, judged by where the
+          # connection comes from — so it is probed from INSIDE, as the
+          # image's own HEALTHCHECK does. From the runner the request arrives
+          # from the bridge gateway and is refused: that refusal is the
+          # v1.7.2 fix, not a failure.
           for attempt in $(seq 1 30); do
-            curl -fsS http://127.0.0.1:8888/api/health && break
+            docker exec cinesort-ci curl -fsS http://127.0.0.1:8888/api/health && break
             sleep 2
           done
-          curl -fsS http://127.0.0.1:8888/api/health
+          docker exec cinesort-ci curl -fsS http://127.0.0.1:8888/api/health
+          # From outside, the API needs the token the container generated on
+          # its first start, and works with it.
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8888/api/prefs)" = 401
+          token="$(docker exec cinesort-ci cat /data/config/token)"
+          curl -fsS -H "X-CineSort-Token: $token" http://127.0.0.1:8888/api/prefs >/dev/null
           docker stop cinesort-ci
 
       # Identity and state handling, in real containers: invalid and root

@@ -23,10 +23,13 @@
  *    rather than a redirected write.
  *  - The final name appears only after both checks pass, and read-only.
  *
- * What this does NOT establish: the digest comes from the GitHub release
- * metadata over TLS, i.e. from the same source as the bytes. It proves the
- * download matches what the release says; it is not an independent publisher
- * signature. README says so too.
+ * The digest alone comes from the GitHub release metadata over TLS — the same
+ * source as the bytes — so it proves the download matches what the release
+ * says, not who published it. Anyone able to publish a release could ship a
+ * package with a matching digest, and deb/rpm install it as ROOT via pkexec.
+ * So a release can also be SIGNED (requireSignedRelease below): once
+ * RELEASE_PUBLIC_KEY is set, an asset installs only with an Ed25519 signature
+ * over its name and digest, made by a key that does not live on GitHub.
  */
 
 "use strict";
@@ -61,6 +64,20 @@ const SHA256_HEX = /^[0-9a-f]{64}$/;
 const STAGED_MODE = 0o400;
 const STAGING_MODE = 0o700;
 
+// The release-signing public key, PEM-encoded Ed25519. EMPTY means
+// signatures are not checked — how every release before this mechanism
+// shipped, and how this one ships until the maintainer generates a key. Once
+// set, a package installs only when the release carries a valid
+// `<asset name>.sig` beside it, so every later release MUST be signed
+// (tools/sign_release.js refuses to let a release go out unsigned then).
+const RELEASE_PUBLIC_KEY = "";
+const SIGNATURE_SUFFIX = ".sig";
+// Domain separation: a signature over this message cannot be replayed as a
+// signature over anything else the key ever signs.
+const SIGNATURE_CONTEXT = "cinesort-release-signature:v1";
+// A signature file is 88 bytes of base64; anything far larger is not one.
+const MAX_SIGNATURE_BYTES = 4096;
+
 /** The sha256 hex a release declared, or "" when it declared nothing usable.
  *  GitHub writes "sha256:<hex>"; a bare hex string is accepted too. */
 function normalizeDigest(digest) {
@@ -89,6 +106,65 @@ function requireMetadata({ expectedSize, digest } = {}) {
                         + "manually from the release page.");
     }
     return { size, digest: hex };
+}
+
+/** The exact bytes a release signature covers. The asset NAME is part of it
+ *  because the name carries the version: without it, an old signed package
+ *  (with a known vulnerability) could be re-published under a new release and
+ *  still verify. basename() so a path can never be smuggled into the name. */
+function signedMessage(assetName, digest) {
+    return Buffer.from(
+        `${SIGNATURE_CONTEXT}\n${path.basename(String(assetName || ""))}\n${normalizeDigest(digest)}`,
+        "utf8");
+}
+
+function signatureRequired(publicKey = RELEASE_PUBLIC_KEY) {
+    return Boolean(String(publicKey || "").trim());
+}
+
+/** True only for a valid signature by `publicKey` over (name, digest). Never
+ *  throws: a malformed key, signature or digest is simply not valid. */
+function verifySignature(assetName, digest, signatureText, publicKey = RELEASE_PUBLIC_KEY) {
+    if (!normalizeDigest(digest)) return false;
+    try {
+        const key = crypto.createPublicKey(String(publicKey));
+        const signature = Buffer.from(String(signatureText || "").trim(), "base64");
+        return crypto.verify(null, signedMessage(assetName, digest), key, signature);
+    } catch {
+        return false;
+    }
+}
+
+/** Refuse a release asset that is not signed, when signing is in force.
+ *
+ *  Needs only the release METADATA (the asset's name and declared digest),
+ *  so a forged release is refused before its 140 MB package is downloaded;
+ *  downloadAsset then ties the bytes to that signed digest, and the install
+ *  step re-verifies them against it right before pkexec. */
+async function requireSignedRelease(asset, assets, dir, publicKey = RELEASE_PUBLIC_KEY) {
+    if (!signatureRequired(publicKey)) return;
+    const wanted = `${asset.name}${SIGNATURE_SUFFIX}`;
+    const signatureAsset = (assets || []).find(candidate => candidate && candidate.name === wanted);
+    if (!signatureAsset) {
+        throw new Error(`Release asset ${asset.name} is not signed (no ${wanted}), and this `
+                        + `build only installs signed releases. Install it manually from `
+                        + `the release page if you trust it.`);
+    }
+    if (Number(signatureAsset.size) > MAX_SIGNATURE_BYTES) {
+        throw new Error(`${wanted} is too large to be a signature — refusing the update.`);
+    }
+    const dest = path.join(dir, path.basename(wanted));
+    fs.rmSync(dest, { force: true });
+    await downloadAsset(signatureAsset.url, dest,
+                        { expectedSize: signatureAsset.size, digest: signatureAsset.digest });
+    try {
+        if (!verifySignature(asset.name, asset.digest, fs.readFileSync(dest, "utf8"), publicKey)) {
+            throw new Error(`The signature on ${asset.name} does not verify — this package `
+                            + `was not published by CineSort's release key. Refusing it.`);
+        }
+    } finally {
+        fs.rmSync(dest, { force: true });
+    }
 }
 
 /** Pick the release asset matching this install's package type + CPU arch.
@@ -387,5 +463,7 @@ module.exports = {
     pickAsset, downloadAsset, verifyFile, stagingDir, openExclusive,
     normalizeDigest, requireMetadata, replaceExecutable, restoreExecutable,
     desktopExecArg, needsRestage, stageStable,
+    signedMessage, signatureRequired, verifySignature, requireSignedRelease,
     SUFFIX, ALLOWED_HOSTS, MAX_ASSET_BYTES, MAX_REDIRECTS, STAGED_MODE, STAGING_MODE,
+    RELEASE_PUBLIC_KEY, SIGNATURE_SUFFIX, SIGNATURE_CONTEXT, MAX_SIGNATURE_BYTES,
 };

@@ -377,3 +377,185 @@ test("each package type and arch picks its own asset", () => {
     assert.strictEqual(updater.pickAsset(assets, "snap", "x64"), null);
     assert.strictEqual(updater.pickAsset(null, "deb", "x64"), null);
 });
+
+// ── M-5: a release can be signed, and a signed build insists on it ───────
+//
+// The digest alone comes from the same place as the bytes, and deb/rpm
+// install as root through pkexec — so publishing a release used to be enough
+// to ship root code. Keys here are throwaway pairs made for each test.
+
+const signer = require("../../tools/sign_release.js");
+
+function keyPair() {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+    return {
+        publicPem: publicKey.export({ type: "spki", format: "pem" }),
+        privateKey,
+        privatePem: privateKey.export({ type: "pkcs8", format: "pem" }),
+    };
+}
+
+function sign(privateKey, name, digest) {
+    return crypto.sign(null, updater.signedMessage(name, digest), privateKey).toString("base64");
+}
+
+const SIGNED_NAME = "cinesort_9_amd64.deb";
+
+test("a valid signature over the name and digest verifies", () => {
+    const keys = keyPair();
+    const signature = sign(keys.privateKey, SIGNED_NAME, DIGEST);
+
+    assert.strictEqual(updater.verifySignature(SIGNED_NAME, DIGEST, signature, keys.publicPem), true);
+});
+
+test("a signature does not cover a different package", () => {
+    const keys = keyPair();
+    const signature = sign(keys.privateKey, SIGNED_NAME, DIGEST);
+    const other = crypto.createHash("sha256").update("OTHER").digest("hex");
+
+    assert.strictEqual(updater.verifySignature(SIGNED_NAME, other, signature, keys.publicPem), false);
+});
+
+test("an old signed package cannot be republished under a newer name", () => {
+    // The name carries the version; binding it stops a downgrade to a
+    // signed-but-vulnerable release.
+    const keys = keyPair();
+    const signature = sign(keys.privateKey, "cinesort_1_amd64.deb", DIGEST);
+
+    assert.strictEqual(updater.verifySignature(SIGNED_NAME, DIGEST, signature, keys.publicPem), false);
+});
+
+test("a signature by any other key is refused", () => {
+    const trusted = keyPair();
+    const stranger = keyPair();
+    const signature = sign(stranger.privateKey, SIGNED_NAME, DIGEST);
+
+    assert.strictEqual(updater.verifySignature(SIGNED_NAME, DIGEST, signature, trusted.publicPem), false);
+});
+
+test("garbage never verifies and never throws", () => {
+    const keys = keyPair();
+    for (const signature of ["", "not base64 at all!!", "AAAA", null]) {
+        assert.strictEqual(updater.verifySignature(SIGNED_NAME, DIGEST, signature, keys.publicPem), false);
+    }
+    assert.strictEqual(updater.verifySignature(SIGNED_NAME, DIGEST, "AAAA", "not a key"), false);
+    assert.strictEqual(updater.verifySignature(SIGNED_NAME, "md5:abc", "AAAA", keys.publicPem), false);
+});
+
+test("without an embedded key nothing is required and nothing is fetched", async () => {
+    const real = https.get;
+    let fetched = false;
+    https.get = () => { fetched = true; throw new Error("should not be reached"); };
+    try {
+        await updater.requireSignedRelease({ name: SIGNED_NAME, digest: DIGEST }, [], tmpdir(), "");
+    } finally {
+        https.get = real;
+    }
+    assert.strictEqual(fetched, false);
+    assert.strictEqual(updater.signatureRequired(""), false);
+});
+
+test("a signed build refuses a release that carries no signature", async () => {
+    const keys = keyPair();
+    await assert.rejects(
+        updater.requireSignedRelease({ name: SIGNED_NAME, digest: DIGEST }, [], tmpdir(), keys.publicPem),
+        /is not signed/);
+});
+
+function signatureAsset(text) {
+    const body = Buffer.from(text);
+    return {
+        name: `${SIGNED_NAME}${updater.SIGNATURE_SUFFIX}`,
+        url: ASSET_URL + updater.SIGNATURE_SUFFIX,
+        size: body.length,
+        digest: crypto.createHash("sha256").update(body).digest("hex"),
+        body,
+    };
+}
+
+test("a signed build accepts a release with a valid signature, and cleans up", async () => {
+    const keys = keyPair();
+    const asset = signatureAsset(sign(keys.privateKey, SIGNED_NAME, DIGEST) + "\n");
+    const dir = tmpdir();
+    const restore = serve([asset.body]);
+    try {
+        await updater.requireSignedRelease({ name: SIGNED_NAME, digest: DIGEST }, [asset], dir, keys.publicPem);
+    } finally {
+        restore();
+    }
+    assert.deepStrictEqual(fs.readdirSync(dir), []);
+});
+
+test("a signed build refuses a release whose signature does not verify", async () => {
+    const trusted = keyPair();
+    const stranger = keyPair();
+    const asset = signatureAsset(sign(stranger.privateKey, SIGNED_NAME, DIGEST));
+    const dir = tmpdir();
+    const restore = serve([asset.body]);
+    try {
+        await assert.rejects(
+            updater.requireSignedRelease({ name: SIGNED_NAME, digest: DIGEST }, [asset], dir, trusted.publicPem),
+            /does not verify/);
+    } finally {
+        restore();
+    }
+    assert.deepStrictEqual(fs.readdirSync(dir), []);
+});
+
+test("something far too large to be a signature is refused before download", async () => {
+    const keys = keyPair();
+    const huge = { name: `${SIGNED_NAME}${updater.SIGNATURE_SUFFIX}`, url: ASSET_URL,
+                   size: updater.MAX_SIGNATURE_BYTES + 1, digest: DIGEST };
+    await assert.rejects(
+        updater.requireSignedRelease({ name: SIGNED_NAME, digest: DIGEST }, [huge], tmpdir(), keys.publicPem),
+        /too large to be a signature/);
+});
+
+test("the signing tool writes signatures the updater accepts", () => {
+    const keys = keyPair();
+    const dir = tmpdir();
+    const keyFile = path.join(dir, "release.pem");
+    fs.writeFileSync(keyFile, keys.privatePem);
+    const pkg = path.join(dir, SIGNED_NAME);
+    fs.writeFileSync(pkg, PAYLOAD);
+
+    assert.strictEqual(signer.main([keyFile, pkg], keys.publicPem), 0);
+
+    const signature = fs.readFileSync(`${pkg}${updater.SIGNATURE_SUFFIX}`, "utf8");
+    assert.strictEqual(updater.verifySignature(SIGNED_NAME, DIGEST, signature, keys.publicPem), true);
+});
+
+test("the signing tool refuses to let an unsigned release follow a signed build", () => {
+    const keys = keyPair();
+    assert.strictEqual(signer.main(["", "whatever.deb"], keys.publicPem), 1);
+});
+
+test("the signing tool refuses a key the build does not trust", () => {
+    const trusted = keyPair();
+    const stranger = keyPair();
+    const dir = tmpdir();
+    const keyFile = path.join(dir, "wrong.pem");
+    fs.writeFileSync(keyFile, stranger.privatePem);
+    const pkg = path.join(dir, SIGNED_NAME);
+    fs.writeFileSync(pkg, PAYLOAD);
+
+    assert.strictEqual(signer.main([keyFile, pkg], trusted.publicPem), 1);
+    assert.strictEqual(fs.existsSync(`${pkg}${updater.SIGNATURE_SUFFIX}`), false);
+});
+
+test("with no key and none embedded, the release goes out unsigned, as before", () => {
+    assert.strictEqual(signer.main(["", "whatever.deb"], ""), 0);
+});
+
+test("the shell checks the signature before downloading the package", () => {
+    // main.js runs under Electron, so the order is checked in its source:
+    // the signature needs only metadata, and checking it after a 140 MB
+    // download would fetch a forged package before refusing it.
+    const source = fs.readFileSync(path.join(__dirname, "../../electron/main.js"), "utf8");
+    const handler = source.slice(source.indexOf('"update:download"'));
+    const signatureCheck = handler.indexOf("await requireSignedRelease(");
+    const packageDownload = handler.indexOf("await downloadAsset(asset.url");
+
+    assert.ok(signatureCheck > 0, "the download handler no longer checks signatures");
+    assert.ok(signatureCheck < packageDownload, "the signature is checked after the download");
+});

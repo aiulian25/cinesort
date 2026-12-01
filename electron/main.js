@@ -350,7 +350,7 @@ ipcMain.handle("shell:openExternal", (event, url) => {
 // ~/Downloads is what makes that swap hard in the first place: the directory
 // is 0700 and the staged file read-only.
 const {
-    pickAsset, downloadAsset, verifyFile, stagingDir,
+    pickAsset, downloadAsset, verifyFile, stagingDir, requireSignedRelease,
     replaceExecutable, restoreExecutable,
     desktopExecArg, needsRestage, stageStable,
 } = require("./updater");
@@ -456,6 +456,11 @@ ipcMain.handle("update:download", async (evt) => {
                 : `Release v${info.update.latest} has no ${pkgType} package for ${arch}.`;
             return { ok: false, state: "unavailable", error: why };
         }
+
+        // Signed, when this build carries a release key — checked from the
+        // metadata alone, before a single package byte is fetched. A no-op
+        // until RELEASE_PUBLIC_KEY is set (electron/updater.js).
+        await requireSignedRelease(asset, info.update.assets || [], updatesDir());
 
         // basename(): asset names come from our own GitHub release via the
         // backend, but a name is still external input — never let it steer

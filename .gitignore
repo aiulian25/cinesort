@@ -36,6 +36,12 @@ decompiled/
 tools/*
 !tools/gen_token_table.py
 !tools/gen_requirements_lock.py
+# The release chain needs these: build/after-pack.js runs the cross-installer
+# for every arm64 package, and `npm run release:sign` (and its tests) load the
+# signer. Ignored, a fresh clone builds arm64 packages with the wrong runtime
+# and fails the updater tests outright.
+!tools/cross_site_packages.py
+!tools/sign_release.js
 META-INF/
 net/
 # build/ and electron/ are Electron source — tracked intentionally

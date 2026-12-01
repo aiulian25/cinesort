@@ -27,6 +27,7 @@
     "appId": "com.cinesort.app",
     "productName": "CineSort",
     "beforePack": "build/before-pack.js",
+    "afterPack": "build/after-pack.js",
     "linux": {
       "target": [
         { "target": "AppImage", "arch": ["x64", "arm64"] },

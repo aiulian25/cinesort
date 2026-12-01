@@ -9,14 +9,13 @@
  * rebuilds instead of trying to repair what cannot work — see
  * electron/runtime.js.
  *
- * This hook writes the manifest and says, at build time, when a package is
- * being made for an architecture the bundled runtime is not for. It does not
- * fail the build: shipping an x86_64 runtime inside an arm64 package is the
- * project's deliberate strategy (the app rebuilds a user-local runtime on
- * first launch, which the README documents), and the point here is that the
- * artifact declares it rather than hiding it. Build an arm64 package on arm64
- * hardware — or point `.venv` at an arm64 environment — and the warning goes
- * away along with the first-launch rebuild.
+ * This hook writes the manifest. When a package is being made for an
+ * architecture the bundled runtime is not for, build/after-pack.js then
+ * installs that architecture's wheels into the package's own copy and
+ * rewrites its manifest — so an arm64 package built on x86_64 ships a native
+ * arm64 runtime instead of one the app has to rebuild from the network on
+ * first launch. Only if those wheels cannot be fetched does the package keep
+ * the build machine's runtime, and after-pack says so.
  */
 
 "use strict";
@@ -57,11 +56,10 @@ exports.default = async function beforePack(context) {
 
     const expected = runtime.archTag(target);
     if (expected && detected && detected !== expected) {
-        console.warn(
-            `[before-pack] The bundled Python runtime is ${detected}, but this is the `
-            + `${target} package. It will be refused on ${target} machines and rebuilt `
-            + `from requirements.txt on first launch (needs network). Build this target `
-            + `on ${target} hardware to ship a native runtime.`);
+        console.log(
+            `[before-pack] The bundled Python runtime is ${detected}; this is the `
+            + `${target} package, so after-pack will install a native ${target} runtime `
+            + `into it.`);
     } else if (!detected) {
         console.warn("[before-pack] Could not read the bundled runtime's architecture "
                      + "from its compiled extensions; it is recorded as unknown.");

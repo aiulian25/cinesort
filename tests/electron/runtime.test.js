@@ -478,3 +478,81 @@ test("an install still prefers the rebuild over the bundled runtime", () => {
 
     assert.strictEqual(resolved.source, "user");
 });
+
+// ── L-3: each package carries a runtime for its own architecture ─────────
+//
+// build/after-pack.js swaps a foreign runtime's extensions for the target's
+// and refuses to ship a mixed one. Extensions are judged by ELF header, not
+// filename, because an abi3 extension names no architecture. The headers here
+// are crafted, so these run without any real arm64 binary.
+
+const afterPack = require("../../build/after-pack.js");
+
+function elfFile(dir, name, machine, { bigEndian = false } = {}) {
+    const header = Buffer.alloc(64);
+    Buffer.from([0x7f, 0x45, 0x4c, 0x46]).copy(header, 0);
+    header[4] = 2;                         // ELFCLASS64
+    header[5] = bigEndian ? 2 : 1;         // EI_DATA
+    if (bigEndian) header.writeUInt16BE(machine, 18);
+    else header.writeUInt16LE(machine, 18);
+    const file = path.join(dir, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, header);
+    return file;
+}
+
+function scratch() {
+    return fs.mkdtempSync(path.join(os.tmpdir(), "cinesort-afterpack-"));
+}
+
+test("the ELF machine is read from the header, in either byte order", () => {
+    const dir = scratch();
+    assert.strictEqual(afterPack.elfMachine(elfFile(dir, "a.so", afterPack.ELF_MACHINE.x64)), 62);
+    assert.strictEqual(afterPack.elfMachine(elfFile(dir, "b.so", afterPack.ELF_MACHINE.arm64)), 183);
+    assert.strictEqual(afterPack.elfMachine(elfFile(dir, "c.so", 183, { bigEndian: true })), 183);
+});
+
+test("a file that is not ELF, or is too short to be, has no machine", () => {
+    const dir = scratch();
+    fs.writeFileSync(path.join(dir, "text.so"), "not an elf file at all, honestly");
+    fs.writeFileSync(path.join(dir, "short.so"), Buffer.from([0x7f, 0x45]));
+
+    assert.strictEqual(afterPack.elfMachine(path.join(dir, "text.so")), null);
+    assert.strictEqual(afterPack.elfMachine(path.join(dir, "short.so")), null);
+    assert.strictEqual(afterPack.elfMachine(path.join(dir, "absent.so")), null);
+});
+
+test("an abi3 extension built for the wrong machine is caught despite naming none", () => {
+    // watchfiles ships "_rust_notify.abi3.so": a check by filename suffix
+    // would pass an x86_64 copy of it straight into the arm64 package.
+    const dir = scratch();
+    const foreign = elfFile(dir, "watchfiles/_rust_notify.abi3.so", afterPack.ELF_MACHINE.x64);
+    elfFile(dir, "pydantic_core/_pydantic_core.cpython-314-aarch64-linux-gnu.so",
+            afterPack.ELF_MACHINE.arm64);
+
+    assert.deepStrictEqual(afterPack.foreignExtensions(dir, "arm64"), [foreign]);
+});
+
+test("a runtime that is all one machine has nothing foreign", () => {
+    const dir = scratch();
+    elfFile(dir, "uvloop/loop.cpython-314-aarch64-linux-gnu.so", afterPack.ELF_MACHINE.arm64);
+    elfFile(dir, "watchfiles/_rust_notify.abi3.so", afterPack.ELF_MACHINE.arm64);
+
+    assert.deepStrictEqual(afterPack.foreignExtensions(dir, "arm64"), []);
+    assert.strictEqual(afterPack.foreignExtensions(dir, "x64").length, 2);
+});
+
+test("an unreadable extension counts as foreign, never as native", () => {
+    // Unknown is not "fine": a mixed runtime fails at import time on the
+    // user's machine, so anything that cannot be judged blocks the build.
+    const dir = scratch();
+    fs.mkdirSync(path.join(dir, "pkg"));
+    fs.writeFileSync(path.join(dir, "pkg", "broken.so"), "garbage");
+
+    assert.strictEqual(afterPack.foreignExtensions(dir, "arm64").length, 1);
+});
+
+test("the build runs the hook for every target", () => {
+    const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "../../package.json"), "utf8"));
+    assert.strictEqual(manifest.build.afterPack, "build/after-pack.js");
+});

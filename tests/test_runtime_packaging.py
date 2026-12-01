@@ -167,3 +167,79 @@ def test_the_post_install_never_runs_pip_as_root():
     # post-install can legitimately do.
     assert "fix_venv_symlinks" in shim
     assert "first" in shim and "launch" in shim        # and it says what will happen
+
+
+# ── L-2: the root-run install script trusts only root's interpreters ─────
+
+POSTINST = ROOT / "build" / "postinst.sh"
+
+
+def _postinst_function(name: str) -> str:
+    """One shell function, lifted out of postinst.sh — sourcing the script
+    would run the install itself."""
+    text = POSTINST.read_text(encoding="utf-8")
+    match = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, re.MULTILINE | re.DOTALL)
+    assert match, f"{name} is no longer in postinst.sh"
+    return match.group(0)
+
+
+def _resolve_trusted(path) -> subprocess.CompletedProcess:
+    script = _postinst_function("resolve_trusted_executable") + f'\nresolve_trusted_executable "{path}"\n'
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+
+
+SYSTEM_INTERPRETER = Path(shutil.which("python3") or "/usr/bin/python3").resolve()
+
+
+@pytest.mark.skipif(SYSTEM_INTERPRETER.stat().st_uid != 0,
+                    reason="this machine's python3 is not root-owned")
+def test_the_systems_own_interpreter_is_trusted():
+    result = _resolve_trusted(SYSTEM_INTERPRETER)
+
+    assert result.returncode == 0
+    assert result.stdout.strip() == str(SYSTEM_INTERPRETER)
+
+
+def test_an_interpreter_an_ordinary_user_owns_is_not_trusted(tmp_path):
+    """The planted python3: postinst runs as root, and this would have run
+    with it at the next install or upgrade."""
+    planted = tmp_path / "python3"
+    planted.write_text("#!/bin/sh\ntouch /tmp/owned\n")
+    planted.chmod(0o755)
+
+    result = _resolve_trusted(planted)
+
+    assert result.returncode != 0
+    assert result.stdout == ""
+
+
+@pytest.mark.skipif(SYSTEM_INTERPRETER.stat().st_uid != 0,
+                    reason="this machine's python3 is not root-owned")
+def test_a_link_is_answered_with_its_resolved_target(tmp_path):
+    """Run the TARGET, never the link: a link in a writable folder could be
+    re-pointed between the check and the execution."""
+    link = tmp_path / "python3"
+    link.symlink_to(SYSTEM_INTERPRETER)
+
+    result = _resolve_trusted(link)
+
+    assert result.returncode == 0
+    assert result.stdout.strip() == str(SYSTEM_INTERPRETER)
+
+
+def test_a_missing_or_non_executable_candidate_is_not_trusted(tmp_path):
+    plain = tmp_path / "python3"
+    plain.write_text("not a program")
+
+    assert _resolve_trusted(tmp_path / "absent").returncode != 0
+    assert _resolve_trusted(plain).returncode != 0
+
+
+def test_every_interpreter_postinst_runs_goes_through_the_check():
+    """No bare `[ -x "$candidate" ]` path to an interpreter may remain in the
+    discovery: each one has to be resolved and trusted first."""
+    discovery = _postinst_function("find_system_python")
+
+    assert "resolve_trusted_executable" in discovery
+    assert '[ -x "$candidate' not in discovery
+    assert '[ -x "$generic' not in discovery

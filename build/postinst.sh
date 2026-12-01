@@ -29,25 +29,53 @@ find_venv_python_version() {
     [ -n "$entry" ] && echo "$entry" | sed 's/python//'
 }
 
+# This script runs as ROOT, so it must never execute an interpreter that an
+# unprivileged account could have planted or replaced. /usr/local/bin is
+# root-owned on a standard system but not everywhere — Homebrew-on-Linux and
+# similar setups make it user-writable — and a python3 dropped there would run
+# as root at the next CineSort install or upgrade.
+#
+# Trusted means: the file, resolved through every symlink, and each directory
+# above it, owned by root and writable by nobody else. The RESOLVED path is
+# printed and is what gets executed: checking a link's target and then running
+# the link would let the link be re-pointed in between.
+resolve_trusted_executable() {
+    local path
+    path="$(readlink -f "$1" 2>/dev/null)" || return 1
+    [ -n "$path" ] && [ -f "$path" ] && [ -x "$path" ] || return 1
+    local resolved="$path"
+    while :; do
+        [ "$(stat -c %u "$path" 2>/dev/null)" = "0" ] || return 1
+        case "$(stat -c %A "$path" 2>/dev/null)" in
+            ?????w* | ????????w?) return 1 ;;   # group- or world-writable
+        esac
+        [ "$path" = "/" ] && break
+        path="$(dirname "$path")"
+    done
+    echo "$resolved"
+}
+
 find_system_python() {
     # Try an explicit version first (highest first so we get the newest compatible).
     local want_ver="$1"   # e.g. "3.12" — may be empty
     local prefixes="/usr/bin /usr/local/bin"
+    local trusted
 
     if [ -n "$want_ver" ]; then
         for pre in $prefixes; do
-            local candidate="$pre/python$want_ver"
-            [ -x "$candidate" ] && { echo "$candidate"; return 0; }
+            if trusted="$(resolve_trusted_executable "$pre/python$want_ver")"; then
+                echo "$trusted"; return 0
+            fi
         done
     fi
 
     # Prefer the generic python3 binary and let IT report its version —
     # this works for any future minor (a hardcoded 13..9 loop silently
-    # missed Python 3.14 on Fedora 44).
+    # missed Python 3.14 on Fedora 44). Executed only once trusted.
     for pre in $prefixes; do
-        local generic="$pre/python3"
-        if [ -x "$generic" ] && "$generic" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
-            echo "$generic"; return 0
+        trusted="$(resolve_trusted_executable "$pre/python3")" || continue
+        if "$trusted" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
+            echo "$trusted"; return 0
         fi
     done
 
@@ -55,8 +83,9 @@ find_system_python() {
     # itself is <3.9 but a newer versioned interpreter is installed).
     for minor in 20 19 18 17 16 15 14 13 12 11 10 9; do
         for pre in $prefixes; do
-            local candidate3="$pre/python3.$minor"
-            [ -x "$candidate3" ] && { echo "$candidate3"; return 0; }
+            if trusted="$(resolve_trusted_executable "$pre/python3.$minor")"; then
+                echo "$trusted"; return 0
+            fi
         done
     done
     return 1

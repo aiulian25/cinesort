@@ -7,7 +7,7 @@ CineSort automatically detects, matches, and renames your movies, TV shows, and 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Docker Pulls](https://img.shields.io/docker/pulls/aiulian25/cinesort)
 ![Docker Image Size](https://img.shields.io/docker/image-size/aiulian25/cinesort/latest)
-![Version](https://img.shields.io/badge/version-1.7.1-green.svg)
+![Version](https://img.shields.io/badge/version-1.7.2-green.svg)
 
 ---
 
@@ -95,7 +95,14 @@ nano docker-compose.yml # Set your media paths and optional API keys
 docker compose up -d
 ```
 
-Open **http://localhost:8888** in your browser.
+The first start generates an access token and prints the address to open, once:
+
+```bash
+docker compose logs cinesort | grep '#token='
+# http://localhost:8888/#token=…
+```
+
+Open that address; the page remembers the token, so **http://localhost:8888** works from then on. Lost it? `docker exec cinesort cat /data/config/token`. Prefer your own secret? Set `CINESORT_TOKEN` — see *Reaching CineSort over a network*.
 
 > **Multi-arch image — just pull, never build.** `aiulian25/cinesort:latest` is published as a multi-arch manifest covering **`linux/amd64`** and **`linux/arm64`**, so it runs out-of-the-box on x86 PCs/mini-PCs/servers **and** ARM devices (Synology DSM 7+, Raspberry Pi 4/5, Apple-silicon Docker). Docker automatically pulls the right architecture — no `--platform` flag and no local build required.
 
@@ -106,20 +113,20 @@ Every format ships for both **x86_64** (`amd64`/`x86_64`) and **arm64** (`arm64`
 
 **Debian / Ubuntu:**
 ```bash
-sudo dpkg -i cinesort_1.7.1_amd64.deb # arm64: cinesort_1.7.1_arm64.deb
+sudo dpkg -i cinesort_1.7.2_amd64.deb # arm64: cinesort_1.7.2_arm64.deb
 cinesort # or launch from your application menu
 ```
 
 **Fedora / RHEL / openSUSE:**
 ```bash
-sudo dnf install ./cinesort-1.7.1.x86_64.rpm # arm64: cinesort-1.7.1.aarch64.rpm
+sudo dnf install ./cinesort-1.7.2.x86_64.rpm # arm64: cinesort-1.7.2.aarch64.rpm
 cinesort
 ```
 
 **AppImage (any distro):**
 ```bash
-chmod +x CineSort-1.7.1.AppImage # arm64: CineSort-1.7.1-arm64.AppImage
-./CineSort-1.7.1.AppImage
+chmod +x CineSort-1.7.2.AppImage # arm64: CineSort-1.7.2-arm64.AppImage
+./CineSort-1.7.2.AppImage
 ```
 On first launch the app **automatically** installs itself into your application launcher (writes a `.desktop` entry and all icon sizes). No installer script needed — just double-click or right-click → Open.
 
@@ -132,7 +139,7 @@ The desktop packages carry a Python environment so there is nothing to install. 
 - **Different Python version, or a runtime built for another architecture** — the app builds its own in `~/.local/share/cinesort/venv` from the bundled `requirements.txt`. **This needs an internet connection, once.** It is built in a scratch directory and only swapped in after it passes the same import check, so a failed attempt never replaces a working environment and is simply retried on the next launch. Missing `ensurepip` (Debian's `python3-venv` package) is reported as the package to install rather than as a network error.
 - `cinesort-cli` and `--cli` resolve the runtime the same way and in the same order, so a machine whose window works has a working CLI.
 
-> **arm64 note:** because the environment is compiled per build machine, an arm64 package built on x86_64 hardware ships an x86_64 runtime. The app refuses it (rather than failing on the first import) and rebuilds on first launch — **so the first launch on arm64 needs an internet connection**, one-time, ~30 s. Building the arm64 targets on arm64 hardware removes that step; `npm run build` warns when it is packaging a runtime for the wrong architecture.
+> **arm64 note:** the arm64 packages ship a **native arm64 runtime**, so they start offline like the x86_64 ones. The environment is compiled per build machine, so an arm64 package built on x86_64 used to carry x86_64 extensions that the app refused and rebuilt from the network on first launch. The build now installs the arm64 wheels of exactly the same package versions into the arm64 packages (pinned, hash-checked against PyPI, binary-only — `build/after-pack.js`) and checks every compiled extension by its ELF header. Only if those wheels cannot be fetched at build time does a package fall back to the old first-launch rebuild, and the build log says so.
 
 ### Updating the desktop app
 
@@ -140,7 +147,8 @@ Settings shows the running version and, when a newer release exists, a **Downloa
 
 - **Only from GitHub, only over HTTPS.** The host is allow-listed (`github.com`, `*.githubusercontent.com`) on the original request *and on every redirect*, with a redirect cap. The asset name, URL, size and checksum come from CineSort's own backend reading the GitHub releases API — never from the page.
 - **Size and sha256 are mandatory.** An asset the release does not describe with both is **not offered and not downloaded**; the card says so and points at the release page instead of quietly installing something it could not check. The transfer is also cut off the moment it exceeds the declared size.
-- **What verification proves, and what it does not.** The checksum is published by the GitHub release *metadata*, fetched over TLS from the same place as the bytes. It proves the download matches what that release says — it is **not** an independent publisher signature, and it does not protect against a compromised GitHub account or release. Verify a release yourself if that distinction matters to you.
+- **What verification proves, and what it does not.** The checksum is published by the GitHub release *metadata*, fetched over TLS from the same place as the bytes. It proves the download matches what that release says — on its own it is **not** a publisher signature, and it does not protect against a compromised GitHub account or release. That matters more than it sounds, because a deb or rpm installs as root. So releases can also be **signed**, below.
+- **Signed releases.** A build that embeds a release public key (`RELEASE_PUBLIC_KEY` in `electron/updater.js`) installs a package only if the release also carries `<package>.sig`: an Ed25519 signature over the package's name and sha256, made by a key that is never on GitHub. Signing the name too means an old signed package cannot be republished under a newer version. The signature is checked from the release metadata **before** the package is downloaded, and the download is then tied to the signed checksum. Until a key is embedded nothing changes — every release so far has shipped unsigned.
 - **Staged privately, verified twice.** The package lands in a `0700` directory under the app's own data folder (not `~/Downloads`, where any local process could watch for the name), under a random name created exclusively, and becomes read-only once verified. It is re-hashed immediately before install, so a file swapped between the two clicks can never reach the package manager. One download and one install at a time.
 - **deb / rpm** are installed by your distro's own package manager under a polkit prompt — CineSort never runs as root itself. If the package manager refuses, **nothing has changed**: the verified file stays staged, your file manager opens on it, and the running version is intact.
 - **AppImage** is replaced in place, and the previous executable is kept as `CineSort.AppImage.backup` until the new one has actually started. If the new build will not launch, the old one is put back and CineSort keeps running; the backup is removed on the first successful launch of the new version. The copy in `~/.local/bin` that your menu entry points at is re-staged by **version**, so an update that happens to be the same size is no longer missed, and its `Exec=` line is quoted — an AppImage in a path with spaces launches correctly.
@@ -256,8 +264,8 @@ Restart the app for changes to take effect when editing the file manually.
 | `CINESORT_HOST` | `0.0.0.0` | Server bind address |
 | `CINESORT_PORT` | `8888` | Server port |
 | `CINESORT_NO_SANDBOX` | unset | `1` runs the desktop app without the Chromium sandbox. Only needed when a correctly installed sandbox still breaks drag & drop — see Troubleshooting. |
-| `CINESORT_TOKEN` | unset | The secret every API request must carry. Required to use CineSort from another machine; the desktop app sets its own per launch. See "Reaching CineSort over a network". |
-| `CINESORT_ALLOW_UNAUTHENTICATED` | unset | `1` disables the token and loopback requirements, for an instance that sits behind a proxy doing its own authentication. Cross-site requests are still refused. |
+| `CINESORT_TOKEN` | *(generated in Docker)* | The secret every API request must carry. In Docker, one is generated on first start and kept in `/data/config/token` when you set none; the desktop app sets its own per launch. See "Reaching CineSort over a network". |
+| `CINESORT_ALLOW_UNAUTHENTICATED` | unset | `1` lifts the loopback requirement, for an instance that sits behind a proxy doing its own authentication, and stops Docker generating a token. A `CINESORT_TOKEN` you *do* set is still required — setting both does not switch the token off. Cross-site requests are still refused. |
 | `CINESORT_ALLOWED_ORIGINS` | unset | Extra browser origins to accept (comma-separated, scheme included), for a reverse proxy whose public hostname differs from the one it forwards to. |
 | `CINESORT_DATA_DIR` | `/data` (Docker image) | Where history (`history.json`), the operation journal (`journal.jsonl`) and UI-saved API keys (`config/keys.env`) live. The image points it at the `/data` volume so all of them survive container recreation. Unset on desktop builds (per-user home paths are used). |
 | `CINESORT_BROWSE_ROOTS` | *(your mounts)* | The folders the in-app browser may expose, **replacing** the ones CineSort finds (`:`-separated, e.g. `/srv/tv:/srv/movies`). Only name paths you also mount. Shown as quick-access shortcuts. Left unset, CineSort uses what is actually mounted under `/mnt` and `/media` — the volume itself, e.g. `/mnt/disk1/media`, never the parent. |
@@ -714,6 +722,8 @@ Numbers from this machine (local disk, warm cache) rather than estimates, so you
 
 What that means in practice: a 10,000-file batch is comfortable, and the cost of a *full* pane rebuild grows with the row count, so it is the thing to watch above that — it happens only on scan, match, rename results and Select All, never while you type or move the keyboard focus. **These are local-disk numbers.** On an SMB or NFS share the enumeration is dominated by the share's own latency, which is exactly why it now runs off the event loop; CineSort has not been benchmarked against network storage here, so no claim is made for it.
 
+**One batch holds at most 50,000 files**, the same ceiling the library inventory uses — five times the comfortable figure above — and a request body is capped at 97 MB. Past either, CineSort refuses with a sentence saying so; scan a subfolder instead. Up to v1.7.1 neither limit existed, and one oversized match request could stall every other request for seconds: under a maximum batch, `/api/health` now answers within about a quarter of a second, measured.
+
 ### One operation at a time
 
 CineSort runs **one** scan, match or rename per instance. A second request — another browser tab, a watch rule coming due, `cinesort rename` in a terminal — is answered immediately with *"A rename is already running"* rather than queued or run alongside. Nothing is lost: the client still has its plan and can ask again.
@@ -939,7 +949,7 @@ docker exec cinesort python -m app.cli rename /media/incoming --yes --json
 cinesort-cli match ~/Downloads
 
 # AppImage
-./CineSort-1.7.1.AppImage --cli match ~/Downloads
+./CineSort-1.7.2.AppImage --cli match ~/Downloads
 ```
 
 `CINESORT_SCOPE_TO_BROWSE_ROOTS=1` confines the CLI to the same allow-list it confines the HTTP API to — including the destinations a template generates, not just the path you type. It is not a way around that setting.
@@ -1043,7 +1053,7 @@ The log says which of these it is. Common causes: port 8888 already in use; volu
 
 ```bash
 docker ps | grep cinesort # Is it running?
-curl http://localhost:8888 # Does it respond?
+curl http://localhost:8888 # Does the page respond? (it needs no token)
 docker inspect cinesort | grep Health
 ```
 
@@ -1144,10 +1154,12 @@ volumes:
 This API moves files. Three rules sit in front of it, and the first one is never optional:
 
 1. **Cross-site requests are refused.** A page on another site cannot make your browser POST a rename to CineSort, whatever else it sends. This needs no configuration and cannot be turned off.
-2. **A configured token must match.** The desktop app generates one per launch and attaches it to its own window's requests, so desktop users never see or set anything. A server sets `CINESORT_TOKEN`.
-3. **Without a token, only this machine is served.** A request arriving under any other hostname is refused with an explanation — which is also the defence against a web page using DNS to make your browser treat an attacker's domain as `localhost`.
+2. **A configured token must match.** The desktop app generates one per launch and attaches it to its own window's requests, so desktop users never see or set anything. **The Docker image generates one on first start** when you have not set `CINESORT_TOKEN`, keeps it in `/data/config/token` and prints the address to open once.
+3. **Without a token, only this machine is served** — judged by where the connection really comes from, not by what the request claims. A request is local only when its peer address is loopback *and* it names the server as `localhost`/`127.0.0.1`: the address is the security property (a client cannot choose it), and the name is the defence against a web page using DNS to make your browser treat an attacker's domain as `localhost`.
 
-**On a server, that means:** `docker-compose.yml` now publishes to `127.0.0.1` only. To reach CineSort from another machine, set `CINESORT_TOKEN` to a long random secret (`openssl rand -hex 32`), publish the port, and open:
+**Why Docker always has a token.** Inside a container, your own browser does not arrive from loopback — Docker delivers a published port's traffic from the bridge gateway (`172.17.0.1` or similar), the same kind of address every other container on the network has. The container cannot tell them apart, so rule 3 cannot protect it, and a container gets a token instead. Up to v1.7.1 rule 3 trusted the `Host` header alone, so any client could send `Host: 127.0.0.1` and be treated as local; that is fixed.
+
+**On a server, that means:** `docker-compose.yml` publishes to `127.0.0.1` only. To reach CineSort from another machine, publish the port and open the address with the token — the generated one (`docker exec cinesort cat /data/config/token`), or your own if you set `CINESORT_TOKEN` to a long random secret (`openssl rand -hex 32`):
 
 ```
 http://your-server:8888/#token=YOUR_SECRET
@@ -1155,9 +1167,9 @@ http://your-server:8888/#token=YOUR_SECRET
 
 The token is in the URL **fragment** on purpose: fragments are never sent to the server, so the secret never lands in an access log or a proxy log. The app stores it in the browser and removes it from the address bar, so a reload and a bookmark keep working. `curl` users can send `X-CineSort-Token:` or `Authorization: Bearer` instead.
 
-**If something else already authenticates** — a reverse proxy with its own login — set `CINESORT_ALLOW_UNAUTHENTICATED=1` and make sure that proxy is the only route to the port. Rule 1 still applies. If the proxy presents a different hostname than it forwards to, list the public origin in `CINESORT_ALLOWED_ORIGINS` (comma-separated, scheme included).
+**If something else already authenticates** — a reverse proxy with its own login — set `CINESORT_ALLOW_UNAUTHENTICATED=1`, leave `CINESORT_TOKEN` unset, and make sure that proxy is the only route to the port. Rule 1 still applies, and so does a token if you set one: the stricter setting wins, so the two together mean "token required", never "token ignored". If the proxy presents a different hostname than it forwards to, list the public origin in `CINESORT_ALLOWED_ORIGINS` (comma-separated, scheme included).
 
-**Upgrading an existing LAN install:** nothing silently changes behaviour — it stops. An instance published beyond `127.0.0.1` with no token refuses file operations and says which variable to set, rather than carrying on unauthenticated. Pick the token or the proxy escape hatch above.
+**Upgrading an existing install:** nothing silently changes behaviour — it stops. A Docker install with no `CINESORT_TOKEN` generates one on the first start after upgrading and prints the address to open; the browser asks for nothing until then, and every API request answers 401 with the instructions. Open the printed address once, or set your own token, or use the proxy escape hatch above.
 
 Whichever you choose, `CINESORT_SCOPE_TO_BROWSE_ROOTS=1` is still worth setting: it confines CineSort to the libraries you actually mounted instead of everywhere the container user can reach. A token answers *who*, this answers *how much*.
 
@@ -1251,6 +1263,21 @@ npm run release   # verify → build → docker:release → gh:upload
 
 ---
 
+
+### Signing releases (maintainers)
+
+Turning signing on is a one-way step for every desktop install that receives the build, so it is deliberate:
+
+1. Generate an Ed25519 key **somewhere that is not this repository or GitHub** (a password manager's secure note, an offline disk):
+   ```bash
+   openssl genpkey -algorithm ed25519 -out cinesort-release.pem
+   openssl pkey -in cinesort-release.pem -pubout
+   ```
+2. Paste the **public** key (the second command's output) into `RELEASE_PUBLIC_KEY` in `electron/updater.js`, and release that build — signed, because:
+3. From then on every release is signed by `npm run release` through `npm run release:sign`, with `CINESORT_SIGNING_KEY` set to the private key's path. `tools/sign_release.js` **refuses** to let a release go out unsigned once a key is embedded, and refuses a key whose signatures the embedded one would not accept — both would otherwise surface as every desktop install silently failing to update. `gh:upload` attaches the `.sig` files.
+
+Losing the private key means installed apps can no longer verify an update, so they will refuse it; recovery is a manual reinstall of a build with a new public key. Keep a backup of the key where you keep other irreplaceable secrets.
+
 ## Contributing
 
 Run `npm test` before opening a pull request — it is the same gate CI and the release scripts use. Frontend regressions alone run with `node --test tests/frontend/*.test.js` (Node.js 18 or newer). The lifecycle suite executes the application handlers with a simulated DOM, controlled timers, and delayed HTTP replies; it does not access media files or replace a full browser smoke test. The Python suite also runs it through `tests/test_frontend_lifecycle.py` when Node.js is available.
@@ -1290,6 +1317,33 @@ MIT License — see [LICENSE](LICENSE) for details.
 ---
 
 ## Changelog
+
+### v1.7.2
+
+**A security release. If you run CineSort in Docker, update.** It fixes a flaw that let a client on the network act on your files without a token, and eleven other problems found by an adversarial review of v1.7.1.
+
+**Read this first if you use Docker.** The container now **generates an access token on its first start** when you have not set `CINESORT_TOKEN`. It keeps the token in `/data/config/token` and prints the address to open, once:
+
+```bash
+docker compose logs cinesort | grep '#token='
+```
+
+Open that address and the page remembers the token from then on. Until you do, the API answers 401 with instructions. Lost it? `docker exec cinesort cat /data/config/token`. Prefer your own secret? Set `CINESORT_TOKEN`. Behind a proxy that authenticates for you, `CINESORT_ALLOW_UNAUTHENTICATED=1` still works. **The desktop app needs none of this.**
+
+**Fixed**
+
+- **A client could claim to be local, and was believed.** Without a token, CineSort served only "this machine" — but it decided that from a header the client writes. Any client that could reach the port could send a forged one and rename, copy or delete files. Local now means the connection really comes from this machine *and* names it so. Inside a container your own browser does not arrive from loopback at all, which is why Docker now always has a token. The desktop app was not affected: it has always used a per-launch token.
+- **The token no longer appears in the access log** when it is sent in the address (the desktop app's history export does this).
+- **Setting both a token and the proxy opt-out no longer switches the token off.** The stricter setting wins.
+- **One oversized request can no longer stall the server.** A batch holds at most 50,000 files and a request at most 97 MB, and the per-file work runs after the one-job-at-a-time check, off the event loop. Measured under a maximum batch, the health check answers in about a quarter of a second, down from 3.4 seconds with no limit at all.
+- **Episode orders no longer rename `S01E12` by an absolute-numbered row.** A map that speaks only in absolute numbers now leaves an explicitly numbered file for review, as documented, instead of renaming it to the wrong episode.
+- **Settings no longer lose writes when two CineSort processes save at once** — the server and the command line, or two containers sharing `/data`. Profiles, preferences, remembered matches and episode orders now take a lock that holds between processes. Failing to remember a pick can no longer fail a whole match.
+- **Folders inside a library root that is itself a symlink can be opened** in the browser.
+- **The arm64 desktop packages ship a native arm64 runtime**, so they start offline. They used to rebuild it from the network on first launch.
+- **The package installer runs only interpreters owned by root**, never a `python3` an ordinary account could have placed in a writable folder.
+- **Writes go through the folder that was checked**, so a symlink swapped in between cannot redirect them.
+
+**New, for maintainers:** desktop releases can be **signed**. A build that embeds a release public key installs an update only when it carries a valid signature, checked before the download. This release ships without a key, so updating works exactly as before; see *Signing releases* in the build section.
 
 ### v1.7.1
 

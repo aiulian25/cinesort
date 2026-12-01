@@ -89,6 +89,12 @@ function app() {
             // Answered centrally so each test keeps routing only what it
             // exercises, with the shape app/main.py returns.
             const body = url === '/api/name' ? name(req) : await handler(req);
+            // A handler answers { refusal: { status, statusText, body } } to
+            // play a server that said no.
+            if (body && body.refusal) {
+                const { statusText = '', body: errorBody = {} } = body.refusal;
+                return { ok: false, statusText, json: async () => errorBody };
+            }
             return { ok: true, json: async () => body };
         },
     };
@@ -349,6 +355,39 @@ test('each pick sends its own id fields through the shared sequence', async () =
     assert.equal(seen[1].selected_show_name, 'Test Show');
     assert.equal(seen[1].datasource, 'tvmaze');       // the id's provider, not the dropdown
     assert.equal(seen[1].selected_movie_id, undefined);
+});
+
+/* H-1 made batches refuse past a ceiling, through FastAPI's own validation,
+   which answers with a LIST of {loc, msg}. The page only read string details
+   and {errors} objects, so every such refusal reached the user as a bare
+   "Unprocessable Entity". */
+test('a validation refusal reaches the user as words', async () => {
+    const a = app(); const { files } = a.rows();
+    a.pending([files[0]]);
+    a.route(req => req.url === '/api/match'
+        ? { refusal: { statusText: 'Unprocessable Entity', body: { detail: [
+            { loc: ['body', 'files'], msg: 'List should have at most 50000 items' }] } } }
+        : plan(req));
+
+    await a.R.selectShow(1396, 'Show', null, 'tmdb');
+    await flush();
+
+    const shown = a.el('status-text').textContent;
+    assert.match(shown, /at most 50000 items/);
+    assert.doesNotMatch(shown, /Unprocessable Entity/);
+});
+
+test('a refusal with a plain sentence is shown as it was sent', async () => {
+    const a = app(); const { files } = a.rows();
+    a.pending([files[0]]);
+    a.route(req => req.url === '/api/match'
+        ? { refusal: { statusText: 'Forbidden', body: { detail: 'Refused: this request came from another site.' } } }
+        : plan(req));
+
+    await a.R.selectShow(1396, 'Show', null, 'tmdb');
+    await flush();
+
+    assert.match(a.el('status-text').textContent, /came from another site/);
 });
 
 test('a removed row is never resurrected by Match and other rows still match by source', async () => {

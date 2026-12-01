@@ -43,6 +43,10 @@ HISTORY_LOCK_NAME = "history.lock"
 LIBRARY_LOCK_TIMEOUT = 0.0
 # A history write is milliseconds long, so waiting a moment is right.
 HISTORY_LOCK_TIMEOUT = 10.0
+# The same holds for the small settings stores (prefs, profiles, remembered
+# matches, episode orders): one read-modify-write of a small JSON file.
+STORE_LOCK_TIMEOUT = HISTORY_LOCK_TIMEOUT
+STORE_LOCK_SUFFIX = ".lock"
 LOCK_POLL_SECONDS = 0.05
 
 # How long shutdown waits for the job in flight before giving up on it. The
@@ -240,6 +244,22 @@ def library_lock(data_dir: Path) -> FileLock:
 
 def history_lock(history_file: Path) -> FileLock:
     return FileLock(Path(history_file).parent / HISTORY_LOCK_NAME)
+
+
+def store_lock(store_file: Path) -> FileLock:
+    """The lock for one JSON store's read-modify-write, beside the store.
+
+    Every settings store is load -> change -> replace. A threading.Lock (or
+    nothing at all) serialized that within one process only, and the server,
+    the CLI and a second container sharing /data are separate processes:
+    measured with three processes saving five entries each, profiles kept
+    11-15 of 15, episode orders 9-13, remembered matches 6-15, and prefs lost
+    up to five revisions — silently. flock contends between processes AND
+    between threads (each hold() opens its own file description), so this
+    one lock replaces the per-module threading locks too.
+    """
+    store_file = Path(store_file)
+    return FileLock(store_file.with_name(store_file.name + STORE_LOCK_SUFFIX))
 
 
 # The instance's coordinator. One per process, like the history and journal

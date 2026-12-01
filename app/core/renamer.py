@@ -16,7 +16,7 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional
 
-from app.core.scope import require
+from app.core.scope import canonical, require
 
 
 class RenameAction(str, Enum):
@@ -397,7 +397,27 @@ def execute_rename(
             # through an in-root link to an outside directory is judged by
             # where the bytes would land.
             require(destination, "This rename's destination")
-            destination.parent.mkdir(parents=True, exist_ok=True)
+            # Write through the folder the check judged, not through the name
+            # the caller used. require()'s answer used to be discarded, and
+            # the mkdir and the write re-walked the unresolved path, so a
+            # symlink swapped into it after the check redirected the bytes
+            # somewhere the check never looked. The folder is pinned by the
+            # value require() RETURNS — canonical, so it contains no link a
+            # later swap could exploit — not by resolving again afterwards,
+            # which would pin whatever a swap in between had made it. Only
+            # the PARENT: the final component is still looked at with lstat
+            # below, because a dangling symlink there must stay a collision.
+            pinned_parent = require(destination.parent, "This rename's destination folder")
+            pinned_parent.mkdir(parents=True, exist_ok=True)
+            if canonical(pinned_parent) != pinned_parent:
+                # A folder created just now resolves somewhere else: a link
+                # was planted while the tree was being made.
+                return RenameResult(
+                    original=source, destination=destination, action=action,
+                    success=False,
+                    error=f"The destination folder {pinned_parent} changed while it was "
+                          f"being created — refusing to write through it.")
+            destination = pinned_parent / destination.name
             occupant = describe_path(destination)
             if occupant is not None:
                 if destination.resolve() == source.resolve():

@@ -180,6 +180,20 @@ def canonical(path) -> Path:
     return Path(path).expanduser().resolve()
 
 
+def resolved_roots() -> list[Path]:
+    """The roots as the filesystem sees them — what every containment check
+    has to compare against, because the path being checked is resolved too.
+
+    The browser compared a resolved path with UNRESOLVED roots while
+    require() resolved both, so for a root that is itself a symlink
+    (/media -> /srv/media) every folder inside resolved to /srv/media/...,
+    was judged outside, and bounced the user back to the root: the library
+    was listable one level deep and no further. One helper, so the two
+    checks cannot drift apart again.
+    """
+    return [root.resolve() for root in browse_roots()]
+
+
 def require(path, action: str) -> Path:
     """Canonicalize `path` and return it, or raise OutsideRoots.
 
@@ -190,7 +204,7 @@ def require(path, action: str) -> Path:
     resolved = canonical(path)
     if not enforced():
         return resolved
-    roots = [root.resolve() for root in browse_roots()]
+    roots = resolved_roots()
     if within_roots(resolved, roots):
         return resolved
     allowed = ", ".join(str(root) for root in roots)

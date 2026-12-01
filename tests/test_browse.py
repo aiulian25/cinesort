@@ -24,7 +24,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from conftest import LOOPBACK_BASE_URL          # noqa: E402
+from conftest import LOOPBACK_BASE_URL, LOOPBACK_CLIENT          # noqa: E402
 
 import app.main as main                                          # noqa: E402
 from app.core.detector import (                                  # noqa: E402
@@ -46,7 +46,7 @@ def root(monkeypatch, tmp_path):
 
 @pytest.fixture
 def client():
-    return TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    return TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
 
 
 def browse(client, path):
@@ -253,3 +253,49 @@ def test_a_note_is_absent_once_something_is_mounted(client, monkeypatch, tmp_pat
 
     assert body["default_path"] == str(library)
     assert body["note"] == ""
+
+
+# ── M-3: a root that is itself a symlink ─────────────────────────────────
+
+@pytest.fixture
+def symlinked_root(monkeypatch, tmp_path):
+    """/media -> /srv/media, the layout the README promises works."""
+    real = tmp_path / "srv" / "media"
+    (real / "Season 01").mkdir(parents=True)
+    (real / "Season 01" / "ep1.mkv").write_bytes(b"x")
+    link = tmp_path / "media"
+    link.symlink_to(real)
+    monkeypatch.setenv(BROWSE_ROOTS_VAR, str(link))
+    return link, real
+
+
+def test_a_folder_inside_a_symlinked_root_can_be_opened(client, symlinked_root):
+    """The browser compared a resolved path with unresolved roots, so every
+    folder under a symlinked root was judged outside and bounced back to the
+    root: listable one level deep and no further."""
+    link, real = symlinked_root
+
+    body = client.get("/api/browse", params={"path": str(link / "Season 01")}).json()
+
+    assert body["path"] == str(real / "Season 01")
+    assert [item["name"] for item in body["items"]] == ["..", "ep1.mkv"]
+
+
+def test_a_symlinked_root_still_contains_the_browser(client, symlinked_root, tmp_path):
+    """Resolving the roots must not widen them: a folder beside the real
+    target is still outside and still bounced to the root."""
+    _, real = symlinked_root
+    beside = tmp_path / "srv" / "other"
+    beside.mkdir()
+
+    body = client.get("/api/browse", params={"path": str(beside)}).json()
+
+    assert body["path"] == str(real)
+
+
+def test_the_root_of_a_symlinked_root_offers_no_way_up(client, symlinked_root):
+    link, _ = symlinked_root
+
+    body = client.get("/api/browse", params={"path": str(link)}).json()
+
+    assert ".." not in [item["name"] for item in body["items"]]

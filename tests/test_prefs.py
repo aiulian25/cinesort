@@ -18,9 +18,10 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from conftest import LOOPBACK_BASE_URL          # noqa: E402
+from conftest import LOOPBACK_BASE_URL, LOOPBACK_CLIENT          # noqa: E402
 
 import app.main as main                                     # noqa: E402
+from app.core.jobs import STORE_LOCK_SUFFIX              # noqa: E402
 from app.core.prefs import (                                 # noqa: E402
     INITIAL_REVISION, MAX_CUSTOM_PRESETS, MAX_PRESET_LABEL, MAX_TEMPLATE,
     PrefsConflict, load_prefs, prefs_file, save_prefs,
@@ -34,7 +35,7 @@ def isolated(monkeypatch, tmp_path):
 
 @pytest.fixture
 def client():
-    return TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    return TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
 
 
 # ── storage ──────────────────────────────────────────────────────────────
@@ -140,7 +141,12 @@ def test_the_write_leaves_no_temporary_file_behind_and_is_owner_only():
     save_prefs({"template": "{n}"})
 
     assert oct(prefs_file().stat().st_mode & 0o777) == "0o600"
-    assert sorted(p.name for p in prefs_file().parent.iterdir()) == ["prefs.json"]
+    # The store's lock persists beside it, like history.lock: it is how the
+    # next writer, in this process or another, waits its turn. It is not a
+    # leftover of the write, so it is the one other name allowed here.
+    leftovers = sorted(p.name for p in prefs_file().parent.iterdir()
+                       if not p.name.endswith(STORE_LOCK_SUFFIX))
+    assert leftovers == ["prefs.json"]
 
 
 # ── bounds ───────────────────────────────────────────────────────────────

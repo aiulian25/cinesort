@@ -776,9 +776,8 @@ def test_a_file_entry_of_only_a_path_is_completed():
     imported plan — carrying only a path reached `f["filename"]` deep inside
     the matcher and failed the WHOLE request with `KeyError: 'filename'`, so
     one partial entry lost the answer for every other file with it."""
-    request = main.MatchRequest(files=[{"path": "/media/tv/Breaking.Bad.S01E01.1080p.mkv"}],
-                                datasource="tmdb")
-    entry = request.files[0]
+    entry = main._complete_file_entries(
+        [{"path": "/media/tv/Breaking.Bad.S01E01.1080p.mkv"}])[0]
 
     assert entry["filename"] == "Breaking.Bad.S01E01.1080p.mkv"
     assert entry["clean_name"] == "Breaking Bad"
@@ -797,13 +796,34 @@ def test_a_partial_entry_does_not_lose_the_whole_batch():
 def test_what_the_caller_sent_is_never_overwritten():
     """A corrected season or a shifted episode number is a decision, not a
     gap to fill — detection must not win over it."""
-    request = main.MatchRequest(
-        files=[{"path": "/media/tv/Breaking.Bad.S01E01.mkv", "season": 4, "episode": 7}],
-        datasource="tmdb")
-    entry = request.files[0]
+    entry = main._complete_file_entries(
+        [{"path": "/media/tv/Breaking.Bad.S01E01.mkv", "season": 4, "episode": 7}])[0]
 
     assert (entry["season"], entry["episode"]) == (4, 7)
     assert entry["clean_name"] == "Breaking Bad"       # still filled in
+
+
+def test_validating_a_request_runs_no_detection(monkeypatch):
+    """H-1. Completion used to happen in the validator, which runs on the
+    event loop BEFORE the job gate: a 3 MB body of bare paths bought 3.9 s of
+    detection and stalled every other request. The validator now only checks
+    shape; the detection happens in _match_files_impl, after admission and in
+    a worker thread."""
+    calls = []
+    monkeypatch.setattr(main, "_file_entry", lambda path: calls.append(path) or {})
+
+    request = main.MatchRequest(files=[{"path": f"/m/Show.S01E{i:02d}.mkv"} for i in range(50)],
+                                datasource="tmdb")
+
+    assert calls == []
+    assert "filename" not in request.files[0]
+
+
+def test_matching_still_completes_bare_path_entries():
+    """...and the completion still happens, end to end."""
+    data = run_match(files=[{"path": "/media/tv/Breaking.Bad.S01E01.mkv"}], datasource="tmdb")
+
+    assert data["results"][0]["filename"] == "Breaking.Bad.S01E01.mkv"
 
 
 @pytest.mark.parametrize("files", [[{}], [{"path": "  "}], ["/media/tv/x.mkv"]])

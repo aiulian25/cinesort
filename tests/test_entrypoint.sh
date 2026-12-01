@@ -193,6 +193,43 @@ check "a state directory the app cannot write stops the start" "1" \
 contains "a state directory the app cannot write says how to fix it" "not writable by" \
     "$(entrypoint 'id' -v "$LOCKED:/data:ro")"
 
+# ── access token ─────────────────────────────────────────────────────────
+#
+# C-1: a container cannot tell the host's browser from another container —
+# both arrive from bridge addresses — so it must always have a token.
+
+TOKEN_STATE="$WORKSPACE/token"
+mkdir -p "$TOKEN_STATE"
+FIRST="$(entrypoint 'printf "%s" "$CINESORT_TOKEN"' -v "$TOKEN_STATE:/data")"
+FIRST_TOKEN="$(printf '%s\n' "$FIRST" | tail -1)"
+check "a token is generated when none is configured" "43" "${#FIRST_TOKEN}"
+contains "the first start prints the URL to open" "#token=$FIRST_TOKEN" "$FIRST"
+check "the generated token is owner-only" "600" \
+    "$(entrypoint 'stat -c %a /data/config/token' -v "$TOKEN_STATE:/data" | tail -1)"
+
+SECOND="$(entrypoint 'printf "%s" "$CINESORT_TOKEN"' -v "$TOKEN_STATE:/data")"
+check "the same token is used on the next start" "$FIRST_TOKEN" \
+    "$(printf '%s\n' "$SECOND" | tail -1)"
+case "$SECOND" in
+    *"#token="*) fail "a later start does not print the token again" ;;
+    *) pass "a later start does not print the token again" ;;
+esac
+
+OWN_STATE="$WORKSPACE/own-token"
+mkdir -p "$OWN_STATE"
+check "an operator's own CINESORT_TOKEN is used as given" "operator-secret" \
+    "$(entrypoint 'printf "%s" "$CINESORT_TOKEN"' -e 'CINESORT_TOKEN=operator-secret' \
+        -v "$OWN_STATE:/data" | tail -1)"
+check "and no token file is written for it" "absent" \
+    "$(entrypoint '[ -e /data/config/token ] && echo present || echo absent' \
+        -e 'CINESORT_TOKEN=operator-secret' -v "$OWN_STATE:/data" | tail -1)"
+
+PROXY_STATE="$WORKSPACE/proxy"
+mkdir -p "$PROXY_STATE"
+check "a proxy deployment that opted out gets no token" "" \
+    "$(entrypoint 'printf "%s" "${CINESORT_TOKEN:-}"' -e 'CINESORT_ALLOW_UNAUTHENTICATED=1' \
+        -v "$PROXY_STATE:/data" | tail -1 | grep -v '^Access token' || true)"
+
 # ── the application still starts ─────────────────────────────────────────
 
 RUNTIME_STATE="$WORKSPACE/runtime"
@@ -200,12 +237,24 @@ mkdir -p "$RUNTIME_STATE"
 CONTAINER="cinesort-entrypoint-$$"
 docker run -d --rm --name "$CONTAINER" -p 18888:8888 \
     -e "PUID=$ALT_UID" -e "PGID=$ALT_GID" -v "$RUNTIME_STATE:/data" "$IMAGE" >/dev/null
+# The health check is probed from INSIDE, as the image's HEALTHCHECK does.
+# From the host the request arrives from the bridge gateway, which is not
+# loopback, and is refused — that is the C-1 fix, not a failure.
 for _ in $(seq 1 30); do
-    curl -fsS http://127.0.0.1:18888/api/health >/dev/null 2>&1 && break
+    docker exec "$CONTAINER" curl -fsS http://127.0.0.1:8888/api/health >/dev/null 2>&1 && break
     sleep 1
 done
 check "the backend answers with the requested ids" "200" \
+    "$(docker exec "$CONTAINER" curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8888/api/health)"
+check "the health check refuses a caller outside the container" "403" \
     "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18888/api/health)"
+check "the host's browser needs the token" "401" \
+    "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18888/api/prefs)"
+RUNTIME_TOKEN="$(docker exec "$CONTAINER" cat /data/config/token 2>/dev/null)"
+check "and gets in with it" "200" \
+    "$(curl -s -o /dev/null -w '%{http_code}' -H "X-CineSort-Token: $RUNTIME_TOKEN" http://127.0.0.1:18888/api/prefs)"
+check "a spoofed Host does not get in without it" "401" \
+    "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: 127.0.0.1' http://127.0.0.1:18888/api/prefs)"
 check "the server process runs as the requested account" "$ALT_UID" \
     "$(docker exec "$CONTAINER" id -u cinesort 2>/dev/null)"
 docker stop "$CONTAINER" >/dev/null 2>&1

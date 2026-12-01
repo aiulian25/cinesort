@@ -16,6 +16,7 @@ if sys.version_info < (3, 9):
         f"Please install Python 3.9+ or rebuild the application venv."
     )
 
+import logging
 import os
 import re
 import time
@@ -28,6 +29,7 @@ from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.staticfiles import StaticFiles
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field as PydanticField, field_validator, model_validator
 
@@ -55,7 +57,9 @@ from app.core.scope import browse_roots, OutsideRoots, require_pair
 from app.core import scope
 from app.core import planner
 from app.core.journal import Journal
-from app.core.auth import TOKEN_HEADER, TOKEN_QUERY, check_request, instance_id
+from app.core.auth import (
+    TOKEN_HEADER, TOKEN_QUERY, check_request, instance_id, redact_token,
+)
 from app.core import config as user_config
 from app.core.config import (load_config, save_config, read_config_status,
                              read_file_keys, config_file, snapshot_environment,
@@ -133,11 +137,106 @@ async def enforce_trust_boundary(request: Request, call_next):
         authorization=request.headers.get("authorization"),
         token_header=request.headers.get(TOKEN_HEADER),
         token_param=request.query_params.get(TOKEN_QUERY),
+        client_host=request.client.host if request.client else None,
     )
     if refusal is not None:
         status_code, detail = refusal
         return JSONResponse({"detail": detail}, status_code=status_code)
     return await call_next(request)
+
+
+# One ceiling for every list a batch carries, and the same number the library
+# inventory walks to, so nothing CineSort produces is refused by another part
+# of CineSort. Five times the 10,000 files the README measures as comfortable.
+# Before this, four request lists were unbounded: a 3 MB match body bought
+# 3.9 s of detection inside a validator, ON the event loop and BEFORE job
+# admission, and stalled every other request — /api/health went from 8 ms to
+# 3.4 s under one such request.
+MAX_BATCH_FILES = library_inventory.MAX_FILES
+# The largest legitimate item: a full scan entry measures ~570 bytes and a
+# plan row carries one plus its match metadata. Derived, so the body limit and
+# the list limit cannot disagree about what a full batch is.
+MAX_ITEM_BYTES = 2048
+MAX_REQUEST_BYTES = MAX_BATCH_FILES * MAX_ITEM_BYTES
+REQUEST_TOO_LARGE = 413
+BYTES_PER_MEGABYTE = 1024 * 1024
+
+
+class LimitRequestBody:
+    """Refuse a request body larger than `max_bytes`, before it is buffered.
+
+    Nothing bounded a body before: uvicorn streams whatever arrives and the
+    app parsed it whole. A declared Content-Length over the limit is refused
+    without reading a byte; a chunked body is counted as it arrives and
+    refused the moment it crosses the limit. Raised as an HTTPException from
+    inside the read, because FastAPI turns any OTHER exception during body
+    parsing into a 400 that would hide what actually happened.
+    """
+    def __init__(self, app, max_bytes: int):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        if _declared_length(scope) > self.max_bytes:
+            await JSONResponse(_too_large(self.max_bytes),
+                               status_code=REQUEST_TOO_LARGE)(scope, receive, send)
+            return
+
+        received = 0
+
+        async def counted_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.max_bytes:
+                    raise HTTPException(status_code=REQUEST_TOO_LARGE,
+                                        detail=_too_large(self.max_bytes)["detail"])
+            return message
+
+        await self.app(scope, counted_receive, send)
+
+
+def _declared_length(scope) -> int:
+    """The Content-Length a request declared, or 0 when it declared none."""
+    for name, value in scope.get("headers") or []:
+        if name == b"content-length":
+            try:
+                return int(value)
+            except ValueError:
+                return 0
+    return 0
+
+
+def _too_large(max_bytes: int) -> dict:
+    return {"detail": f"The request is larger than CineSort accepts "
+                      f"({max_bytes // BYTES_PER_MEGABYTE} MB). Send fewer files at once — "
+                      f"a batch holds at most {MAX_BATCH_FILES:,}."}
+
+
+app.add_middleware(LimitRequestBody, max_bytes=MAX_REQUEST_BYTES)
+
+
+class RedactTokenFromAccessLog(logging.Filter):
+    """Keep the API token out of every access-log line.
+
+    Uvicorn writes each request target verbatim, query string included, and
+    `?token=` is a supported carrier. Every string argument is redacted
+    rather than one position, so a change in uvicorn's record layout cannot
+    quietly turn this off.
+    """
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(redact_token(argument) if isinstance(argument, str)
+                                else argument for argument in record.args)
+        return True
+
+
+ACCESS_LOGGER = "uvicorn.access"
+logging.getLogger(ACCESS_LOGGER).addFilter(RedactTokenFromAccessLog())
 
 
 class NoCacheStaticFiles(StaticFiles):
@@ -277,29 +376,33 @@ class ScanRequest(BaseModel):
 
 
 class BatchScanRequest(BaseModel):
-    paths: list[str]
+    # Resolved and checked in scan_batch, after admission and in a worker
+    # thread — not here. A validator runs on the event loop before the job
+    # gate, and resolving tens of thousands of paths on a slow share there
+    # stalled every request.
+    paths: list[str] = PydanticField(min_length=1, max_length=MAX_BATCH_FILES)
     recursive: bool = True   # applies to directory entries in `paths`
     include_extras: bool = False   # see ScanRequest
 
-    @field_validator("paths")
-    @classmethod
-    def validate_paths(cls, v: list[str]) -> list[str]:
-        out = []
-        for p in v:
-            resolved = Path(p).expanduser().resolve()
-            if resolved.exists():
-                # Rejected LOUDLY rather than skipped: silently dropping half a
-                # multi-folder selection looks like the app lost the files.
-                # (No-op unless scoping is enabled.)
-                scope.require(resolved, "Scanning")
-                out.append(str(resolved))
-        if not out:
-            raise ValueError("No valid paths provided")
-        return out
+
+def _validated_scan_paths(paths: list[str]) -> list[str]:
+    """The batch's paths, resolved, existing and in scope. Blocking."""
+    out = []
+    for p in paths:
+        resolved = Path(p).expanduser().resolve()
+        if resolved.exists():
+            # Rejected LOUDLY rather than skipped: silently dropping half a
+            # multi-folder selection looks like the app lost the files.
+            # (No-op unless scoping is enabled.)
+            scope.require(resolved, "Scanning")
+            out.append(str(resolved))
+    if not out:
+        raise ValueError("No valid paths provided")
+    return out
 
 
 class MatchRequest(BaseModel):
-    files: list[dict]
+    files: list[dict] = PydanticField(max_length=MAX_BATCH_FILES)
     datasource: str = "tmdb"  # "tmdb" | "tvmaze" | "omdb"
     template: Optional[str] = None
     # The group a selected_* pick answers for — the `group_key` a selection
@@ -335,39 +438,23 @@ class MatchRequest(BaseModel):
 
     @field_validator("files")
     @classmethod
-    def complete_the_file_entries(cls, files: list[dict]) -> list[dict]:
-        """Fill in whatever a caller did not send.
+    def every_entry_names_a_path(cls, files: list[dict]) -> list[dict]:
+        """Refuse what cannot be completed, while refusing is free.
 
-        The pipeline reads the fields /api/scan produces — `filename`,
-        `clean_name`, `media_type`, the episode numbers. A hand-made request
-        carrying only a path (the CLI, a script, an imported plan) reached
-        `f["filename"]` deep inside the matcher and failed the WHOLE request
-        with `KeyError: 'filename'` → HTTP 500, so one partial entry lost the
-        answer for every other file in it.
-
-        Completing the entry here rather than guarding thirty read sites: the
-        detection is the same call the scanner makes, it is pure name work,
-        and a request that cannot be completed is refused as a 422 while
-        refusing is still free.
+        Only the shape is checked here. Filling in the fields the scanner
+        would have produced (_complete_file_entries) runs detection on every
+        path-only entry, which is real CPU — so it happens in
+        _match_files_impl, after the job gate and off the event loop. Done
+        here, a 3 MB body of bare paths stalled the whole server for seconds
+        before admission could refuse it.
         """
-        completed = []
         for index, entry in enumerate(files, start=1):
             if not isinstance(entry, dict):
                 raise ValueError(f"file {index}: expected an object, got "
                                  f"{type(entry).__name__}")
-            path = str(entry.get("path") or "").strip()
-            if not path:
+            if not str(entry.get("path") or "").strip():
                 raise ValueError(f"file {index}: needs a path")
-            if entry.get("filename") and entry.get("clean_name") is not None:
-                completed.append(entry)       # a full scan entry
-                continue
-            detected = _file_entry(Path(path))
-            # Whatever the caller DID send wins: a corrected season or a
-            # shifted episode number is a decision, not a gap to fill.
-            detected.update({key: value for key, value in entry.items()
-                             if value is not None})
-            completed.append(detected)
-        return completed
+        return files
 
     @field_validator("datasource")
     @classmethod
@@ -438,7 +525,7 @@ class RenameRequest(BaseModel):
     overview, poster URL) and "is_subtitle"; both are optional and an
     operation missing them is simply renamed without sidecars.
     """
-    operations: list[RenameOperation]
+    operations: list[RenameOperation] = PydanticField(max_length=MAX_BATCH_FILES)
     action: str = "test"
     # Kodi/Jellyfin .nfo + poster beside each renamed file. Off by default:
     # it writes extra files into the user's library and fetches poster art.
@@ -575,6 +662,71 @@ def _file_entry(p: Path) -> dict:
         "filename_evidence": det.filename_evidence or None,
         "tag_conflicts": det.tag_conflicts or None,
     }
+
+
+def _complete_file_entries(files: list[dict]) -> list[dict]:
+    """Fill in whatever a caller did not send. Blocking — call in a worker.
+
+    The pipeline reads the fields /api/scan produces — `filename`,
+    `clean_name`, `media_type`, the episode numbers. A hand-made request
+    carrying only a path (the CLI, a script, an imported plan) reached
+    `f["filename"]` deep inside the matcher and failed the WHOLE request with
+    `KeyError: 'filename'` → HTTP 500, so one partial entry lost the answer
+    for every other file in it. Completing the entry once, here, beats
+    guarding thirty read sites: the detection is the same call the scanner
+    makes.
+    """
+    completed = []
+    for entry in files:
+        if entry.get("filename") and entry.get("clean_name") is not None:
+            completed.append(entry)       # a full scan entry
+            continue
+        detected = _file_entry(Path(str(entry["path"]).strip()))
+        # Whatever the caller DID send wins: a corrected season or a shifted
+        # episode number is a decision, not a gap to fill.
+        detected.update({key: value for key, value in entry.items()
+                         if value is not None})
+        completed.append(detected)
+    return completed
+
+
+def _json_body(content) -> JSONResponse:
+    """`content` as a response, by the C encoder when it is plain data.
+    Blocking — call in a worker."""
+    try:
+        return JSONResponse(content)
+    except TypeError:
+        return JSONResponse(jsonable_encoder(content))
+
+
+async def _batch_response(content) -> JSONResponse:
+    """A batch-sized answer, encoded in a worker.
+
+    FastAPI encodes a dict an async endpoint returns ON the event loop, with
+    jsonable_encoder, which is pure Python: measured, 650 ms for a 50,000-row
+    match answer plus 123 ms to render it — during which nothing else was
+    served, and which left /api/health at 0.8 s under a maximum batch after
+    the request side was already fixed. Plain data, the normal case, goes
+    through the C encoder instead; anything else falls back to FastAPI's
+    encoder, so what a client receives does not change.
+    """
+    return await asyncio.to_thread(_json_body, content)
+
+
+# Entries completed per worker hand-off (~40 ms of detection each). One
+# to_thread call over a whole 50,000-entry batch was correct but not enough:
+# detection is pure-Python CPU, so the worker held the GIL and starved the
+# event loop anyway — /api/health still took 1.3 s under a maximum batch.
+# Returning to the loop between chunks gives every other request a turn.
+COMPLETION_CHUNK = 500
+
+
+async def _complete_in_chunks(files: list[dict]) -> list[dict]:
+    completed = []
+    for start in range(0, len(files), COMPLETION_CHUNK):
+        chunk = files[start:start + COMPLETION_CHUNK]
+        completed.extend(await asyncio.to_thread(_complete_file_entries, chunk))
+    return completed
 
 
 # Natural (human numeric) sort for scan listings: "E2" before "E10",
@@ -739,8 +891,9 @@ async def scan_directory(req: ScanRequest):
         scan_progress.update(active=True, seen=0, media=0, skipped=0,
                              cancel_requested=False)
         try:
-            return await asyncio.to_thread(_scan_dir_sync, req.path, req.recursive,
-                                           None, req.include_extras)
+            found = await asyncio.to_thread(_scan_dir_sync, req.path, req.recursive,
+                                            None, req.include_extras)
+            return await _batch_response(found)
         except ScanCancelled:
             return {"count": 0, "files": [], "skipped": 0, "cancelled": True}
         finally:
@@ -756,11 +909,16 @@ async def scan_batch(req: BatchScanRequest):
     the UI's "Include subfolders" toggle.
     """
     with _claim("scan", scan_progress):
+        try:
+            paths = await asyncio.to_thread(_validated_scan_paths, req.paths)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
         scan_progress.update(active=True, seen=0, media=0, skipped=0,
                              cancel_requested=False)
         try:
-            return await asyncio.to_thread(_scan_batch_sync, req.paths, req.recursive,
-                                           req.include_extras)
+            found = await asyncio.to_thread(_scan_batch_sync, paths, req.recursive,
+                                            req.include_extras)
+            return await _batch_response(found)
         except ScanCancelled:
             return {"count": 0, "files": [], "skipped": 0, "cancelled": True}
         finally:
@@ -868,7 +1026,8 @@ async def get_browse_roots():
 async def browse_directory(path: str = Query("")):
     """Browse directories on the server. Returns list of subdirectories and files."""
     try:
-        roots = browse_roots()
+        # Resolved, because `p` below is: see scope.resolved_roots.
+        roots = scope.resolved_roots()
         if not roots:
             # Nothing mounted and nothing configured. Answering "not found"
             # with the reason beats a 500, and beats inventing a root.
@@ -1712,7 +1871,7 @@ async def match_files(req: MatchRequest):
     with _claim("match", match_progress):
         match_progress["cancel_requested"] = False
         try:
-            return await _match_files_impl(req)
+            return await _batch_response(await _match_files_impl(req))
         finally:
             match_progress["active"] = False
 
@@ -1991,8 +2150,26 @@ def _pair_subtitles(subtitle_files: list, video_files: list, results: list) -> l
     return unpaired
 
 
+def _remember_pick(clean_name: str, media_type: str, year: Optional[int],
+                   entry: dict) -> None:
+    """Remember an explicit pick, and never let failing to fail the match.
+
+    save_alias documents that contract — not remembering a pick is a missed
+    convenience — but nothing at the call sites honoured it: a write that
+    raised (a busy store, a full disk, and before the store lock, a temporary
+    file renamed away by a concurrent writer) failed the WHOLE /api/match
+    with a 500, discarding every other file's answer to protect a cache.
+    """
+    try:
+        save_alias(clean_name, media_type, year, entry)
+    except (OSError, Busy) as exc:
+        print(f"[WARN] could not remember the pick for {clean_name!r}: "
+              f"{_sanitize_error(exc)}", flush=True)
+
+
 async def _match_files_impl(req: MatchRequest, progress: dict = None):
     """Groups files by detected series/movie, looks up metadata, and proposes renames."""
+    req.files = await _complete_in_chunks(req.files)
     # Private-progress support for headless (watch-folder) runs — see
     # _scan_dir_sync. NOTE: when called directly with a private dict, the
     # caller owns resetting active (the endpoint wrapper resets the global).
@@ -2401,7 +2578,7 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                 # carried. Re-saving an alias hit would rewrite its timestamp
                 # on every match and, worse, make a wrong alias self-renewing.
                 if sel_show_id and show_data and show_data.get("name"):
-                    save_alias(group_name, detected_media, year, {
+                    _remember_pick(group_name, detected_media, year, {
                         "media": "series",
                         "datasource": pick_source,
                         "id": show_data["id"],
@@ -2793,7 +2970,7 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
 
                 # Remember an explicit pick only — see the series branch.
                 if sel_movie_id and movie_candidates:
-                    save_alias(group_name, detected_media, year, {
+                    _remember_pick(group_name, detected_media, year, {
                         "media": "movie",
                         "datasource": pick_movie_source,
                         "id": movie_candidates[0]["id"],
@@ -5927,7 +6104,7 @@ class PlanRow(BaseModel):
 
 
 class PlanRequest(BaseModel):
-    rows: list[PlanRow]
+    rows: list[PlanRow] = PydanticField(max_length=MAX_BATCH_FILES)
     template: str = PydanticField(min_length=1)
     output_dir: Optional[str] = None
     action: str = "move"
@@ -5941,31 +6118,15 @@ class PlanRequest(BaseModel):
         return v
 
 
-@app.post("/api/plan")
-async def plan_rows(req: PlanRequest):
-    """The exact operations a Rename would submit right now, and what stands
-    in their way.
+def _plan_operations(req: "PlanRequest", action: RenameAction,
+                     out_base: Optional[Path]) -> tuple:
+    """(rows_out, selected_ops, conflicts, files_by_path) for this plan.
 
-    Paths used to be rendered once, at Match time, and trusted from then on:
-    a template or Destination edit changed the preview card but not one row,
-    conflicts were checked against the template path rather than the path the
-    chosen action uses, "Rename → (2)" picked a suffix without looking at the
-    disk or the rest of the batch, and History recorded whatever template was
-    in the box at the moment of the click. This is the single place those are
-    decided; the client calls it after every relevant edit and submits what
-    it returns.
-
-    No provider is contacted. Returns each row's effective `new_path` — for
-    RENAME, the in-place path it will really take — and one conflict record
-    per destination, listing every selected source that lands there.
+    Blocking — call in a worker. Every row is rendered (which checks scope,
+    resolving paths) and every selected destination is looked up on disk;
+    on the event loop, a 50,000-row plan held every other request for its
+    whole duration.
     """
-    action = RenameAction(req.action)
-    try:
-        out_base = (scope.require(req.output_dir, "The destination folder")
-                    if req.output_dir else None)
-    except OutsideRoots as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
-
     rendered = []
     for row in req.rows:
         entry = {"original": row.original, "error": None}
@@ -6019,6 +6180,36 @@ async def plan_rows(req: PlanRequest):
     files_by_path = {row.original: row.file for row in req.rows}
     conflicts = _decorate_conflicts(planner.find_conflicts(selected_ops, action),
                                     files_by_path)
+    return rows_out, selected_ops, conflicts, files_by_path
+
+
+@app.post("/api/plan")
+async def plan_rows(req: PlanRequest):
+    """The exact operations a Rename would submit right now, and what stands
+    in their way.
+
+    Paths used to be rendered once, at Match time, and trusted from then on:
+    a template or Destination edit changed the preview card but not one row,
+    conflicts were checked against the template path rather than the path the
+    chosen action uses, "Rename → (2)" picked a suffix without looking at the
+    disk or the rest of the batch, and History recorded whatever template was
+    in the box at the moment of the click. This is the single place those are
+    decided; the client calls it after every relevant edit and submits what
+    it returns.
+
+    No provider is contacted. Returns each row's effective `new_path` — for
+    RENAME, the in-place path it will really take — and one conflict record
+    per destination, listing every selected source that lands there.
+    """
+    action = RenameAction(req.action)
+    try:
+        out_base = (scope.require(req.output_dir, "The destination folder")
+                    if req.output_dir else None)
+    except OutsideRoots as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+    rows_out, selected_ops, conflicts, files_by_path = await asyncio.to_thread(
+        _plan_operations, req, action, out_base)
     # What this batch would write, per destination filesystem. Computed here
     # because the plan already holds every selected operation — a separate
     # endpoint would walk the same rows again, and a forecast that can
@@ -6027,11 +6218,12 @@ async def plan_rows(req: PlanRequest):
                   "size": (files_by_path.get(operation["original"]) or {}).get("size")}
                  for operation in selected_ops]
     forecast = await asyncio.to_thread(capacity.forecast, sized_ops, action.value)
-    return {"rows": rows_out, "conflicts": conflicts, "action": action.value,
-            "capacity": forecast,
-            # Echoed so the client can tell which settings this plan is FOR —
-            # and so History records the template that produced these paths.
-            "template": req.template, "output_dir": req.output_dir}
+    return await _batch_response({
+        "rows": rows_out, "conflicts": conflicts, "action": action.value,
+        "capacity": forecast,
+        # Echoed so the client can tell which settings this plan is FOR —
+        # and so History records the template that produced these paths.
+        "template": req.template, "output_dir": req.output_dir})
 
 
 def _reapply_inputs(entry, template: str) -> tuple:

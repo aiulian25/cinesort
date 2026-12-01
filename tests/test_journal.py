@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from conftest import LOOPBACK_BASE_URL          # noqa: E402
+from conftest import LOOPBACK_BASE_URL, LOOPBACK_CLIENT          # noqa: E402
 
 import app.main as main                                       # noqa: E402
 from app.core.history import HistoryEntry, RenameHistory       # noqa: E402
@@ -90,7 +90,7 @@ def test_the_endpoint_rejects_a_malformed_batch_with_422(library, monkeypatch):
     store, source, destination = library
     monkeypatch.setattr(main, "history", store)
 
-    response = TestClient(main.app, base_url=LOOPBACK_BASE_URL).post("/api/rename", json={
+    response = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT).post("/api/rename", json={
         "operations": [{"original": str(source), "new_path": str(destination)}, {}],
         "action": "move"})
 
@@ -102,7 +102,7 @@ def test_a_valid_batch_still_goes_through(library, monkeypatch):
     store, source, destination = library
     monkeypatch.setattr(main, "history", store)
 
-    response = TestClient(main.app, base_url=LOOPBACK_BASE_URL).post("/api/rename", json={
+    response = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT).post("/api/rename", json={
         "operations": [{"original": str(source), "new_path": str(destination)}],
         "action": "move"})
 
@@ -134,7 +134,7 @@ def test_the_endpoint_reports_a_journal_failure_as_507(library, monkeypatch):
     monkeypatch.setattr(main, "history", store)
     store.journal.path.parent.chmod(0o500)
     try:
-        response = TestClient(main.app, base_url=LOOPBACK_BASE_URL).post("/api/rename", json={
+        response = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT).post("/api/rename", json={
             "operations": [{"original": str(source), "new_path": str(destination)}],
             "action": "move"})
     finally:
@@ -298,7 +298,7 @@ def test_the_api_reports_what_recovery_found(library, monkeypatch):
     monkeypatch.setattr(main, "history", store)
     monkeypatch.setattr(main, "_recovery_notes", ["batch abc: recovered 2 of 3"])
 
-    payload = TestClient(main.app, base_url=LOOPBACK_BASE_URL).get("/api/history").json()
+    payload = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT).get("/api/history").json()
 
     assert payload["warnings"] == ["batch abc: recovered 2 of 3"]
 

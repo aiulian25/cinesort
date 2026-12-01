@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from conftest import LOOPBACK_BASE_URL          # noqa: E402
+from conftest import LOOPBACK_BASE_URL, LOOPBACK_CLIENT          # noqa: E402
 
 import app.main as main                                  # noqa: E402
 from app.core.cache import provider_cache                # noqa: E402
@@ -111,7 +111,7 @@ def test_a_cancel_with_nothing_running_arms_nothing(jobs_idle):
     """It used to return ok and set the flag, which then aborted whatever
     started next. There is no run to cancel, so there is nothing to say yes
     to."""
-    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
 
     for kind in ("match", "scan", "rename"):
         answer = client.post(f"/api/{kind}-cancel").json()
@@ -123,7 +123,7 @@ def test_a_cancel_with_nothing_running_arms_nothing(jobs_idle):
 
 
 def test_a_cancel_reaches_the_running_job_of_that_kind(jobs_idle):
-    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
 
     with main.jobs.claimed("match", main.match_progress) as job:
         answer = client.post("/api/match-cancel").json()
@@ -139,7 +139,7 @@ def test_a_cancel_reaches_the_running_job_of_that_kind(jobs_idle):
 def test_a_cancel_for_a_finished_job_cannot_reach_the_next_one(jobs_idle):
     """The race the old code left open: A finishes, A's cancel arrives, B
     starts and dies on a flag set for a run that is already over."""
-    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
 
     with main.jobs.claimed("match", main.match_progress) as first:
         pass                                     # first finishes
@@ -153,7 +153,7 @@ def test_a_cancel_for_a_finished_job_cannot_reach_the_next_one(jobs_idle):
 
 
 def test_the_running_job_can_still_be_cancelled_by_id(jobs_idle):
-    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
 
     with main.jobs.claimed("scan", main.scan_progress) as job:
         assert client.post(f"/api/scan-cancel?job_id={job.id}").json()["ok"] is True
@@ -163,7 +163,7 @@ def test_the_running_job_can_still_be_cancelled_by_id(jobs_idle):
 def test_a_stale_cancel_cannot_kill_the_next_match(jobs_idle):
     """A cancel POST landing just after a run finishes would otherwise sit in
     the flag and abort the next one before it started."""
-    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
     client.post("/api/match-cancel")
 
     response = client.post("/api/match", json={
@@ -201,7 +201,7 @@ def test_the_scan_endpoint_reports_the_cancellation(tmp_path, monkeypatch):
         raise main.ScanCancelled()
 
     monkeypatch.setattr(main, "_scan_dir_sync", cancelled_walk)
-    body = TestClient(main.app, base_url=LOOPBACK_BASE_URL).post("/api/scan", json={"path": str(media)}).json()
+    body = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT).post("/api/scan", json={"path": str(media)}).json()
 
     assert body == {"count": 0, "files": [], "skipped": 0, "cancelled": True}
     assert main.scan_progress["active"] is False
@@ -215,7 +215,7 @@ def test_starting_a_scan_clears_a_stale_cancel(tmp_path):
     (media / "Show.S01E01.mkv").write_bytes(b"\0")
 
     main.scan_progress["cancel_requested"] = True
-    body = TestClient(main.app, base_url=LOOPBACK_BASE_URL).post("/api/scan", json={"path": str(media)}).json()
+    body = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT).post("/api/scan", json={"path": str(media)}).json()
 
     assert body["count"] == 1
     assert "cancelled" not in body

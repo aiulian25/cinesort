@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Optional
 
 from app.core.config import config_file, write_private
+from app.core.jobs import STORE_LOCK_TIMEOUT, store_lock
 
 # Bounds. A show has tens of episodes, not thousands, and the file is read on
 # every match — an unbounded one is a hand-edit away from a slow rename.
@@ -242,6 +243,12 @@ def _clean_show(show) -> Optional[dict]:
     return {"active": active, "orders": orders}
 
 
+def _write_lock():
+    """Held across load -> change -> write, between processes as well as
+    threads: see jobs.store_lock for what losing that cost."""
+    return store_lock(orders_file()).hold(STORE_LOCK_TIMEOUT, "episode-order write")
+
+
 def _write(shows: dict) -> None:
     path = orders_file()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -272,39 +279,41 @@ def save_order(source: str, show_id, name: str, rows, provenance: str = "",
         raise OrderError("An order needs a name, e.g. \"DVD order\".")
     entries = validate_entries(rows)
 
-    shows = load()
-    show = shows.setdefault(key, {"active": None, "orders": {}})
-    previous = show["orders"].get(name)
-    if previous is None and len(show["orders"]) >= MAX_ORDERS_PER_SHOW:
-        raise OrderError(f"This show already has {MAX_ORDERS_PER_SHOW} orders — "
-                         f"delete one first.")
-    if len(shows) > MAX_SHOWS:
-        raise OrderError(f"At most {MAX_SHOWS} shows can carry orders.")
+    with _write_lock():
+        shows = load()
+        show = shows.setdefault(key, {"active": None, "orders": {}})
+        previous = show["orders"].get(name)
+        if previous is None and len(show["orders"]) >= MAX_ORDERS_PER_SHOW:
+            raise OrderError(f"This show already has {MAX_ORDERS_PER_SHOW} orders — "
+                             f"delete one first.")
+        if len(shows) > MAX_SHOWS:
+            raise OrderError(f"At most {MAX_SHOWS} shows can carry orders.")
 
-    show["orders"][name] = {
-        "entries": entries,
-        "version": int((previous or {}).get("version") or 0) + 1,
-        "provenance": (provenance or MANUAL_PROVENANCE).strip()[:MAX_PROVENANCE_LENGTH],
-        "updated": datetime.now().isoformat(timespec="seconds"),
-    }
-    if activate:
-        show["active"] = name
-    _write(shows)
-    return show["orders"][name]
+        show["orders"][name] = {
+            "entries": entries,
+            "version": int((previous or {}).get("version") or 0) + 1,
+            "provenance": (provenance or MANUAL_PROVENANCE).strip()[:MAX_PROVENANCE_LENGTH],
+            "updated": datetime.now().isoformat(timespec="seconds"),
+        }
+        if activate:
+            show["active"] = name
+        _write(shows)
+        return show["orders"][name]
 
 
 def activate(source: str, show_id, name: Optional[str]) -> bool:
     """Make one order the active one for a show, or None for aired order.
     False when there is nothing by that name to activate."""
     key = show_key(source, show_id)
-    shows = load()
-    show = shows.get(key)
-    if not show:
-        return False
-    if name is not None and name not in show["orders"]:
-        return False
-    show["active"] = name
-    _write(shows)
+    with _write_lock():
+        shows = load()
+        show = shows.get(key)
+        if not show:
+            return False
+        if name is not None and name not in show["orders"]:
+            return False
+        show["active"] = name
+        _write(shows)
     return True
 
 
@@ -312,16 +321,17 @@ def forget(source: str, show_id, name: str) -> bool:
     """Drop one order. Deleting the active one returns the show to aired
     order rather than leaving it pointing at nothing."""
     key = show_key(source, show_id)
-    shows = load()
-    show = shows.get(key)
-    if not show or name not in show["orders"]:
-        return False
-    del show["orders"][name]
-    if show.get("active") == name:
-        show["active"] = None
-    if not show["orders"]:
-        del shows[key]
-    _write(shows)
+    with _write_lock():
+        shows = load()
+        show = shows.get(key)
+        if not show or name not in show["orders"]:
+            return False
+        del show["orders"][name]
+        if show.get("active") == name:
+            show["active"] = None
+        if not show["orders"]:
+            del shows[key]
+        _write(shows)
     return True
 
 
@@ -353,9 +363,12 @@ def remap(order: dict, season, episode, absolute) -> Optional[tuple[int, int]]:
         wanted.append((int(season), int(episode)))
     if absolute is not None:
         wanted.append((None, int(absolute)))
-    if episode is not None:
+    if episode is not None and season is None:
         # A bare number in the map means absolute numbering, and a file
-        # detected as "Show - 12" carries episode 12 with no season.
+        # detected as "Show - 12" carries episode 12 with no season. With a
+        # season the episode is a number WITHIN it: looked up as an absolute
+        # row, Show.S01E12 was renamed to whatever "absolute 12" meant — and
+        # pinned past the confidence gate, because an order supplied it.
         wanted.append((None, int(episode)))
 
     for key in wanted:

@@ -23,7 +23,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from conftest import LOOPBACK_BASE_URL                      # noqa: E402
+from conftest import LOOPBACK_BASE_URL, LOOPBACK_CLIENT                      # noqa: E402
 
 import app.main as main                                     # noqa: E402
 from app.core import inventory                              # noqa: E402
@@ -38,7 +38,7 @@ def fresh(monkeypatch, tmp_path):
 
 @pytest.fixture
 def client():
-    return TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    return TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
 
 
 def make(path: Path, content: bytes = b"x") -> Path:

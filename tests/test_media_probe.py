@@ -31,7 +31,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from conftest import LOOPBACK_BASE_URL                      # noqa: E402
+from conftest import LOOPBACK_BASE_URL, LOOPBACK_CLIENT                      # noqa: E402
 
 import app.main as main                                     # noqa: E402
 from app.core import media_probe                            # noqa: E402
@@ -77,7 +77,7 @@ def video(tmp_path) -> Path:
 
 @pytest.fixture
 def client():
-    return TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    return TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
 
 
 @pytest.fixture(autouse=True)

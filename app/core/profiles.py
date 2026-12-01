@@ -19,12 +19,12 @@ file, unpredictable temporary name, fsync, 0600 (config.write_private).
 
 import json
 import re
-import threading
 from pathlib import Path
 from typing import Optional
 
 from app.core.config import config_file, write_private
 from app.core import scope
+from app.core.jobs import STORE_LOCK_TIMEOUT, store_lock
 
 PROFILE_VERSION = 1
 
@@ -40,15 +40,19 @@ MAX_ACTION = 32
 # A name a person typed, shown back in a dropdown.
 _NAME_SAFE = re.compile(r"[^\w .,'()\[\]-]", re.UNICODE)
 
-_lock = threading.Lock()
-
-
 class ProfileError(ValueError):
     """The profile cannot be stored as given."""
 
 
 def profiles_file() -> Path:
     return config_file().parent / "profiles.json"
+
+
+def _write_lock():
+    """Held across load -> change -> write, between processes as well as
+    threads. A threading.Lock covered one process only; measured with
+    three processes saving five profiles each, 11-15 of 15 survived."""
+    return store_lock(profiles_file()).hold(STORE_LOCK_TIMEOUT, "profile write")
 
 
 def clean_name(name) -> str:
@@ -172,7 +176,7 @@ def _write(profiles: list[dict]) -> None:
 def save_profile(raw: dict) -> dict:
     """Add or replace one profile by name. Returns the stored profile."""
     profile = clean_profile(raw)
-    with _lock:
+    with _write_lock():
         profiles = [p for p in load_profiles()
                     if p["name"].casefold() != profile["name"].casefold()]
         if len(profiles) >= MAX_PROFILES:
@@ -184,7 +188,7 @@ def save_profile(raw: dict) -> dict:
 
 
 def delete_profile(name: str) -> bool:
-    with _lock:
+    with _write_lock():
         profiles = load_profiles()
         remaining = [p for p in profiles if p["name"].casefold() != (name or "").casefold()]
         if len(remaining) == len(profiles):

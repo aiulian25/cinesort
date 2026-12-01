@@ -28,7 +28,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from app.core.config import config_file
+from app.core.config import config_file, write_private
+from app.core.jobs import STORE_LOCK_TIMEOUT, store_lock
 from app.core.matcher import normalize
 
 ALIAS_MEDIA = {"series", "movie"}
@@ -164,11 +165,19 @@ def load_aliases() -> dict:
 
 
 def _write(aliases: dict) -> None:
+    """Replace the file atomically. write_private, not a fixed `.json.tmp`:
+    every writer shared that one name, so concurrent writers renamed each
+    other's temporary file away — measured, a FileNotFoundError per collision,
+    which failed the whole match that was trying to remember a pick."""
     f = aliases_file()
     f.parent.mkdir(parents=True, exist_ok=True)
-    tmp = f.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(aliases, indent=2), encoding="utf-8")
-    tmp.replace(f)
+    write_private(f, json.dumps(aliases, indent=2))
+
+
+def _write_lock():
+    """Held across load -> change -> write, between processes as well as
+    threads: see jobs.store_lock for what losing that cost."""
+    return store_lock(aliases_file()).hold(STORE_LOCK_TIMEOUT, "remembered-match write")
 
 
 def save_alias(clean_name: str, media_type: str, year: Optional[int],
@@ -183,23 +192,25 @@ def save_alias(clean_name: str, media_type: str, year: Optional[int],
         return None
     cleaned["saved"] = datetime.now().isoformat(timespec="seconds")
 
-    aliases = load_aliases()
-    aliases.pop(key, None)          # re-insert at the end: newest last
-    aliases[key] = cleaned
-    while len(aliases) > MAX_ALIASES:
-        aliases.pop(next(iter(aliases)))
-    _write(aliases)
+    with _write_lock():
+        aliases = load_aliases()
+        aliases.pop(key, None)          # re-insert at the end: newest last
+        aliases[key] = cleaned
+        while len(aliases) > MAX_ALIASES:
+            aliases.pop(next(iter(aliases)))
+        _write(aliases)
     return cleaned
 
 
 def forget_alias(key: str) -> bool:
     """Drop one alias by its stored key — a context key, or a legacy title
     key, which may be given un-normalized. True when something was removed."""
-    aliases = load_aliases()
     candidates = [key] if is_context_key(key) else [key, alias_key(key)]
-    target = next((k for k in candidates if k in aliases), None)
-    if target is None:
-        return False
-    del aliases[target]
-    _write(aliases)
+    with _write_lock():
+        aliases = load_aliases()
+        target = next((k for k in candidates if k in aliases), None)
+        if target is None:
+            return False
+        del aliases[target]
+        _write(aliases)
     return True

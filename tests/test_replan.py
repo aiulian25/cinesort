@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from conftest import LOOPBACK_BASE_URL          # noqa: E402
+from conftest import LOOPBACK_BASE_URL, LOOPBACK_CLIENT          # noqa: E402
 from test_match_overrides import (              # noqa: E402
     episode_file, movie_file, run_match, stub_providers,  # noqa: F401
 )
@@ -34,7 +34,7 @@ MOVIE_TEMPLATE = "{n} ({y})/{n} ({y}) [{vf}]"
 
 @pytest.fixture
 def client():
-    return TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    return TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
 
 
 def replan(client, original, file, metadata, template, output_dir=None,

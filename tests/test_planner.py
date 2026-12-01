@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from conftest import LOOPBACK_BASE_URL          # noqa: E402
+from conftest import LOOPBACK_BASE_URL, LOOPBACK_CLIENT          # noqa: E402
 
 import app.main as main                          # noqa: E402
 from app.core import planner                     # noqa: E402
@@ -28,7 +28,7 @@ MOVIE = {"title": "Inception", "year": 2010, "datasource": "tmdb"}
 
 @pytest.fixture
 def client():
-    return TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    return TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
 
 
 def plan(client, rows, template="{n} ({y})", action="move", output_dir=None):

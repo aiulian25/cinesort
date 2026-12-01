@@ -364,3 +364,54 @@ def test_aired_order_does_not_pin_anything():
     result = run_match(files=[anime_file(5)], datasource=SOURCE)["results"][0]
     assert result["matched"] is True
     assert result["pinned"] is False
+
+
+# ── H-3: a season-qualified file is never read as an absolute number ──────
+
+def test_an_explicit_season_episode_is_not_looked_up_as_an_absolute_row():
+    """The map speaks only in absolute numbers and says nothing about S01E12.
+    The file states S01E12 — a number within season 1, not absolute 12 — so
+    the order has no answer for it, and the contract is to hold it. Before
+    the fix it remapped to S02E05."""
+    order = {"entries": episode_orders.validate_entries(
+        [{"from": "12", "season": 2, "episode": 5}])}
+
+    assert episode_orders.remap(order, 1, 12, None) is None
+
+
+def test_a_bare_numbered_file_still_maps_by_its_number():
+    """The case the bare-episode lookup exists for: "Show - 12" carries
+    episode 12 and no season."""
+    order = {"entries": episode_orders.validate_entries(
+        [{"from": "12", "season": 2, "episode": 5}])}
+
+    assert episode_orders.remap(order, None, 12, None) == (2, 5)
+    assert episode_orders.remap(order, None, 12, 12) == (2, 5)
+
+
+def test_a_file_that_states_its_absolute_number_still_maps_by_it():
+    """A name carrying both ("Show - S01E12 - 012") states its absolute number
+    outright, which is evidence about this file — unlike reading the season
+    episode AS one."""
+    order = {"entries": episode_orders.validate_entries(
+        [{"from": "12", "season": 2, "episode": 5}])}
+
+    assert episode_orders.remap(order, 1, 12, 12) == (2, 5)
+
+
+def test_an_unmapped_season_episode_file_is_held_in_a_real_match():
+    """End to end: the file is HELD with the order's reason instead of renamed
+    to S02E05 and pinned past the confidence gate."""
+    episode_orders.save_order(SOURCE, SHOW_ID, "Absolute only",
+                              [{"from": "12", "season": 2, "episode": 1}], activate=True)
+    # S01E12: its episode number equals the absolute row's, which is exactly
+    # the collision the old lookup fell into (S01E02 would be held either way).
+    explicit = {"path": "/media/tv/Test Show.S01E12.mkv", "filename": "Test Show.S01E12.mkv",
+                "media_type": "series", "clean_name": "Test Show", "season": 1,
+                "episode": 12, "absolute": None, "year": None}
+
+    result = run_match(files=[explicit], datasource=SOURCE,
+                       selected_show_id=SHOW_ID)["results"][0]
+
+    assert result["matched"] is False
+    assert "Absolute only" in result["reason"]

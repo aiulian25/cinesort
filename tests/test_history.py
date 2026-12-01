@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from conftest import LOOPBACK_BASE_URL          # noqa: E402
+from conftest import LOOPBACK_BASE_URL, LOOPBACK_CLIENT          # noqa: E402
 
 import app.main as main                                  # noqa: E402
 from app.core.history import HistoryEntry, RenameHistory  # noqa: E402
@@ -179,7 +179,7 @@ def test_the_endpoint_serves_parseable_csv(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "history", RenameHistory(tmp_path / "h.json"))
     main.history.add_batch([entry()])
 
-    response = TestClient(main.app, base_url=LOOPBACK_BASE_URL).get("/api/history/export.csv")
+    response = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT).get("/api/history/export.csv")
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/csv")
     assert "cinesort-history.csv" in response.headers["content-disposition"]
@@ -196,7 +196,7 @@ def test_reapply_renders_a_new_name_from_stored_metadata(on_disk):
     costs nothing."""
     on_disk()
 
-    result = TestClient(main.app, base_url=LOOPBACK_BASE_URL).post(
+    result = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT).post(
         "/api/history/reapply", json={"id": "e1", "template": "{n} ({y})"}).json()
     assert result["new_name"] == "Breaking Bad (2008).mkv"
     assert result["unchanged"] is False
@@ -205,7 +205,7 @@ def test_reapply_renders_a_new_name_from_stored_metadata(on_disk):
 def test_reapply_reports_an_unchanged_name(on_disk):
     on_disk()
 
-    result = TestClient(main.app, base_url=LOOPBACK_BASE_URL).post(
+    result = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT).post(
         "/api/history/reapply", json={"id": "e1", "template": "{n} - {s00e00} - {t}"}).json()
     assert result["unchanged"] is True
 
@@ -213,7 +213,7 @@ def test_reapply_reports_an_unchanged_name(on_disk):
 def test_reapply_on_a_pre_feature_entry_is_a_clean_409(on_disk):
     on_disk(metadata=None)
 
-    response = TestClient(main.app, base_url=LOOPBACK_BASE_URL).post(
+    response = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT).post(
         "/api/history/reapply", json={"id": "e1", "template": "{n}"})
     assert response.status_code == 409
     assert "predates" in response.json()["detail"]
@@ -221,7 +221,7 @@ def test_reapply_on_a_pre_feature_entry_is_a_clean_409(on_disk):
 
 def test_reapply_on_an_unknown_id_is_404(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "history", RenameHistory(tmp_path / "h.json"))
-    response = TestClient(main.app, base_url=LOOPBACK_BASE_URL).post(
+    response = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT).post(
         "/api/history/reapply", json={"id": "nope", "template": "{n}"})
     assert response.status_code == 404
 
@@ -507,7 +507,7 @@ def test_the_api_tells_the_ui_why_a_row_has_no_undo(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "history", store)
 
     rows = {r["id"]: r for r in
-            TestClient(main.app, base_url=LOOPBACK_BASE_URL).get("/api/history").json()["history"]}
+            TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT).get("/api/history").json()["history"]}
 
     assert rows["noop"]["noop"] is True
     assert rows["done"]["undone_at"] == "2026-11-03T10:00:00"
@@ -638,7 +638,7 @@ def recorded(tmp_path, monkeypatch):
 
 
 def reapply(payload):
-    return TestClient(main.app, base_url=LOOPBACK_BASE_URL).post(
+    return TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT).post(
         "/api/history/reapply", json=payload)
 
 
@@ -798,7 +798,7 @@ def test_the_export_says_which_naming_schema_each_row_carries(store, monkeypatch
 def test_the_history_api_serves_the_snapshot(recorded):
     recorded()
 
-    body = TestClient(main.app, base_url=LOOPBACK_BASE_URL).get("/api/history").json()
+    body = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT).get("/api/history").json()
 
     row = next(r for r in body["history"] if r["id"] == "e1")
     assert row["naming"]["bindings"]["vf"] == "1080p"

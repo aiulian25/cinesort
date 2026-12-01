@@ -17,10 +17,12 @@ Three rules, checked in this order:
 2. **A configured token must match.** The desktop app generates one per launch
    and injects it for its own window, so desktop users never see it. A server
    deployment sets CINESORT_TOKEN.
-3. **Without a token, only loopback is served.** This is both the
-   DNS-rebinding defence for a token-less localhost install and the gate that
-   makes a LAN deployment choose: set a token, or say explicitly that
-   something else (a proxy) is doing the authenticating.
+3. **Without a token, only loopback is served** — and loopback means the
+   CONNECTION came from this machine, not that the request says so. Both are
+   checked: the socket peer address (which a client cannot choose) and the
+   Host header (which a browser cannot forge, so it is the DNS-rebinding
+   defence). Deciding on Host alone let any non-browser client send
+   `Host: 127.0.0.1` from anywhere and be treated as local.
 
 What this is not: a login system. CineSort is a single-user tool, so the token
 is a capability — whoever holds it is the user — and the refusals below are
@@ -29,7 +31,9 @@ worded to tell that user how to get in, not to interrogate them.
 
 import hashlib
 import hmac
+import ipaddress
 import os
+import re
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -38,6 +42,13 @@ from urllib.parse import urlparse
 # see token_from_request.
 TOKEN_HEADER = "x-cinesort-token"
 TOKEN_QUERY = "token"
+
+# What a token reads as wherever a request line is written down.
+REDACTED = "REDACTED"
+# The parameter by name, after ? or &, so "tokens=" and "mytoken=" are left
+# alone. Case-insensitive: "Token=" does not authenticate, but it may well be
+# the secret typed with a capital, and the log is no place for that either.
+_TOKEN_IN_QUERY = re.compile(rf"([?&]{TOKEN_QUERY}=)[^&#\s\"]*", re.IGNORECASE)
 
 # Served to anyone: the app shell and its assets carry no data, and the page
 # has to load before it can authenticate anything.
@@ -51,7 +62,9 @@ LOOPBACK_ONLY_PATHS = frozenset({"/api/health"})
 LOOPBACK_NAMES = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 
 # Set by the deployment that is authenticating in front of CineSort (a reverse
-# proxy with its own auth). It disables rules 2 and 3 — never rule 1.
+# proxy with its own auth). It lifts rule 3 only — never rule 1, and never a
+# token that IS configured: with both set, the token used to be silently
+# ignored, so an operator who added one "for safety" was open regardless.
 ALLOW_UNAUTHENTICATED = "CINESORT_ALLOW_UNAUTHENTICATED"
 
 _NO_TOKEN_OFF_LOOPBACK = (
@@ -142,6 +155,28 @@ def is_loopback(host_header: str) -> bool:
     return host_name(host_header) in LOOPBACK_NAMES
 
 
+def is_loopback_peer(address: Optional[str]) -> bool:
+    """Did the connection itself come from this machine?
+
+    An IPv4 client on a dual-stack socket arrives as "::ffff:127.0.0.1", which
+    ipaddress does not call loopback on its own, so the embedded address is
+    what is judged. Anything that is not an address at all is not loopback.
+    """
+    try:
+        peer = ipaddress.ip_address((address or "").strip())
+    except ValueError:
+        return False
+    mapped = getattr(peer, "ipv4_mapped", None)
+    return (mapped or peer).is_loopback
+
+
+def is_local(client_host: Optional[str], host_header: str) -> bool:
+    """Loopback by connection AND by name. The peer address is the security
+    property; the name is what keeps a rebinding page out, because its
+    browser connects from 127.0.0.1 but sends the attacker's domain."""
+    return is_loopback_peer(client_host) and is_loopback(host_header)
+
+
 def _is_cross_site(host_header: str, origin: Optional[str],
                    sec_fetch_site: Optional[str]) -> bool:
     """Did this request come from a page that is not CineSort's own?
@@ -178,12 +213,28 @@ def token_from_request(authorization: Optional[str], token_header: Optional[str]
     return None
 
 
+def redact_token(text: str) -> str:
+    """`text` with the value of any `token` query parameter replaced.
+
+    The query carrier has to exist — the desktop shell opens the history CSV
+    in the OS browser, which cannot send a header — but the access log
+    records every request target verbatim, and the token is the whole of the
+    access control. Measured before this: `?token=SUPERSECRET123` appeared in
+    the server log as written.
+    """
+    return _TOKEN_IN_QUERY.sub(rf"\g<1>{REDACTED}", text)
+
+
 def check_request(path: str, host: str, origin: Optional[str] = None,
                   sec_fetch_site: Optional[str] = None,
                   authorization: Optional[str] = None,
                   token_header: Optional[str] = None,
-                  token_param: Optional[str] = None):
-    """None when the request may proceed, else (status_code, explanation)."""
+                  token_param: Optional[str] = None,
+                  client_host: Optional[str] = None):
+    """None when the request may proceed, else (status_code, explanation).
+
+    `client_host` is the socket peer address. Absent, nothing is local.
+    """
     if path in PUBLIC_PATHS or path.startswith(PUBLIC_PREFIXES):
         return None
 
@@ -191,10 +242,7 @@ def check_request(path: str, host: str, origin: Optional[str] = None,
         return 403, _CROSS_SITE
 
     if path in LOOPBACK_ONLY_PATHS:
-        return None if is_loopback(host) else (403, _HEALTH_OFF_LOOPBACK)
-
-    if allow_unauthenticated():
-        return None
+        return None if is_local(client_host, host) else (403, _HEALTH_OFF_LOOPBACK)
 
     required = configured_token()
     if required is not None:
@@ -205,7 +253,10 @@ def check_request(path: str, host: str, origin: Optional[str] = None,
             return None
         return 401, _BAD_TOKEN
 
-    if not is_loopback(host):
+    if allow_unauthenticated():
+        return None
+
+    if not is_local(client_host, host):
         return 403, _NO_TOKEN_OFF_LOOPBACK
 
     return None

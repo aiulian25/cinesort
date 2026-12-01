@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from conftest import LOOPBACK_BASE_URL          # noqa: E402
+from conftest import LOOPBACK_BASE_URL, LOOPBACK_CLIENT          # noqa: E402
 
 import app.main as main                          # noqa: E402
 from app.core.auth import instance_id            # noqa: E402
@@ -70,7 +70,7 @@ def test_both_halves_of_the_readiness_handshake_agree(monkeypatch):
 
 def test_the_health_endpoint_carries_the_instance_digest(monkeypatch):
     monkeypatch.setenv("CINESORT_TOKEN", "a-token-for-this-launch")
-    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
 
     payload = client.get("/api/health").json()
 
@@ -82,7 +82,7 @@ def test_the_health_endpoint_carries_the_instance_digest(monkeypatch):
 def test_the_digest_is_empty_when_no_token_is_configured(monkeypatch):
     """A server deployment without a token still answers the container probe."""
     monkeypatch.delenv("CINESORT_TOKEN", raising=False)
-    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
 
     assert client.get("/api/health").json() == {"status": "ok", "instance": ""}
 

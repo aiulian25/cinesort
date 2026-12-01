@@ -92,11 +92,29 @@ def test_enabled_rejects_an_out_of_scope_destination(library, monkeypatch):
 
 
 def test_batch_scan_refuses_loudly_rather_than_dropping_paths(library, monkeypatch):
-    """Silently discarding half a multi-folder selection reads as data loss."""
+    """Silently discarding half a multi-folder selection reads as data loss.
+
+    Checked after admission and off the event loop since H-1, so this is
+    where the refusal now happens — and the endpoint still answers with it.
+    """
     enable(monkeypatch)
     inside, outside = library
-    with pytest.raises(Exception):
-        main.BatchScanRequest(paths=[str(inside), str(outside)])
+    with pytest.raises(ValueError):
+        main._validated_scan_paths([str(inside), str(outside)])
+
+
+def test_the_batch_scan_endpoint_says_why_it_refused(library, monkeypatch):
+    from fastapi.testclient import TestClient
+    from conftest import LOOPBACK_BASE_URL, LOOPBACK_CLIENT
+
+    enable(monkeypatch)
+    inside, outside = library
+    response = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT).post(
+        "/api/scan-batch", json={"paths": [str(inside), str(outside)]})
+
+    assert response.status_code == 422
+    # A sentence, not FastAPI's list of {loc, msg}: the UI shows it as is.
+    assert "restricted to the configured roots" in response.json()["detail"]
 
 
 def test_refusal_names_the_flag_and_the_roots(library, monkeypatch):
@@ -372,7 +390,7 @@ def test_the_api_answers_403_wherever_the_refusal_happens(library, tmp_path, mon
     """A plan refused inside the worker is the same refusal as one caught in
     the request model, so it gets the same status rather than a 422."""
     from fastapi.testclient import TestClient
-    from conftest import LOOPBACK_BASE_URL
+    from conftest import LOOPBACK_BASE_URL, LOOPBACK_CLIENT
     from app.core.history import RenameHistory
 
     inside, outside = library
@@ -381,7 +399,7 @@ def test_the_api_answers_403_wherever_the_refusal_happens(library, tmp_path, mon
     main.jobs.resume_admission()
     enable(monkeypatch)
 
-    response = TestClient(main.app, base_url=LOOPBACK_BASE_URL).post("/api/rename", json={
+    response = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT).post("/api/rename", json={
         "operations": [{"original": str(inside / "movie.mkv"),
                         "new_path": str(inside / "escape" / "movie.mkv")}],
         "action": "move"})
@@ -526,3 +544,129 @@ def test_discovered_roots_come_back_in_a_stable_order(monkeypatch, tmp_path):
     monkeypatch.delenv(scope.BROWSE_ROOTS_VAR, raising=False)
 
     assert [root.name for root in scope.browse_roots()] == ["alpha", "mike", "zulu"]
+
+
+# ── M-2: the source check the CLI and the watch loop depend on ───────────
+
+@pytest.mark.parametrize("action", ["COPY", "MOVE", "HARDLINK", "SYMLINK", "REFLINK"])
+def test_the_renamer_refuses_a_source_outside_the_roots(library, monkeypatch, action):
+    """The CLI and the watch loop call execute_rename directly — no request
+    model in front — so this check in the renamer is their ONLY protection
+    against pulling a file from outside the roots into the library. Deleting
+    it left all 1413 tests passing (mutation testing, 2026-12-01) while a COPY
+    then succeeded. Every action that reads a source is covered."""
+    from app.core.renamer import RenameAction, execute_rename
+
+    enable(monkeypatch)
+    inside, outside = library
+    destination = inside / "pulled-in.mkv"
+
+    result = execute_rename(outside / "secret.mkv", destination, RenameAction[action])
+
+    assert result.success is False
+    assert "restricted to the configured roots" in (result.error or "")
+    assert not destination.exists() and not destination.is_symlink()
+    assert (outside / "secret.mkv").exists()      # a MOVE took nothing either
+
+
+def test_the_renamer_still_allows_a_source_inside_the_roots(library, monkeypatch):
+    """The guard for the guard: the same call with an in-root source works,
+    so the refusal above is about the source, not the call."""
+    from app.core.renamer import RenameAction, execute_rename
+
+    enable(monkeypatch)
+    inside, _ = library
+
+    result = execute_rename(inside / "movie.mkv", inside / "copy.mkv", RenameAction.COPY)
+
+    assert result.success is True
+    assert (inside / "copy.mkv").exists()
+
+
+# ── L-1: the folder that is checked is the folder that is written ────────
+
+def _swap_after(monkeypatch, trigger, link, new_target):
+    """Run the real scope check, then re-point `link` the moment the check
+    for `trigger` has passed — the race L-1 is about, made deterministic."""
+    from app.core import renamer as renamer_module
+
+    real_require = renamer_module.require
+
+    def racing_require(path, action):
+        result = real_require(path, action)
+        if Path(path) == trigger:
+            link.unlink()
+            link.symlink_to(new_target)
+        return result
+
+    monkeypatch.setattr(renamer_module, "require", racing_require)
+
+
+@pytest.fixture
+def in_root_link(library):
+    """inside/shows -> inside/real-shows: a legitimate link inside the roots."""
+    inside, outside = library
+    real = inside / "real-shows"
+    real.mkdir()
+    link = inside / "shows"
+    link.symlink_to(real)
+    return inside, outside, real, link
+
+
+def test_a_link_swapped_after_the_check_does_not_redirect_the_write(in_root_link, monkeypatch):
+    """The check used to validate the resolved destination and then mkdir
+    and write through the UNRESOLVED path, so re-pointing a link in it after
+    the check sent the bytes outside the roots."""
+    from app.core.renamer import RenameAction, execute_rename
+
+    enable(monkeypatch)
+    inside, outside, real, link = in_root_link
+    destination = link / "ep.mkv"
+    _swap_after(monkeypatch, destination.parent, link, outside)
+
+    result = execute_rename(inside / "movie.mkv", destination, RenameAction.COPY)
+
+    assert result.success is True
+    assert (real / "ep.mkv").exists()               # the folder that was judged
+    assert not (outside / "ep.mkv").exists()        # not where the swap pointed
+
+
+def test_a_link_swapped_before_the_folder_check_is_refused(in_root_link, monkeypatch):
+    """A swap earlier, between the destination check and the folder check,
+    is caught by the folder check itself."""
+    from app.core.renamer import RenameAction, execute_rename
+
+    enable(monkeypatch)
+    inside, outside, _, link = in_root_link
+    destination = link / "ep.mkv"
+    _swap_after(monkeypatch, destination, link, outside)
+
+    result = execute_rename(inside / "movie.mkv", destination, RenameAction.COPY)
+
+    assert result.success is False
+    assert not (outside / "ep.mkv").exists()
+
+
+def test_a_link_planted_while_folders_are_created_is_refused(library, monkeypatch):
+    """mkdir(parents=True) follows a component that appeared as a link after
+    the check; re-resolving the created folder notices."""
+    from app.core import renamer as renamer_module
+    from app.core.renamer import RenameAction, execute_rename
+
+    inside, outside = library
+    destination = inside / "new" / "sub" / "ep.mkv"
+    real_require = renamer_module.require
+
+    def plant_link(path, action):
+        result = real_require(path, action)
+        if Path(path) == destination.parent:
+            (inside / "new").symlink_to(outside)
+        return result
+
+    monkeypatch.setattr(renamer_module, "require", plant_link)
+
+    result = execute_rename(inside / "movie.mkv", destination, RenameAction.COPY)
+
+    assert result.success is False
+    assert "changed while it was being created" in result.error
+    assert not (outside / "sub" / "ep.mkv").exists()

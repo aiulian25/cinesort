@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from conftest import LOOPBACK_BASE_URL          # noqa: E402
+from conftest import LOOPBACK_BASE_URL, LOOPBACK_CLIENT          # noqa: E402
 
 import app.main as main                          # noqa: E402
 from app.core.history import HistoryEntry, RenameHistory   # noqa: E402
@@ -197,7 +197,7 @@ def test_shutdown_awaits_the_watch_task(monkeypatch):
 # ── the HTTP boundary ────────────────────────────────────────────────────
 
 def test_a_second_scan_request_is_told_the_instance_is_busy(idle_instance):
-    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
 
     with idle_instance.claimed("match", main.match_progress):
         response = client.post("/api/scan", json={"path": "/tmp"})
@@ -207,7 +207,7 @@ def test_a_second_scan_request_is_told_the_instance_is_busy(idle_instance):
 
 
 def test_a_rename_request_is_refused_while_another_job_runs(idle_instance, tmp_path):
-    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
     source = tmp_path / "Movie.2010.mkv"
     source.write_bytes(b"data")
 
@@ -224,7 +224,7 @@ def test_a_rename_request_is_refused_while_another_job_runs(idle_instance, tmp_p
 def test_progress_endpoints_still_answer_the_old_shape(idle_instance):
     """Clients written before job ids poll these three. They keep every field
     they had and gain job_id."""
-    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
 
     for path, expected in (("/api/scan-progress", "seen"),
                            ("/api/match-progress", "group"),
@@ -240,7 +240,7 @@ def test_a_rename_reports_the_job_it_ran_as(idle_instance, tmp_path, monkeypatch
     monkeypatch.setattr(main, "history", RenameHistory(tmp_path / "history.json"))
     source = tmp_path / "Movie.2010.mkv"
     source.write_bytes(b"data")
-    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
 
     body = client.post("/api/rename", json={
         "operations": [{"original": str(source),

@@ -377,7 +377,7 @@ def test_a_cjk_name_with_a_separator_fits_one_component():
 
 from fastapi.testclient import TestClient      # noqa: E402
 
-from conftest import LOOPBACK_BASE_URL          # noqa: E402
+from conftest import LOOPBACK_BASE_URL, LOOPBACK_CLIENT          # noqa: E402
 
 import app.main as main                         # noqa: E402
 
@@ -388,7 +388,7 @@ def named(tmp_path):
     source = tmp_path / "in" / "ugly.release.name.mkv"
     source.parent.mkdir()
     source.write_bytes(b"\0")
-    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
 
     def ask(stem, **extra):
         return client.post("/api/name", json={"original": str(source),
@@ -464,7 +464,7 @@ def test_a_file_outside_the_allowed_roots_is_refused(named, monkeypatch):
 
 
 def test_the_live_preview_says_when_a_template_names_nothing():
-    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
 
     empty = client.post("/api/preview-template",
                         json={"template": "{episode}", "sample": {}}).json()

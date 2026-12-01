@@ -70,6 +70,7 @@ new suite that is not documented here fails the suite.
 | `test_checksums.py` | FEAT-007 byte-identical duplicates — same size not meaning identical, files differing only at the end, a cancel that changes nothing, and no automatic deletion |
 | `test_history.py` | F13 the log recording what was done but not why; reapply inputs and undo identity |
 | `test_journal.py` | FIX-003 whole-batch validation and the durable operation journal |
+| `test_store_concurrency.py` | H-2 — the settings stores (prefs, profiles, remembered matches, episode orders) keep every write when real PROCESSES race, and failing to remember a pick never fails a match |
 | `test_jobs.py` | FIX-007 admission, ownership and cross-process locking |
 | `test_cancel.py` | F11 cancelling a running scan or match |
 | `test_sidecar.py` | F7 Kodi/Jellyfin sidecars — posters, overwrite rules, scoping |

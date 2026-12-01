@@ -5,10 +5,10 @@ services:
     ports:
       # Loopback by default: this API can browse and move files in the mounts
       # below, so it is not published to the network until you say so.
-      # To reach CineSort from another machine, set CINESORT_TOKEN below and
-      # change this to "8888:8888" (or "192.168.1.5:8888:8888" for one
-      # interface). Without a token CineSort refuses to act on anything that
-      # arrives from outside this machine.
+      # To reach CineSort from another machine, change this to "8888:8888"
+      # (or "192.168.1.5:8888:8888" for one interface) and open it with the
+      # access token — generated on first start and printed in the log, or
+      # your own CINESORT_TOKEN below.
       - "127.0.0.1:8888:8888"
     environment:
       # User/Group IDs for file permissions (match your host user).
@@ -36,11 +36,12 @@ services:
       # Required for TV + movie metadata. Without it the TMDb source is disabled.
       # - TMDB_API_KEY=your_tmdb_api_key_here
 
-      # REQUIRED to reach CineSort from another machine: a secret of your
-      # choosing. Every API request must carry it, so open the app at
-      # http://<host>:8888/#token=<the same secret> (the fragment is never
-      # sent to the server, so it stays out of the access log). Generate one
-      # with: openssl rand -hex 32
+      # The access token every API request must carry. Leave it unset and one
+      # is generated on first start, kept in /data/config/token, and printed
+      # in the log as an address to open once. Set it to use a secret of your
+      # own choosing instead (generate one with: openssl rand -hex 32), then
+      # open http://<host>:8888/#token=<the same secret> — the fragment is
+      # never sent to the server, so it stays out of the access log.
       # - CINESORT_TOKEN=paste_a_long_random_secret_here
 
       # Alternative to the token, for an instance that already sits behind a

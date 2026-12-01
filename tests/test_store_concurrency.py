@@ -1,0 +1,102 @@
+"""The settings stores keep every write when PROCESSES race — H-2.
+
+Every store here is load -> change -> replace. A single-process suite cannot
+see what happens when two of those interleave, and the server, the CLI and a
+second container sharing /data are separate processes. Measured before the
+fix, three processes saving five entries each kept 11-15 of 15 profiles, 9-13
+episode orders and 6-15 remembered matches, and prefs lost up to five
+revisions; remembered matches also threw FileNotFoundError, because every
+writer shared one temporary filename.
+
+These run real processes against a disposable data directory.
+"""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import app.main as main                              # noqa: E402
+from app.core import aliases, episode_orders, prefs, profiles   # noqa: E402
+from app.core.jobs import Busy                       # noqa: E402
+
+REPO = Path(__file__).resolve().parent.parent
+WORKERS = 4
+WRITES_PER_WORKER = 4
+
+# One write per call, numbered so every entry is distinct. Each store's own
+# retention cap (20 profiles, 500 aliases...) is far above WORKERS * WRITES.
+WRITERS = {
+    "aliases": ("aliases.save_alias(f'Show {i}', 'series', None, "
+                "{'media': 'series', 'datasource': 'tmdb', 'id': i, 'name': f'S{i}'})"),
+    "orders": ("episode_orders.save_order('tmdb', str(i), 'order', "
+               "[{'from': '1', 'season': 1, 'episode': 1}])"),
+    "profiles": "profiles.save_profile({'name': f'p{i}', 'template': '{n}', 'action': 'move'})",
+    "prefs": "prefs.save_prefs({'template': f't{i}'})",
+}
+
+
+def _race(store: str, data_dir: Path) -> list[str]:
+    """Start WORKERS processes writing at once; return what they printed."""
+    script = (
+        "import sys\n"
+        "from app.core import aliases, episode_orders, prefs, profiles\n"
+        f"first = int(sys.argv[1]) * {WRITES_PER_WORKER}\n"
+        f"for i in range(first, first + {WRITES_PER_WORKER}):\n"
+        f"    {WRITERS[store]}\n"
+    )
+    environment = {**os.environ, "CINESORT_DATA_DIR": str(data_dir), "PYTHONPATH": str(REPO)}
+    running = [subprocess.Popen([sys.executable, "-c", script, str(worker)],
+                                cwd=REPO, env=environment,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+               for worker in range(WORKERS)]
+    return [process.communicate(timeout=120)[0] for process in running]
+
+
+@pytest.fixture
+def data_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("CINESORT_DATA_DIR", str(tmp_path))
+    return tmp_path
+
+
+EXPECTED = WORKERS * WRITES_PER_WORKER
+
+
+@pytest.mark.parametrize("store, count", [
+    ("aliases", lambda: len(aliases.load_aliases())),
+    ("orders", lambda: len(episode_orders.load())),
+    ("profiles", lambda: len(profiles.load_profiles())),
+])
+def test_no_write_is_lost_between_processes(data_dir, store, count):
+    output = _race(store, data_dir)
+
+    assert all(not text.strip() for text in output), output
+    assert count() == EXPECTED
+
+
+def test_no_preferences_revision_is_lost_between_processes(data_dir):
+    """Each save bumps the revision by one, which is what the stale-edit
+    check compares against: a lost increment is a skipped check."""
+    output = _race("prefs", data_dir)
+
+    assert all(not text.strip() for text in output), output
+    assert prefs.load_prefs()["revision"] == prefs.INITIAL_REVISION + EXPECTED
+
+
+@pytest.mark.parametrize("failure", [FileNotFoundError("tmp renamed away"),
+                                     Busy("another process holds the store")])
+def test_failing_to_remember_a_pick_never_fails_the_match(monkeypatch, failure):
+    """save_alias documents that not remembering is a missed convenience, but
+    the match called it bare: a raise there was a 500 for every file in the
+    request."""
+    def refuse(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(main, "save_alias", refuse)
+
+    main._remember_pick("Show", "series", None,
+                        {"media": "series", "datasource": "tmdb", "id": 1, "name": "Show"})

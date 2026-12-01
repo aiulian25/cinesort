@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from conftest import LOOPBACK_BASE_URL                      # noqa: E402
+from conftest import LOOPBACK_BASE_URL, LOOPBACK_CLIENT                      # noqa: E402
 
 import app.main as main                                     # noqa: E402
 from app.core import capacity                               # noqa: E402
@@ -246,7 +246,7 @@ def test_a_row_with_no_destination_is_not_forecast(library):
 
 @pytest.fixture
 def client():
-    return TestClient(main.app, base_url=LOOPBACK_BASE_URL)
+    return TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
 
 
 def test_the_plan_carries_the_forecast(client, library):

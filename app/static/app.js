@@ -561,20 +561,31 @@ async function api(url, opts = {}) {
     });
     if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        const detail = body.detail;
-        // A structured refusal (per-field validation) carries an object, which
-        // read as "[object Object]" when flattened into a message. Keep the
-        // readable sentence AND the structure, so a caller that can place the
-        // errors on its fields does, and everything else still shows words.
-        const text = typeof detail === "string" ? detail
-            : detail && detail.errors
-                ? Object.entries(detail.errors).map(([, why]) => why).join("; ")
-                : body.message || res.statusText;
-        const error = new Error(text);
-        error.detail = detail;
+        // Keep the readable sentence AND the structure, so a caller that can
+        // place the errors on its fields does, and everything else still
+        // shows words.
+        const error = new Error(errorText(body, res.statusText));
+        error.detail = body.detail;
         throw error;
     }
     return res.json();
+}
+
+/* A refusal as words, whichever of the three shapes the server sent. A
+   per-field refusal carries an object, and FastAPI's own validation carries a
+   LIST of {msg}; both used to read as "[object Object]" or a bare
+   "Unprocessable Entity", including every batch-size limit. */
+function errorText(body, statusText) {
+    const detail = body.detail;
+    if (typeof detail === "string") return detail;
+    if (Array.isArray(detail)) {
+        const messages = detail.map(item => item && item.msg).filter(Boolean);
+        if (messages.length) return messages.join("; ");
+    }
+    if (detail && detail.errors) {
+        return Object.entries(detail.errors).map(([, why]) => why).join("; ");
+    }
+    return body.message || statusText;
 }
 
 /* ─── Drag & Drop (whole window) ──────────────────────────── */

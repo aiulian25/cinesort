@@ -19,11 +19,11 @@ every one of them is bounded — an unbounded "template" is a disk-filler.
 """
 
 import json
-import threading
 from pathlib import Path
 from typing import Optional
 
 from app.core.config import config_file, write_private
+from app.core.jobs import STORE_LOCK_TIMEOUT, store_lock
 
 # Matches CUSTOM_PRESETS_MAX in app/static/app.js — the UI refuses a 13th, and
 # so does this, so a hand-edited file cannot smuggle more in.
@@ -45,11 +45,12 @@ MAX_ACTION = 32
 # silently deleted the other's.
 INITIAL_REVISION = 1
 
-# One process, one file: the refusal above only means something if the
-# read-compare-write between two savers cannot interleave. The window is
-# microseconds, and a lock is cheaper than reasoning about which caller is on
-# the event loop and which is on a watch thread.
-_save_lock = threading.Lock()
+# The refusal above only means something if the read-compare-write between
+# two savers cannot interleave — and the savers are not all in one process:
+# the CLI and a second container sharing /data are others. A threading.Lock
+# held this together within the server only; measured with three processes
+# saving five times each, up to five revisions were lost, which is also five
+# stale-edit checks that never happened. See jobs.store_lock.
 
 
 class PrefsConflict(Exception):
@@ -164,7 +165,7 @@ def save_prefs(raw: dict) -> dict:
         raise ValueError(f"At most {MAX_CUSTOM_PRESETS} custom presets are supported")
 
     quoted = raw.get("revision")
-    with _save_lock:
+    with store_lock(prefs_file()).hold(STORE_LOCK_TIMEOUT, "preferences write"):
         stored = load_prefs()
         current = stored.get("revision", INITIAL_REVISION)
         if isinstance(quoted, int) and quoted != current:

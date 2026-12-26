@@ -12,6 +12,22 @@ let matchResults = [];   // raw from /api/match
 let selectedSet = new Set(); // indices in scannedFiles that are checked
 let activeJob = null;         // owned from first await through cleanup, even after Start over
 let sessionGen = 0;
+// Windowed rendering of large reviews (see "Only the rows in view are on the
+// page"). Up here because restoring the theme at startup already asks whether
+// the review is windowed.
+const WINDOW_THRESHOLD = 200;        // rows; up to this every row is mounted
+const WINDOW_BUFFER_ROWS = 16;       // mounted beyond each edge of what is visible
+const FALLBACK_ROW_HEIGHT = 34;      // px, until a row has been measured
+const FALLBACK_VIEWPORT_ROWS = 30;   // when the pane has no height to report
+const SPACER_CLASS = "row-spacer";
+// The height of a row, measured from one that is mounted, and measured again
+// after anything that can change it: a resize or zoom, a theme, a font arriving.
+let measuredRowHeight = null;
+// Why the last plan request failed, or null once one has succeeded. While it
+// is set Rename is unavailable: the match no longer carries a conflict list
+// of its own, so a plan is the only check there is. Declared here because
+// updateFooter reads it from the first render on.
+let planFailure = null;
 
 function beginJob(kind) {
     if (activeJob) return null;   // protects every activation route, not just disabled buttons
@@ -60,10 +76,13 @@ function mergeMatches(results, snapshots, explicit, settings) {
         }
         matchResults[i] = result;
         applied.add(result.original);
+        // A choice made for the file that used to be at this path: the
+        // server did not use it, and it is not kept to be sent again.
+        if (result.correction_outdated) delete scannedFiles[i].correction;
         // Selection changes made while waiting are decisions too.
         if (before.selected !== selectedSet.has(i)) continue;
         if (explicit && result.matched) selectedSet.add(i);
-        else applyConfidenceGate([i]);
+        applyConfidenceGate([i]);
     }
     return applied;
 }
@@ -115,10 +134,60 @@ function adoptToken() {
 }
 
 function apiToken() {
-    try { return localStorage.getItem(TOKEN_KEY) || ""; } catch { return ""; }
+    try {
+        return sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY) || "";
+    } catch { return ""; }
+}
+
+/* `keep` chooses how long the device stays signed in: localStorage outlives
+   the browser, sessionStorage ends with the tab. Never both, so signing out
+   of one cannot leave the other behind. */
+function storeToken(token, keep) {
+    try {
+        sessionStorage.removeItem(TOKEN_KEY);
+        localStorage.removeItem(TOKEN_KEY);
+        if (token) (keep ? localStorage : sessionStorage).setItem(TOKEN_KEY, token);
+    } catch { /* private mode */ }
+}
+
+function tokenIsKept() {
+    try { return !!localStorage.getItem(TOKEN_KEY); } catch { return false; }
 }
 
 adoptToken();
+
+/* ─── Sign-in ──────────────────────────────────────────────────
+   A server reached from another machine answers 401 with sign_in until the
+   page holds its session token (app/core/login.py). The screen covers the
+   app; a successful sign-in reloads, so the app starts once, signed in,
+   rather than recovering from every request that was refused meanwhile. */
+function showSignIn() {
+    const screen = document.getElementById("login-screen");
+    if (!screen.classList.contains("hidden")) return;
+    screen.classList.remove("hidden");
+    document.querySelector(".app").inert = true;
+    document.getElementById("login-password").focus();
+}
+
+document.getElementById("login-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    const field = document.getElementById("login-password");
+    const button = document.getElementById("login-submit");
+    const message = document.getElementById("login-error");
+    button.disabled = true;
+    message.textContent = "";
+    try {
+        const answer = await api("/api/login", {
+            method: "POST", body: JSON.stringify({ password: field.value }),
+        });
+        storeToken(answer.token, document.getElementById("login-keep").checked);
+        location.reload();
+    } catch (error) {
+        message.textContent = error.message;
+        button.disabled = false;
+        field.select();
+    }
+});
 
 // Desktop presentation: the OS window frames the app, so sections go
 // edge-to-edge (see style.css "Desktop edge-to-edge"). Browser/Docker
@@ -137,19 +206,73 @@ let focusedIdx = null;   // keyboard-focused row (DEL/arrow navigation)
 let LOW_CONFIDENCE = 0.4;
 let REVIEW_CONFIDENCE = 0.6;
 
-/* Deselect weak auto-matches so a low-confidence guess can't be renamed by
-   default. Manual names and confident matches keep their selection. */
+/* ─── Suggestions and decisions ────────────────────────────────
+   The server says whether a match may be renamed without a person
+   (`decision`, with `reason_codes` — app/core/decision.py). A checked box
+   selects a FILE, for matching as much as for renaming; whether its match
+   may be renamed is a separate question, answered here:
+
+     * a hand-typed name or a record picked by id is the user's own decision;
+     * a confirmed match needs nothing more;
+     * a suggestion held only for the reasons below becomes renameable when
+       the user ticks that row (`approved`) — never through bulk selection;
+     * a suggestion held for any other reason is a contradiction, and stays
+       out of every rename until it is corrected by a pick or a typed name. */
+const DECISION_CONFIRMED = "confirmed";
+const DECISION_REVIEW = "review";
+// A track conflict is approvable because the conflict has been SHOWN: the
+// Choose-release dialog lists it, and ticking the row is the answer.
+const APPROVABLE_REASONS = new Set(["below_floor", "needs_review", "imported_plan", "id_unresolved",
+                                    "track_conflict", "track_claimed_twice"]);
+const REVIEW_REASON_WORDS = {
+    below_floor: "confidence is below the review threshold",
+    needs_review: "the file could not be placed on the release for certain",
+    track_conflict: "the file's own tags say it is a different track",
+    track_claimed_twice: "another file was placed on the same track",
+    imported_plan: "proposed by an imported plan",
+    competing_candidates: "several records fit",
+    year_conflict: "the year in the filename is a different release",
+    title_position_conflict: "its episode title belongs to a different episode",
+    id_conflict: "the id in the name is contradicted",
+    id_unresolved: "the id in the name could not be looked up, so this is the title search's answer",
+    companion_held: "its video is held",
+};
+
+function isUsersOwnDecision(m) { return !!(m.manual || m.pinned); }
+
+/* A payload from before decisions existed is judged by its score alone. */
+function decisionOf(m) {
+    if (m.decision) return m.decision;
+    return m.score >= REVIEW_CONFIDENCE ? DECISION_CONFIRMED : DECISION_REVIEW;
+}
+
+function needsReview(m) {
+    if (!m || !m.matched || isUsersOwnDecision(m)) return false;
+    // The score check as well: a profile can raise the floor above the one
+    // the server decided with.
+    return decisionOf(m) !== DECISION_CONFIRMED || m.score < REVIEW_CONFIDENCE;
+}
+
+function needsCorrection(m) {
+    return needsReview(m) && (m.reason_codes || []).some(code => !APPROVABLE_REASONS.has(code));
+}
+
+function mayRename(m) {
+    if (!m || !m.matched) return false;
+    if (!needsReview(m)) return true;
+    return !!m.approved && !needsCorrection(m);
+}
+
+function reviewReasons(m) {
+    return (m.reason_codes || []).map(code => REVIEW_REASON_WORDS[code] || code.replaceAll("_", " "));
+}
+
+/* Leave every suggestion unchecked. Confirmed matches, hand-typed names,
+   picks by id and rows the user has approved keep their selection. */
 function applyConfidenceGate(indices = matchResults.map((_, i) => i)) {
     for (const i of indices) {
         const m = matchResults[i];
-        // `pinned` = the user chose this record by id (movie/show
-        // disambiguation or Search metadata). Its score stays honest and can
-        // be low — name similarity against a deliberately-picked title often
-        // is — but the SELECTION reflects a decision, not a guess, so the
-        // gate must not silently undo it. Same standing as a manual name.
-        if (m && m.matched && !m.manual && !m.pinned && m.score < LOW_CONFIDENCE) {
-            selectedSet.delete(i);
-        }
+        if (m && m.matched && !mayRename(m)) selectedSet.delete(i);
     }
 }
 
@@ -234,11 +357,16 @@ function updateFooter() {
     for (let i = 0; i < scannedFiles.length; i++) {
         const m = matchResults[i];
         if (m && m.matched) {
-            if (selectedSet.has(i)) ready++;
-            if (!m.manual && !m.pinned && m.score < REVIEW_CONFIDENCE) review++;
+            if (selectedSet.has(i) && mayRename(m)) ready++;
+            if (needsReview(m)) review++;
         }
     }
-    btnRename.disabled = !!activeJob || ready === 0;
+    // A plan that could not be made means nobody has checked where these
+    // files would land. Rename waits for one that succeeds.
+    btnRename.disabled = !!activeJob || ready === 0 || !!planFailure;
+    btnRename.title = planFailure
+        ? `The plan could not be checked (${planFailure}) — Rename is available again once it can.`
+        : "";
     btnScan.disabled = !!activeJob;
     btnBrowse.disabled = !!activeJob;
     btnMatch.disabled = !!activeJob || scannedFiles.length === 0;
@@ -253,7 +381,7 @@ function updateFooter() {
         btnReview.textContent = `Review ${review} match${review === 1 ? "" : "es"}`;
     }
     if (statHigh && statReview) {
-        const high = matchResults.filter(r => r && r.matched && (r.manual || r.pinned || r.score >= REVIEW_CONFIDENCE)).length;
+        const high = matchResults.filter(r => r && r.matched && !needsReview(r)).length;
         statHigh.classList.toggle("hidden", high === 0);
         statHigh.textContent = `${high} high`;
         statReview.classList.toggle("hidden", review === 0);
@@ -276,6 +404,9 @@ function updateFooter() {
 function startOver() {
     sessionGen++;
     clearTimeout(_planTimer);
+    clearTimeout(_planRetryTimer);
+    planFailure = null;
+    planRetries = 0;
     pendingSelections = [];
     delete window._pendingMatchFiles;
     delete window._pendingSelectionGroup;
@@ -316,9 +447,9 @@ $id("btn-home")?.addEventListener("click", startOver);
 btnReview?.addEventListener("click", () => {
     for (let i = 0; i < matchResults.length; i++) {
         const m = matchResults[i];
-        if (m && m.matched && !m.manual && !m.pinned && m.score < REVIEW_CONFIDENCE) {
+        if (needsReview(m)) {
+            revealRow(i, "center");
             focusRow(i);
-            rightList.querySelector(`.row-item[data-idx="${i}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" });
             break;
         }
     }
@@ -561,6 +692,7 @@ async function api(url, opts = {}) {
     });
     if (!res.ok) {
         const body = await res.json().catch(() => ({}));
+        if (body.sign_in) showSignIn();
         // Keep the readable sentence AND the structure, so a caller that can
         // place the errors on its fields does, and everything else still
         // shows words.
@@ -789,9 +921,19 @@ function showNextSelection() {
 }
 
 /* Same grouping the server uses: title, detected type and year. */
+/* The id a file names, as one comparable word. Files that carry different
+   ids are different records however alike their titles are — the matcher
+   groups them apart (app/main.py _group_key), and so must a pick. */
+function providerIdTag(file) {
+    const ids = file.provider_ids || {};
+    if (ids.tmdb !== undefined && ids.tmdb !== null) return `tmdb:${ids.tmdb}`;
+    return ids.imdb ? `imdb:${ids.imdb}` : "";
+}
+
 function sameMatchGroup(a, b) {
     return a.clean_name === b.clean_name && a.media_type === b.media_type
-        && (a.year ?? null) === (b.year ?? null);
+        && (a.year ?? null) === (b.year ?? null)
+        && providerIdTag(a) === providerIdTag(b);
 }
 
 /* The Technical section of View metadata. Only appears once a file has
@@ -895,7 +1037,7 @@ async function showMediaProbe(files) {
     } catch (err) {
         modalBody.innerHTML = `<p style="color:var(--txt2);font-size:12px;line-height:1.6">${esc(err.message)}</p>
             <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
-                <button class="glass-btn btn-scan" onclick="R.closeModal()">Close</button>
+                <button class="glass-btn btn-scan" data-on-click="closeModal">Close</button>
             </div>`;
         return;
     }
@@ -919,7 +1061,7 @@ async function showMediaProbe(files) {
     }
     html += (data.results || []).map(probeRowHtml).join("");
     html += `<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
-        <button class="glass-btn btn-scan" onclick="R.closeModal()">Close</button>
+        <button class="glass-btn btn-scan" data-on-click="closeModal">Close</button>
     </div>`;
     modalBody.innerHTML = html;
 }
@@ -1250,6 +1392,8 @@ async function showComparison(picked, isMovie, source, choose, back) {
     $id("cmp-back")?.focus();
 }
 
+const PROVIDER_NAMES = { tmdb: "TMDb", omdb: "OMDb (IMDb)", tvmaze: "TVmaze" };
+
 function showSelectionDialog(groupName, candidates, filesToMatch, media, total) {
     const isMovie = media === "movie";
     modalTitle.textContent = "Select best match for \"" + groupName + "\"";
@@ -1272,6 +1416,21 @@ function showSelectionDialog(groupName, candidates, filesToMatch, media, total) 
             ? `<img src="${esc(posterUrl)}" style="width:40px;height:60px;object-fit:cover;border-radius:4px;">`
             : `<div style="width:40px;height:60px;background:var(--glass-hover);border-radius:4px;"></div>`;
         const overview = c.overview ? `<div style="font-size:10px;color:var(--txt3);margin-top:4px;line-height:1.4">${esc(c.overview)}</div>` : "";
+        // Which record this is. Two films can share a title AND a year, and
+        // then the provider and its id are all that tells the cards apart.
+        const identity = c.datasource
+            ? `<div class="candidate-identity">${esc(PROVIDER_NAMES[c.datasource] || c.datasource)} · ${esc(String(c.id))}</div>`
+            : "";
+        // How well this candidate fits the name, as the server ranked it. The
+        // list arrives best first; the figure says how far apart they are.
+        const fit = typeof c.closeness === "number"
+            ? `<span class="tag candidate-fit">${Math.round(c.closeness * 100)}% fit</span>`
+            : "";
+        // What the files' own episode titles say about this candidate, when
+        // the server compared them.
+        const titles = typeof c.title_agreements === "number"
+            ? `<span class="tag candidate-titles">${esc(episodeTitleNote(c))}</span>`
+            : "";
         // Status/genre chips — what actually distinguishes same-named
         // reboots (TVmaze supplies them; TMDb candidates send empty fields).
         const chipParts = [c.status, ...(Array.isArray(c.genres) ? c.genres : [])].filter(Boolean);
@@ -1297,7 +1456,8 @@ function showSelectionDialog(groupName, candidates, filesToMatch, media, total) 
         html += `<div class="candidate-item" data-name="${esc(c.name)}">
             ${poster}
             <div style="flex:1;min-width:0;">
-                <div style="font-weight:500;font-size:12px;color:var(--txt)">${esc(c.name)}${year}${rating}</div>
+                <div style="font-weight:500;font-size:12px;color:var(--txt)">${esc(c.name)}${year}${rating} ${fit} ${titles}</div>
+                ${identity}
                 ${chips}
                 ${overview}
             </div>
@@ -1310,7 +1470,7 @@ function showSelectionDialog(groupName, candidates, filesToMatch, media, total) 
     html += `<div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);display:flex;gap:8px;align-items:center">
         <button class="glass-btn" id="cmp-run" disabled title="Tick two candidates above">Compare selected</button>
         <span id="cmp-hint" style="font-size:11px;color:var(--txt3);flex:1">Tick two to see what differs.</span>
-        <button class="glass-btn" onclick="R.skipSelection()">${pendingSelections.length ? "Skip this title" : "Cancel"}</button>
+        <button class="glass-btn" data-on-click="skipSelection">${pendingSelections.length ? "Skip this title" : "Cancel"}</button>
     </div>`;
 
     modalBody.innerHTML = html;
@@ -1462,6 +1622,36 @@ function _findIdxByOriginal(origPath) {
 let planConflicts = [];
 let planTemplate = null;          // the template the shown paths were rendered with
 let _planTimer = null;
+// What a plan decides about a row.
+const PLANNED_FIELDS = ["original", "new_path", "new_name", "preview"];
+let _planRetryTimer = null;
+let planRetries = 0;
+const PLAN_RETRY_MS = 4000;
+const PLAN_RETRY_LIMIT = 5;
+
+function planSucceeded() {
+    clearTimeout(_planRetryTimer);
+    planRetries = 0;
+    if (!planFailure) return;
+    planFailure = null;
+    updateFooter();
+}
+
+/* Shown, and tried again a few times on its own: the usual cause is a server
+   that was busy or briefly unreachable, and the user should not have to
+   guess that editing the template is what brings Rename back. */
+function planFailed(err) {
+    planFailure = err.message || "no answer";
+    updateFooter();
+    clearTimeout(_planRetryTimer);
+    if (planRetries >= PLAN_RETRY_LIMIT) return;
+    planRetries++;
+    const gen = sessionGen;
+    _planRetryTimer = setTimeout(() => {
+        if (gen !== sessionGen || activeJob) return;
+        refreshPlan().catch(() => {});
+    }, PLAN_RETRY_MS);
+}
 let planRequest = 0;
 const PLAN_DEBOUNCE_MS = 350;
 
@@ -1492,7 +1682,9 @@ function planRow(i) {
         original: f.path, file: f,
         metadata: fixed ? null : m.metadata,
         path: fixed ? m.fixed_path : null,
-        selected: selectedSet.has(i),
+        // Selected FOR RENAMING: a ticked suggestion that still needs a
+        // correction is not part of the plan, the conflicts or the forecast.
+        selected: selectedSet.has(i) && mayRename(m),
         unique: !!m.unique,
         replace_existing: !!m.replace_existing,
     };
@@ -1509,6 +1701,7 @@ async function refreshPlan() {
     if (!rows.length) {
         planConflicts = [];
         planTemplate = settings.template;
+        planSucceeded();
         return { conflicts: [], template: settings.template, revision: reviewRevision() };
     }
     const revision = reviewRevision();
@@ -1519,22 +1712,33 @@ async function refreshPlan() {
         });
     } catch (err) {
         if (request !== planRequest || revision !== reviewRevision()) throw new StaleReview();
+        planFailed(err);
         throw err;
     }
     if (request !== planRequest || revision !== reviewRevision()) throw new StaleReview();
+    planSucceeded();
+    // A plan that says what the rows already say changes nothing on screen:
+    // the common case after a match, and the whole of a 2,000-row re-plan
+    // that used to rebuild the right pane to show the same names.
+    let changed = 0;
     plan.rows.forEach((r, k) => {
         const m = matchResults[indices[k]];
-        m.plan_error = r.error || null;
-        if (!r.error) {
-            Object.assign(m, { original: r.original, new_path: r.new_path,
-                               new_name: r.new_name, preview: r.preview });
+        const error = r.error || null;
+        if ((m.plan_error || null) !== error) { m.plan_error = error; changed++; }
+        if (r.error) return;
+        for (const field of PLANNED_FIELDS) {
+            if (m[field] === r[field]) continue;
+            m[field] = r[field];
+            changed++;
         }
     });
     planConflicts = plan.conflicts;
     planTemplate = plan.template;
     renderCapacity(plan.capacity);
-    renderRight();
-    renderGutter();
+    if (changed) {
+        renderRight();
+        renderGutter();
+    }
     updateFooter();
     return { ...plan, revision: reviewRevision() };
 }
@@ -1625,7 +1829,7 @@ function showCapacityDetails() {
     html += `</table>`;
     html += `<p style="font-size:11px;color:var(--txt3);margin-top:10px;line-height:1.5">${esc(_capacity.caveat)}</p>`;
     html += `<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
-        <button class="glass-btn btn-scan" onclick="R.closeModal()">Close</button></div>`;
+        <button class="glass-btn btn-scan" data-on-click="closeModal">Close</button></div>`;
     modalBody.innerHTML = html;
     openModal();
 }
@@ -1715,7 +1919,7 @@ function renderConflictsDialog() {
 
     if (_activeConflicts.length === 0) {
         modalBody.innerHTML = `<div style="text-align:center;padding:24px;color:var(--green);font-size:13px">✓ All conflicts resolved</div>
-            <button class="glass-btn btn-scan" onclick="R.closeModal()" style="width:100%;margin-top:8px">Done</button>`;
+            <button class="glass-btn btn-scan" data-on-click="closeModal" style="width:100%;margin-top:8px">Done</button>`;
         return;
     }
 
@@ -1736,8 +1940,8 @@ function renderConflictsDialog() {
             html += `<div style="display:flex;align-items:center;gap:6px;margin-top:4px">`;
             html += `<span style="flex:1;font-size:10px;color:var(--txt3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(Path.basename(orig))}</span>`;
             if (known) {
-                html += `<button class="glass-btn" style="font-size:10px;padding:3px 8px" onclick="R.conflictBump(${ci},${j})">Rename → (2)</button>`;
-                html += `<button class="glass-btn" style="font-size:10px;padding:3px 8px" onclick="R.conflictSkip(${ci},${j})">Skip</button>`;
+                html += `<button class="glass-btn" style="font-size:10px;padding:3px 8px" data-on-click="conflictBump ${ci} ${j}">Rename → (2)</button>`;
+                html += `<button class="glass-btn" style="font-size:10px;padding:3px 8px" data-on-click="conflictSkip ${ci} ${j}">Skip</button>`;
             } else {
                 html += `<span style="font-size:10px;color:var(--txt3)">(not in list)</span>`;
             }
@@ -1748,7 +1952,7 @@ function renderConflictsDialog() {
         // KNOWN files — "keep largest source" says nothing about a
         // pre-existing destination (file_exists), so those never get it.
         if (isDup && c._origs.filter(o => _findIdxByOriginal(o) >= 0).length >= 2) {
-            html += `<button class="glass-btn" style="font-size:10px;padding:3px 8px;margin-top:6px" onclick="R.conflictKeepLargest(${ci})">Keep largest</button>`;
+            html += `<button class="glass-btn" style="font-size:10px;padding:3px 8px;margin-top:6px" data-on-click="conflictKeepLargest ${ci}">Keep largest</button>`;
         }
         // file_exists is almost always a quality upgrade, and the app knows
         // both sides. Show them, and offer the answer the user actually wants.
@@ -1756,7 +1960,7 @@ function renderConflictsDialog() {
             html += `<div style="font-size:10px;color:var(--txt2);margin-top:6px">`;
             html += `existing ${esc(qualityLabel(c.existing))} &nbsp;→&nbsp; incoming ${esc(qualityLabel(c.incoming))}`;
             html += `</div>`;
-            html += `<button class="glass-btn" style="font-size:10px;padding:3px 8px;margin-top:6px" onclick="R.conflictReplace(${ci})" title="Rename over the existing file. The old one is moved aside as .replaced-… and Undo restores it — it is never deleted.">Replace (upgrade)</button>`;
+            html += `<button class="glass-btn" style="font-size:10px;padding:3px 8px;margin-top:6px" data-on-click="conflictReplace ${ci}" title="Rename over the existing file. The old one is moved aside as .replaced-… and Undo restores it — it is never deleted.">Replace (upgrade)</button>`;
         }
         html += `</div>`;
     });
@@ -1768,7 +1972,7 @@ function renderConflictsDialog() {
         html += `<label class="cb-label" style="margin-bottom:8px"><input type="checkbox" id="prefer-quality"><span>Prefer higher quality — replace ${upgradable.length} existing file(s) of lower resolution</span></label>`;
     }
     html += `<p style="font-size:10px;color:var(--txt3);margin-bottom:8px">Skip removes the file from the rename selection. Rename → (2) gives the file the first free name — (2), (3)… — checked against the disk and every other file in this batch. Replace moves the existing file aside as <code>.replaced-…</code> — never deleted, and Undo restores it.</p>`;
-    html += `<button class="glass-btn" onclick="R.closeModal()" style="width:100%">Close</button>`;
+    html += `<button class="glass-btn" data-on-click="closeModal" style="width:100%">Close</button>`;
     html += `</div>`;
 
     modalBody.innerHTML = html;
@@ -1849,7 +2053,8 @@ async function renderEpisodeOrders(message) {
         html += `<button class="glass-btn" id="order-delete" style="margin-top:8px;font-size:10px;padding:3px 8px">Delete "${esc(active)}"</button>`;
     }
 
-    html += `<label style="display:block;margin:14px 0 4px;font-size:11px;color:var(--txt3)">ADD AN ORDER</label>`;
+    html += `<div id="order-provider"><p style="font-size:11px;color:var(--txt3);margin-top:14px">Looking for orders published for this show…</p></div>`;
+    html += `<label style="display:block;margin:14px 0 4px;font-size:11px;color:var(--txt3)">ADD AN ORDER BY HAND</label>`;
     html += `<input id="order-name" class="glass-input" style="width:100%" placeholder="DVD order" maxlength="60">`;
     html += `<textarea id="order-csv" class="glass-input" rows="5" spellcheck="false"
         style="width:100%;margin-top:6px;font-family:var(--mono);font-size:11px"
@@ -1862,19 +2067,483 @@ async function renderEpisodeOrders(message) {
     html += `<div style="display:flex;gap:8px;margin-top:12px">
         <button class="glass-btn btn-scan" id="order-import">Import &amp; use</button>
         <span style="flex:1"></span>
-        <button class="glass-btn" onclick="R.closeModal()">Close</button></div>`;
+        <button class="glass-btn" data-on-click="closeModal">Close</button></div>`;
 
     modalBody.innerHTML = html;
     $id("order-active").addEventListener("change", event => activateEpisodeOrder(event.target.value));
     $id("order-delete")?.addEventListener("click", () => deleteEpisodeOrder(active));
     $id("order-import").addEventListener("click", importEpisodeOrder);
+    await loadProviderOrders(context);
 }
 
 function pad2(value) { return String(value).padStart(2, "0"); }
 
-/* Re-matching is what makes the choice visible, and it is the same path a
-   fresh match takes — the order is applied on the server, so there is
-   nothing to recompute here. */
+/* ─── Choose episode — CS-020 ─────────────────────────────────────
+   One file numbered wrongly used to mean shifting its whole group, remapping
+   rows or typing a name. A correction says "this file is these episodes of
+   this show". It lives on the file (`file.correction`), beside the numbers
+   the scan detected and never instead of them, so it is sent with every
+   match, saved with the review, and undone by deleting it. The server
+   resolves and checks it; nothing here decides what a position means. */
+
+const EPISODE_LIST_LIMIT = 300;
+const SUBTITLE_SUFFIXES = [".srt", ".ass", ".ssa", ".sub", ".vtt", ".idx", ".sup"];
+
+let _episodePicker = null;   // { file, gen, datasource, show_id, show, episodes, chosen, filter, request }
+
+const positionKey = (season, episode) => `${season}:${episode}`;
+const positionLabel = (season, episode) => `S${pad2(season)}E${pad2(episode)}`;
+
+/* Does this episode answer what was typed: a position (S02E05, 2x05, a bare
+   number), a date or part of one, or part of the title. */
+function episodeFilterMatches(episode, text) {
+    const wanted = (text || "").trim().toLowerCase();
+    if (!wanted) return true;
+    const pair = wanted.match(/^s?(\d{1,3})\s*[ex]\s*(\d{1,4})$/);
+    if (pair) return episode.season === Number(pair[1]) && episode.episode === Number(pair[2]);
+    if (/^\d{1,3}$/.test(wanted)) return episode.episode === Number(wanted);
+    if (/^\d{4}(-\d{0,2}){0,2}$/.test(wanted)) return (episode.air_date || "").startsWith(wanted);
+    return (episode.title || "").toLowerCase().includes(wanted);
+}
+
+/* The subtitle rows that are named after this video, so they follow it. */
+function companionsOf(file) {
+    const stem = file.path.replace(/\.[^./\\]+$/, "");
+    return scannedFiles.filter(other => other !== file
+        && other.path.startsWith(stem + ".")
+        && SUBTITLE_SUFFIXES.some(suffix => other.path.toLowerCase().endsWith(suffix)));
+}
+
+function correctionFor(picker) {
+    const positions = [...picker.chosen].map(key => key.split(":").map(Number))
+        .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    return { datasource: picker.datasource, show_id: picker.show_id, positions,
+             size: Number.isFinite(picker.file.size) ? picker.file.size : null };
+}
+
+function matchBodyFor(files, extra = {}) {
+    return JSON.stringify({ files, datasource: elSource.value, template: elTemplate.value,
+                            output_dir: elDest?.value.trim() || null, ...extra });
+}
+
+/* ─── Remembered file matches — CS-021 ────────────────────────────
+   A row named from an earlier confirmed rename asked no provider. "Look up
+   again" forgets that for this one file and matches it afresh. */
+async function lookUpAgain(idx) {
+    const file = scannedFiles[idx];
+    if (activeJob || !file) return;
+    const job = beginJob("match");
+    if (!job) return;
+    const files = [file, ...companionsOf(file)];
+    const snapshots = captureRows(files);
+    status(`Looking ${file.filename} up again…`, undefined, "match");
+    try {
+        await api("/api/match-store/forget", {
+            method: "POST", body: JSON.stringify({ paths: [file.path] }) });
+        const data = await api("/api/match", {
+            method: "POST", body: matchBodyFor(files, { fresh: true }) });
+        if (!ownsJob(job)) return;
+        const applied = mergeMatches(data.results, snapshots, false, job.settings);
+        renderLeft();
+        renderRight();
+        renderGutter();
+        updateFooter();
+        statusDone(applied.has(file.path) ? `${file.filename} was looked up again`
+                                          : "The row changed meanwhile — nothing was applied");
+    } catch (err) {
+        if (ownsJob(job)) statusDone("Match failed: " + err.message);
+    } finally {
+        finishJob(job);
+    }
+}
+
+async function showRememberedCount() {
+    const note = $id("set-matches-count");
+    if (!note) return;
+    try {
+        const kept = await api("/api/match-store");
+        note.textContent = `${kept.entries} remembered (at most ${kept.max_entries}, for ${kept.max_age_days} days)`;
+    } catch (err) {
+        note.textContent = "";
+    }
+}
+
+async function forgetAllMatches() {
+    try {
+        const cleared = await api("/api/match-store/clear", { method: "POST" });
+        status(`Forgot ${cleared.removed} remembered match(es). No file was touched.`);
+        hideStatusLater(4000);
+    } catch (err) {
+        status("Could not forget remembered matches: " + err.message);
+    }
+    await showRememberedCount();
+}
+
+/* What the server would make of this choice, without touching the review.
+   null when the answer no longer concerns what the picker is showing. */
+async function previewCorrection(picker, correction) {
+    const request = picker.request = (picker.request || 0) + 1;
+    const data = await api("/api/match", {
+        method: "POST",
+        body: matchBodyFor([{ ...picker.file, correction }]),
+    });
+    const current = _episodePicker === picker && picker.request === request
+        && picker.gen === sessionGen && scannedFiles.includes(picker.file);
+    if (!current) return null;
+    return (data.results || []).find(row => row.original === picker.file.path) || null;
+}
+
+/* Apply a correction to one file (or, with null, go back to the numbering
+   the scan detected) and re-match that file and its subtitles — nothing
+   else. A response is merged only into the row it was asked for: a file
+   that was rescanned, removed or replaced meanwhile is left alone. */
+async function correctEpisode(file, correction) {
+    if (activeJob || !scannedFiles.includes(file)) return false;
+    const previous = file.correction;
+    const restore = () => {
+        if (previous) file.correction = previous; else delete file.correction;
+    };
+    if (correction) file.correction = correction; else delete file.correction;
+
+    const job = beginJob("match");
+    if (!job) { restore(); return false; }
+    const files = [file, ...companionsOf(file)];
+    const snapshots = captureRows(files);
+    status(correction ? `Applying the chosen episode to ${file.filename}…`
+                      : `Returning ${file.filename} to its detected numbering…`,
+           undefined, "match");
+    let applied = new Set();
+    try {
+        const data = await api("/api/match", { method: "POST", body: matchBodyFor(files) });
+        if (!ownsJob(job)) return false;
+        applied = mergeMatches(data.results, snapshots, true, job.settings);
+        if (!applied.has(file.path)) {
+            if (scannedFiles.includes(file)) restore();
+            statusDone("The row changed while the episode was being looked up — nothing was applied");
+            return false;
+        }
+        renderLeft();
+        renderRight();
+        renderGutter();
+        updateFooter();
+        // The corrected name may now collide with a sibling's.
+        let conflicts = data.conflicts || [];
+        try {
+            conflicts = (await refreshPlan()).conflicts;
+        } catch (err) { /* the match's own list stands */ }
+        if (!ownsJob(job)) return true;
+        if (conflicts.length) showConflictsDialog(conflicts);
+        const row = matchResults[scannedFiles.indexOf(file)];
+        statusDone(row?.matched
+            ? `${file.filename} → ${row.new_name}${conflicts.length ? ` — ${conflicts.length} conflict(s) found` : ""}`
+            : `${file.filename} is held: ${row?.reason || "no match"}`);
+        return true;
+    } catch (err) {
+        if (scannedFiles.includes(file)) restore();
+        if (ownsJob(job)) statusDone("Match failed: " + err.message);
+        return false;
+    } finally {
+        finishJob(job);
+    }
+}
+
+async function chooseEpisode(idx) {
+    if (activeJob) return;
+    const file = scannedFiles[idx];
+    const match = matchResults[idx];
+    if (!file) return;
+    const known = file.correction || (match?.metadata?.show_id && {
+        datasource: match.metadata.datasource || elSource.value,
+        show_id: String(match.metadata.show_id) });
+    if (!known) {
+        // No show to list episodes of: that question comes first, and it
+        // already has a dialog.
+        status("Choose the show first, then Choose episode again");
+        hideStatusLater(4000);
+        R.searchMetadata(idx);
+        return;
+    }
+    const picker = _episodePicker = {
+        file, gen: sessionGen, datasource: known.datasource, show_id: String(known.show_id),
+        show: match?.metadata?.show || file.clean_name || "", episodes: [],
+        chosen: new Set(), filter: "", request: 0,
+    };
+    modalTitle.textContent = `Choose episode — ${file.filename}`;
+    modalBody.innerHTML = `<div style="text-align:center;padding:14px;color:var(--txt3)"><span class="spinner"></span></div>`;
+    openModal();
+    let listed;
+    try {
+        listed = await api(`/api/episodes?datasource=${encodeURIComponent(picker.datasource)}`
+                           + `&show_id=${encodeURIComponent(picker.show_id)}`);
+    } catch (err) {
+        if (_episodePicker !== picker) return;
+        modalBody.innerHTML = `<p class="browse-error">${esc(err.message)}</p>
+            <div style="display:flex;justify-content:flex-end;margin-top:12px">
+                <button class="glass-btn" data-on-click="closeModal">Close</button></div>`;
+        return;
+    }
+    if (_episodePicker !== picker || !scannedFiles.includes(file)) return;
+    picker.episodes = listed.episodes || [];
+    picker.show = listed.show || picker.show;
+    picker.failed = listed.failed_seasons || [];
+    for (const [season, episode] of currentPositions(file, match)) {
+        picker.chosen.add(positionKey(season, episode));
+    }
+    renderEpisodePicker(picker);
+}
+
+/* What the row is now: its correction, else the episode(s) it matched as. */
+function currentPositions(file, match) {
+    if (file.correction) return file.correction.positions;
+    const meta = match?.matched ? match.metadata : null;
+    if (!meta || !Number.isFinite(meta.season) || !Number.isFinite(meta.episode)) return [];
+    const last = Number.isFinite(meta.episode_end) ? meta.episode_end : meta.episode;
+    const positions = [];
+    for (let number = meta.episode; number <= last; number++) positions.push([meta.season, number]);
+    return positions;
+}
+
+function episodeListHtml(picker) {
+    const shown = picker.episodes.filter(episode => episodeFilterMatches(episode, picker.filter));
+    let html = "";
+    for (const episode of shown.slice(0, EPISODE_LIST_LIMIT)) {
+        const key = positionKey(episode.season, episode.episode);
+        html += `<label style="display:flex;gap:8px;padding:2px 4px;font-size:11px;color:var(--txt2)">
+            <input type="checkbox" class="episode-choice" data-pos="${key}" ${picker.chosen.has(key) ? "checked" : ""}>
+            <span style="font-family:var(--mono)">${positionLabel(episode.season, episode.episode)}</span>
+            <span style="flex:1">${esc(episode.title)}</span>
+            <span style="color:var(--txt3)">${esc(episode.air_date)}</span></label>`;
+    }
+    if (!shown.length) html = `<p style="font-size:11px;color:var(--txt3);padding:6px">No episode fits “${esc(picker.filter)}”.</p>`;
+    if (shown.length > EPISODE_LIST_LIMIT) {
+        html += `<p style="font-size:10px;color:var(--txt3);padding:4px">${shown.length - EPISODE_LIST_LIMIT} more — narrow the search.</p>`;
+    }
+    return html;
+}
+
+function renderEpisodePicker(picker) {
+    const file = picker.file;
+    const detected = Number.isFinite(file.episode)
+        ? (Number.isFinite(file.season) ? positionLabel(file.season, file.episode) : `number ${file.episode}`)
+          + (Number.isFinite(file.episode_end) ? `-E${pad2(file.episode_end)}` : "")
+        : "no number";
+    let html = `<p style="color:var(--txt2);font-size:12px">${esc(picker.show)} — the file's own numbering is
+        <strong>${esc(detected)}</strong>. Tick the episode this file really is, or the run of episodes
+        it holds. Only this file changes.</p>`;
+    if (picker.failed?.length) {
+        html += `<p style="font-size:11px;color:var(--amber)">Season(s) ${esc(picker.failed.join(", "))} could not be loaded and are not listed.</p>`;
+    }
+    html += `<input id="episode-filter" class="glass-input" style="width:100%;margin-top:8px"
+        placeholder="Find by number (S02E05, 5), date (2010-03) or title" value="${esc(picker.filter)}">`;
+    html += `<div id="episode-list" style="max-height:40vh;overflow:auto;border:1px solid var(--border);border-radius:6px;padding:4px;margin-top:6px">${episodeListHtml(picker)}</div>`;
+    html += `<p id="episode-preview" style="font-size:11px;color:var(--txt3);margin-top:8px;min-height:2.4em">Tick an episode to see where the file would go.</p>`;
+    html += `<div style="display:flex;gap:8px;margin-top:10px">
+        <button class="glass-btn btn-primary" id="episode-apply" disabled>Apply to this file</button>
+        ${file.correction ? `<button class="glass-btn" id="episode-revert">Use detected numbering</button>` : ""}
+        <span style="flex:1"></span>
+        <button class="glass-btn" data-on-click="closeModal">Cancel</button></div>`;
+    modalBody.innerHTML = html;
+
+    const wireList = () => modalBody.querySelectorAll(".episode-choice").forEach(box =>
+        box.addEventListener("change", () => {
+            if (box.checked) picker.chosen.add(box.dataset.pos); else picker.chosen.delete(box.dataset.pos);
+            showCorrectionPreview(picker);
+        }));
+    wireList();
+    $id("episode-filter").addEventListener("input", event => {
+        picker.filter = event.target.value;
+        $id("episode-list").innerHTML = episodeListHtml(picker);
+        wireList();
+    });
+    $id("episode-apply").addEventListener("click", () => {
+        closeModal();
+        _episodePicker = null;
+        correctEpisode(file, correctionFor(picker));
+    });
+    $id("episode-revert")?.addEventListener("click", () => {
+        closeModal();
+        _episodePicker = null;
+        correctEpisode(file, null);
+    });
+    if (picker.chosen.size) showCorrectionPreview(picker);
+}
+
+async function showCorrectionPreview(picker) {
+    const note = $id("episode-preview"), apply = $id("episode-apply");
+    apply.disabled = true;
+    if (!picker.chosen.size) {
+        note.textContent = "Tick an episode to see where the file would go.";
+        return;
+    }
+    note.textContent = "Checking…";
+    let row;
+    try {
+        row = await previewCorrection(picker, correctionFor(picker));
+    } catch (err) {
+        if (_episodePicker === picker) note.textContent = `Could not check this choice: ${err.message}`;
+        return;
+    }
+    if (!row) return;       // an answer to an earlier question
+    note.textContent = row.matched ? `→ ${row.preview || row.new_name}`
+                                   : `Cannot be applied: ${row.reason}`;
+    apply.disabled = !row.matched;
+}
+
+/* ─── Orders the provider publishes — CS-019 ──────────────────────
+   DVD, absolute and digital orders exist on TMDb; building the same map by
+   hand in a CSV was the only way to use one. They are listed here on
+   demand, each with what it would do to THIS show's files, and nothing is
+   applied until one is chosen. */
+
+/* The rows an order for this show concerns: the ones matched to it, and any
+   other row of the same detected title — a file the active order holds as
+   unmapped has no metadata to recognise it by. */
+function orderRowIndexes(context) {
+    const ofShow = index => {
+        const meta = matchResults[index]?.metadata;
+        return !!meta && String(meta.show_id) === context.show_id
+            && (meta.datasource || elSource.value) === context.datasource;
+    };
+    const titles = new Set(scannedFiles.filter((_, index) => ofShow(index))
+                                       .map(file => file.clean_name));
+    return scannedFiles.map((_, index) => index)
+        .filter(index => ofShow(index) || titles.has(scannedFiles[index].clean_name));
+}
+
+function orderFiles(context) {
+    return orderRowIndexes(context).map(index => {
+        const file = scannedFiles[index];
+        return { filename: file.filename, season: file.season ?? null,
+                 episode: file.episode ?? null, absolute: file.absolute ?? null,
+                 episode_title: file.episode_title ?? null };
+    });
+}
+
+function orderPreviewHtml(group) {
+    if (group.problem) {
+        return `<p class="order-problem" style="font-size:11px;color:var(--amber)">Cannot be used: ${esc(group.problem)}</p>`;
+    }
+    const preview = group.preview;
+    const facts = [`${group.entries} episodes mapped`];
+    if (group.left_out) facts.push(`${group.left_out} without an aired number left out`);
+    if (preview.files) {
+        facts.push(`covers ${preview.covered} of ${preview.files} file(s) here`);
+        facts.push(`${preview.changed} would be renumbered`);
+        if (preview.title_agreements || preview.aired_title_agreements) {
+            facts.push(`episode titles agree on ${preview.title_agreements} `
+                       + `(${preview.aired_title_agreements} with the current numbering)`);
+        }
+    }
+    let html = `<p style="font-size:11px;color:var(--txt2);margin:4px 0">${esc(facts.join(" · "))}</p>`;
+    if (preview.gap_count) {
+        const more = preview.gap_count - preview.gaps.length;
+        html += `<p class="order-gaps" style="font-size:11px;color:var(--amber);margin:4px 0">`
+            + `Not in this order, and would be held for review: ${esc(preview.gaps.join(", "))}`
+            + `${more > 0 ? ` and ${more} more` : ""}</p>`;
+    }
+    if (preview.samples.length) {
+        html += `<table class="order-samples" style="font-size:11px;color:var(--txt2);width:100%"><tbody>`;
+        for (const row of preview.samples) {
+            html += `<tr><td>${esc(row.filename)}</td><td>${esc(row.from)} → ${esc(row.to)}</td>`
+                + `<td>${esc(row.title)}${row.title_agrees ? " ✓ title agrees" : ""}</td></tr>`;
+        }
+        html += `</tbody></table>`;
+    }
+    return html;
+}
+
+function providerOrdersHtml(data) {
+    let html = `<label style="display:block;margin:14px 0 4px;font-size:11px;color:var(--txt3)">ORDERS PUBLISHED BY TMDB</label>`;
+    if (!data.available) {
+        return html + `<p id="order-provider-note" style="font-size:11px;color:var(--txt3)">${esc(data.reason)}</p>`;
+    }
+    if (!data.groups.length) {
+        return html + `<p id="order-provider-note" style="font-size:11px;color:var(--txt3)">TMDb publishes no alternate order for this show. A CSV can still be imported below.</p>`;
+    }
+    data.groups.forEach((group, index) => {
+        const suggested = group.group_id === data.suggested;
+        html += `<div class="order-group" style="border:1px solid var(--border);border-radius:6px;padding:8px;margin-top:6px">`;
+        html += `<div style="display:flex;gap:8px;align-items:center">`
+            + `<strong style="font-size:12px">${esc(group.name)}</strong>`
+            + `<span style="font-size:10px;color:var(--txt3)">${esc(group.type_name)} · ${group.episode_count} episodes in ${group.group_count} group(s)</span>`
+            + `${suggested ? `<span class="order-suggested" style="font-size:10px;color:var(--green)">fits these files' episode titles best</span>` : ""}`
+            + `<span style="flex:1"></span>`;
+        if (!group.problem) {
+            const copy = group.saved_as ? `"${esc(group.saved_as)}" (v${group.saved_version})` : "";
+            const label = !group.saved_as ? "Use this order"
+                : group.active ? `Refresh ${copy} — in use` : `Refresh ${copy} — not in use`;
+            html += `<button class="glass-btn order-use" data-group="${index}" style="font-size:10px;padding:3px 8px">${label}</button>`;
+        }
+        html += `</div>`;
+        if (group.description) html += `<p style="font-size:10px;color:var(--txt3);margin:4px 0">${esc(group.description)}</p>`;
+        html += orderPreviewHtml(group);
+        html += `</div>`;
+    });
+    if (data.not_shown) html += `<p style="font-size:10px;color:var(--txt3)">${data.not_shown} more order(s) not shown.</p>`;
+    return html;
+}
+
+async function loadProviderOrders(context) {
+    let data;
+    try {
+        data = await api("/api/episode-orders/provider", {
+            method: "POST",
+            body: JSON.stringify({ datasource: context.datasource, show_id: context.show_id,
+                                   files: orderFiles(context) }),
+        });
+    } catch (err) {
+        data = { available: false, groups: [],
+                 reason: `${err.message} A CSV can still be imported below.` };
+    }
+    // The dialog may have been closed or pointed at another show meanwhile.
+    const holder = $id("order-provider");
+    if (_orderContext !== context || !holder) return;
+    holder.innerHTML = providerOrdersHtml(data);
+    holder.querySelectorAll(".order-use").forEach(button =>
+        button.addEventListener("click", () =>
+            useProviderOrder(data.groups[Number(button.dataset.group)])));
+}
+
+/* "Use this order" is a choice: the order is imported and the show renames by
+   it. "Refresh" is not: it updates the copy the show already has, and the
+   order in use — a hand-made one, another import, or aired order — stays
+   the one the user chose. Only a copy that IS in use is re-applied. */
+async function useProviderOrder(group) {
+    const context = _orderContext;
+    const choosing = !group.saved_as || !!group.active;
+    let saved;
+    try {
+        saved = await api("/api/episode-orders/provider/save", {
+            method: "POST",
+            body: JSON.stringify({ datasource: context.datasource, show_id: context.show_id,
+                                   group_id: group.group_id, activate: choosing }),
+        });
+    } catch (err) {
+        await renderEpisodeOrders(err.message);
+        return;
+    }
+    if (!choosing) {
+        await renderEpisodeOrders(saved.unchanged
+            ? `"${saved.name}" is unchanged on TMDb (v${saved.version}). The order in use was not changed.`
+            : `"${saved.name}" was refreshed to v${saved.version}. The order in use was not changed — pick it above to use it.`);
+        return;
+    }
+    closeModal();
+    status(saved.unchanged
+        ? `"${saved.name}" is unchanged on TMDb (v${saved.version}) — re-matching ${context.show}…`
+        : `Using "${saved.name}" v${saved.version} for ${context.show} — re-matching…`);
+    rematchShow(context);
+}
+
+/* Re-matching is what makes the choice visible — and only this show's rows
+   have a different answer now. */
+function rematchShow(context) {
+    const paths = new Set(orderRowIndexes(context).map(index => scannedFiles[index].path));
+    return doMatch(paths.size ? paths : undefined);
+}
+
+/* The order is applied on the server, so there is nothing to recompute
+   here: the show's rows are matched again. */
 async function activateEpisodeOrder(name) {
     const context = _orderContext;
     try {
@@ -1890,7 +2559,7 @@ async function activateEpisodeOrder(name) {
     closeModal();
     status(name ? `Using "${name}" for ${context.show} — re-matching…`
                 : `Back to aired order for ${context.show} — re-matching…`);
-    doMatch();
+    rematchShow(context);
 }
 
 async function importEpisodeOrder() {
@@ -1915,7 +2584,7 @@ async function importEpisodeOrder() {
     }
     closeModal();
     status(`Saved "${name}" for ${context.show} — re-matching…`);
-    doMatch();
+    rematchShow(context);
 }
 
 async function deleteEpisodeOrder(name) {
@@ -1969,7 +2638,7 @@ async function takeInventory(path) {
     } catch (err) {
         modalBody.innerHTML = `<p class="browse-error">${esc(err.message)}</p>
             <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
-                <button class="glass-btn btn-scan" onclick="R.closeModal()">Close</button></div>`;
+                <button class="glass-btn btn-scan" data-on-click="closeModal">Close</button></div>`;
         return;
     }
     if (data.cancelled) { closeModal(); statusDone("Inventory cancelled"); return; }
@@ -2029,7 +2698,7 @@ function renderInventory() {
                 title="Scan these files into the normal review, where you can act on them">Send ${sendable.length} to review</button>
         ${dropped ? `<span style="font-size:10px;color:var(--txt3)">${dropped} broken link(s) cannot be reviewed — there is no file to rename.</span>` : ""}
         <span style="flex:1"></span>
-        <button class="glass-btn" onclick="R.closeModal()">Close</button></div>`;
+        <button class="glass-btn" data-on-click="closeModal">Close</button></div>`;
 
     modalBody.innerHTML = html;
     modalBody.querySelectorAll(".inv-filter").forEach(button =>
@@ -2120,7 +2789,7 @@ async function findIdenticalFiles() {
             No two files in this scan are even the same size, so none of them can be
             identical. Nothing was read.</p>
             <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
-                <button class="glass-btn btn-scan" onclick="R.closeModal()">Close</button></div>`;
+                <button class="glass-btn btn-scan" data-on-click="closeModal">Close</button></div>`;
         openModal();
         return;
     }
@@ -2157,7 +2826,7 @@ function showDuplicateGroups(data) {
         modalBody.innerHTML = `<p style="color:var(--txt2);font-size:12px;line-height:1.6">
             No byte-identical files. ${esc(fmt(data.bytes_read || 0))} read.</p>
             <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
-                <button class="glass-btn btn-scan" onclick="R.closeModal()">Close</button></div>`;
+                <button class="glass-btn btn-scan" data-on-click="closeModal">Close</button></div>`;
         openModal();
         return;
     }
@@ -2185,7 +2854,7 @@ function showDuplicateGroups(data) {
             ${data.failures.length} file(s) could not be read.</p>`;
     }
     html += `<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
-        <button class="glass-btn btn-scan" onclick="R.closeModal()">Close</button></div>`;
+        <button class="glass-btn btn-scan" data-on-click="closeModal">Close</button></div>`;
     modalBody.innerHTML = html;
     modalBody.querySelectorAll(".dup-keep").forEach(button =>
         button.addEventListener("click", () => keepOneCopy(Number(button.dataset.gi),
@@ -2276,6 +2945,7 @@ function applyTheme(name) {
     document.querySelectorAll(".theme-swatch").forEach(b =>
         b.classList.toggle("active", b.dataset.theme === t));
     persistPrefs();
+    onViewportChange();      // a theme may set a different row height
 }
 
 /* Preferences live in two places on purpose.
@@ -2778,7 +3448,7 @@ async function showBrowseDialog(startPath, opts = {}) {
     if (!shortcuts.length && !startPath && rootsInfo.note) {
         modalBody.innerHTML = `<p class="browse-error">${esc(rootsInfo.note)}</p>
             <div style="display:flex;justify-content:flex-end;margin-top:12px">
-                <button class="glass-btn" onclick="R.closeModal()">Close</button></div>`;
+                <button class="glass-btn" data-on-click="closeModal">Close</button></div>`;
         openModal();
         return;
     }
@@ -3078,7 +3748,7 @@ async function doScan() {
 }
 
 /* ─── Match ───────────────────────────────────────────────── */
-btnMatch.addEventListener("click", doMatch);
+btnMatch.addEventListener("click", () => doMatch());
 
 /* Poll the backend's live match snapshot and render determinate progress:
    "Matching group 3/7: The Wire (25 files)…" with the bar filling. Returns
@@ -3140,10 +3810,13 @@ function startScanProgressTicker(job) {
     }, 1000);
 }
 
-async function doMatch() {
+/* `onlyPaths` (a Set) re-runs just those rows — a change that concerns one
+   show has no business re-asking the providers about every other. */
+async function doMatch(onlyPaths) {
     if (scannedFiles.length === 0) return;
 
-    const filesToMatch = scannedFiles.filter((_, i) => selectedSet.has(i));
+    const filesToMatch = scannedFiles.filter((file, i) =>
+        onlyPaths ? onlyPaths.has(file.path) : selectedSet.has(i));
     if (filesToMatch.length === 0) return;
 
     const job = beginJob("match");
@@ -3167,6 +3840,9 @@ async function doMatch() {
                 datasource: elSource.value,
                 template: elTemplate.value,
                     output_dir: elDest?.value.trim() || null,
+                // The plan below is the one preview: for the action that is
+                // actually chosen, where the match could only assume a move.
+                skip_conflicts: true,
             }),
         });
         if (!ownsJob(job)) return;
@@ -3211,7 +3887,9 @@ async function doMatch() {
             conflicts = plan.conflicts;
         } catch (err) {
             conflicts = [];
-            suffix.push(`could not re-check conflicts: ${err.message}`);
+            suffix.push(err instanceof StaleReview
+                ? `could not re-check conflicts: ${err.message}`
+                : `the plan could not be checked (${err.message}) — Rename is unavailable until it can`);
         }
         if (!ownsJob(job)) return;
         if (conflicts.length > 0) {
@@ -3225,7 +3903,12 @@ async function doMatch() {
             // at the exact moment it matters.
             if (srcErrs.some(([, e]) => e.includes("401"))) keyBanner.classList.remove("hidden");
         }
+        const editions = data.release_choices || [];
+        if (editions.length) {
+            suffix.push(`${editions.length} album(s) have several editions that fit — choose the release`);
+        }
         statusDone(`Matched ${matched} of ${filesToMatch.length} file(s)${suffix.length ? " — " + suffix.join(" · ") : ""}`);
+        pendingEditionChoice = editions[0] || null;
     } catch (err) {
         if (ownsJob(job)) statusDone("Match failed: " + err.message);
     } finally {
@@ -3233,6 +3916,21 @@ async function doMatch() {
         clearInterval(ticker);
         finishJob(job);
     }
+    offerEditionChoice();
+}
+
+/* An album whose tracks fit several editions is ONE question, asked once:
+   the Choose-release dialog opens for it after the match, unless another
+   dialog is already up. Its tracks were still matched one by one meanwhile,
+   so closing the dialog loses nothing. */
+let pendingEditionChoice = null;
+
+function offerEditionChoice() {
+    const choice = pendingEditionChoice;
+    pendingEditionChoice = null;
+    if (!choice || activeJob || !modalOverlay.classList.contains("hidden")) return;
+    const idx = scannedFiles.findIndex(file => choice.files.includes(file.path));
+    if (idx >= 0) R.chooseRelease(idx);
 }
 
 /* ─── Rename ──────────────────────────────────────────────── */
@@ -3267,7 +3965,7 @@ function scoreBasisHtml(m) {
    it. Each row's plan is rebuilt by /api/plan from that row's own file. */
 const MATCH_IDENTITY_FIELDS = [
     "matched", "metadata", "score", "score_detail", "score_basis", "pinned", "reason",
-    "needs_selection", "candidates", "naming",
+    "needs_selection", "candidates", "naming", "decision", "reason_codes",
 ];
 
 function remappable(m) {
@@ -3327,6 +4025,9 @@ async function remapRows(fromIdx, toIdx) {
     // it does not carry over to a different file or a different target.
     nextA.replace_existing = false;
     nextB.replace_existing = false;
+    // So was an approval: it was given to a suggestion for a different file.
+    nextA.approved = false;
+    nextB.approved = false;
     matchResults[fromIdx] = nextA;
     matchResults[toIdx] = nextB;
 
@@ -3382,10 +4083,16 @@ async function doRename() {
         const ops = [];
         const mismatched = [];
         const unplanned = [];
+        const heldForReview = [];
         for (let i = 0; i < scannedFiles.length; i++) {
             if (!selectedSet.has(i)) continue;
             const m = matchResults[i];
             if (!m || !m.matched) continue;
+            // The last gate before the worker, whatever selected the row.
+            if (!mayRename(m)) {
+                heldForReview.push(scannedFiles[i].filename);
+                continue;
+            }
             if (m.stale || m.plan_error) {
                 unplanned.push(scannedFiles[i].filename);
                 continue;
@@ -3402,6 +4109,10 @@ async function doRename() {
                 original: source, new_path: m.new_path,
                 // Only read server-side when write_sidecars is on; harmless otherwise.
                 metadata: m.metadata, is_subtitle: !!m.is_subtitle,
+                // The name is the match's own: not typed by hand, and not a
+                // row from an imported plan. Only then may the server
+                // remember what this file was confirmed as.
+                confirmed_match: !m.manual && !(m.reason_codes || []).includes("imported_plan"),
                 // Recorded in history so the log can say WHY this file was renamed,
                 // and be re-applied later without asking a provider again.
                 confidence: m.score, datasource: m.metadata && m.metadata.datasource,
@@ -3419,6 +4130,10 @@ async function doRename() {
             });
         }
         const notes = [];
+        if (heldForReview.length) {
+            notes.push(`left ${heldForReview.length} suggestion(s) for review `
+                       + `(${heldForReview.slice(0, 2).join(", ")}${heldForReview.length > 2 ? "…" : ""})`);
+        }
         if (mismatched.length) {
             notes.push(`skipped ${mismatched.length} row(s) whose plan belongs to another file `
                        + `(${mismatched.slice(0, 2).join(", ")}${mismatched.length > 2 ? "…" : ""})`);
@@ -4190,6 +4905,40 @@ async function renderWatchesCard() {
     slot.appendChild(card);
 }
 
+/* Settings → Access password. Present only where sign-in is in use. */
+function bindAccessCard() {
+    const change = $id("access-change");
+    if (!change) return;
+    const message = $id("access-msg");
+    const say = (text, color) => { message.textContent = text; message.style.color = color; };
+
+    change.addEventListener("click", async () => {
+        const current = $id("access-current").value;
+        const next = $id("access-new").value;
+        if (next !== $id("access-repeat").value) {
+            say("The two new passwords are not the same.", "var(--red)");
+            return;
+        }
+        change.disabled = true;
+        try {
+            const answer = await api("/api/password", {
+                method: "POST", body: JSON.stringify({ current, new: next }),
+            });
+            storeToken(answer.token, tokenIsKept());
+            ["access-current", "access-new", "access-repeat"].forEach(id => { $id(id).value = ""; });
+            say("Password changed. Every other device is signed out.", "var(--green)");
+        } catch (error) {
+            say(error.message, "var(--red)");
+        }
+        change.disabled = false;
+    });
+
+    $id("access-sign-out").addEventListener("click", () => {
+        storeToken("", false);
+        location.reload();
+    });
+}
+
 async function showSettings(scrollTo) {
     modalTitle.textContent = "Settings";
     modalBody.innerHTML = `<div style="text-align:center;padding:20px;color:var(--txt3)">Loading…</div>`;
@@ -4348,12 +5097,44 @@ async function showSettings(scrollTo) {
             </div>
             ${envManagedTuningNote(current)}
             ${configProblemsNote(current)}
+            <label class="cb-label" style="margin-top:10px" title="After a file is renamed, keep which film or episode it was — so scanning it again later needs no lookup. Stored on this machine only, with the file's path. Off by default.">
+                <input type="checkbox" id="set-remember-matches" ${current.remember_matches ? "checked" : ""}>
+                <span>Remember what renamed files were matched as</span>
+            </label>
+            <div style="display:flex;gap:8px;align-items:center;margin-top:4px">
+                <button class="glass-btn" id="set-forget-matches" style="font-size:10px;padding:3px 8px">Forget all remembered matches</button>
+                <span id="set-matches-count" style="font-size:10px;color:var(--txt3)"></span>
+            </div>
             ${isElectron ? `
             <label class="cb-label" style="margin-top:10px" title="Closing the window minimizes CineSort to the tray so watch folders keep organizing in the background">
                 <input type="checkbox" id="set-keep-tray" ${current.keep_in_tray ? "checked" : ""}>
                 <span>Keep running in the tray when the window is closed</span>
             </label>` : ""}
         </div>
+
+        ${current.sign_in_enabled ? `
+        <div class="settings-row">
+            <div class="settings-label"><span>Access password</span></div>
+            <p class="settings-hint">
+                What a browser on another machine signs in with. A new password
+                needs at least ${esc(String(current.password_min_length))} characters
+                with a lowercase letter, an uppercase letter, a digit and a symbol.
+                Changing it signs every other device out.
+            </p>
+            <div class="access-fields">
+                <input type="password" id="access-current" class="glass-input"
+                       placeholder="Current password" autocomplete="current-password">
+                <input type="password" id="access-new" class="glass-input"
+                       placeholder="New password" autocomplete="new-password">
+                <input type="password" id="access-repeat" class="glass-input"
+                       placeholder="New password again" autocomplete="new-password">
+            </div>
+            <div class="access-actions">
+                <button class="glass-btn" id="access-change">Change password</button>
+                <button class="glass-btn" id="access-sign-out">Sign out</button>
+            </div>
+            <p class="access-msg" id="access-msg" role="status"></p>
+        </div>` : ""}
 
         <div class="settings-row" id="tokens-card">
             <div class="settings-label"><span>Template tokens</span></div>
@@ -4373,13 +5154,14 @@ async function showSettings(scrollTo) {
         <div id="update-card-slot"></div>
 
         <div style="display:flex;gap:8px;margin-top:18px;padding-top:14px;border-top:1px solid var(--border)">
-            <button class="glass-btn" onclick="R.closeModal()" style="flex:1">Cancel</button>
+            <button class="glass-btn" data-on-click="closeModal" style="flex:1">Cancel</button>
             <button class="glass-btn btn-scan" id="settings-save" style="flex:2">Save &amp; Apply</button>
         </div>
         <p id="settings-msg" style="font-size:11px;margin-top:10px;min-height:16px"></p>
         <p id="settings-version" style="font-size:11px;margin-top:4px;color:var(--txt3)"></p>`;
 
     renderTokensGrid();
+    bindAccessCard();
 
     // Watch-folders card (best-effort, like the update card below).
     renderWatchesCard();
@@ -4462,6 +5244,8 @@ async function showSettings(scrollTo) {
         });
     });
 
+    $id("set-forget-matches")?.addEventListener("click", forgetAllMatches);
+    showRememberedCount();
     $id("settings-save").addEventListener("click", async () => {
         const tmdbVal = $id("set-tmdb").value.trim();
         const omdbVal = $id("set-omdb").value.trim();
@@ -4506,6 +5290,7 @@ async function showSettings(scrollTo) {
                     // Desktop only — the control does not exist elsewhere, and
                     // null means "leave it alone".
                     keep_in_tray: $id("set-keep-tray") ? $id("set-keep-tray").checked : null,
+                    remember_matches: $id("set-remember-matches") ? $id("set-remember-matches").checked : null,
                 }),
             });
             // Apply to the running shell too, so the tray appears or goes away
@@ -4985,11 +5770,11 @@ async function showHistory(limit) {
 
         html += `<div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);display:flex;gap:8px">`;
         if (entries.length === limit && limit < 1000) {
-            html += `<button class="glass-btn" onclick="R.showAllHistory()" style="flex:1;font-size:11px">Show all history</button>`;
+            html += `<button class="glass-btn" data-on-click="showAllHistory" style="flex:1;font-size:11px">Show all history</button>`;
         }
-        html += `<button class="glass-btn" onclick="R.exportHistoryCsv()" style="flex:1;font-size:11px" title="Every field, including the match reasoning">Export CSV</button>`;
-        html += `<button class="glass-btn" onclick="R.clearHistory()" style="flex:1;font-size:11px">Clear History</button>`;
-        html += `<button class="glass-btn" onclick="R.closeModal()" style="flex:1;font-size:11px">Close</button>`;
+        html += `<button class="glass-btn" data-on-click="exportHistoryCsv" style="flex:1;font-size:11px" title="Every field, including the match reasoning">Export CSV</button>`;
+        html += `<button class="glass-btn" data-on-click="clearHistory" style="flex:1;font-size:11px">Clear History</button>`;
+        html += `<button class="glass-btn" data-on-click="closeModal" style="flex:1;font-size:11px">Close</button>`;
         html += `</div>`;
         html += `<p style="font-size:10px;color:var(--txt3);margin-top:8px">Keeps the last 1000 operations — export to keep a permanent record.</p>`;
 
@@ -5029,6 +5814,300 @@ async function showHistory(limit) {
 }
 
 /* ─── Render Left Pane (Original Files) ───────────────────── */
+/* ─── Drawing rows — CS-025 ───────────────────────────────────────
+   Both panes used to be rebuilt from nothing for every change: one ticked
+   box, one corrected episode, a plan that came back identical — 2,000 rows
+   torn down and laid out again each time. A row's markup is a function of
+   that row's state, so the markup last drawn is kept and compared: only the
+   rows that would look different are replaced. Selection, scroll position,
+   keyboard focus and an open name editor belong to rows that are simply not
+   touched.
+
+   A list of a different length, a pane showing something other than rows,
+   or a change to most of the rows is drawn whole, exactly as before. */
+
+const drawn = { left: { rows: null }, right: { rows: null } };
+// How much of the last render was a rebuild and how much a patch. Read by
+// the tests and the browser benchmark; nothing in the app depends on it.
+const drawStats = { full: 0, rows: 0 };
+// Above this share of changed rows, one rebuild is cheaper than many patches.
+const PATCH_LIMIT_SHARE = 0.5;
+// The file whose name is being typed in the right pane, if any. Its row is
+// left alone by a patch: a plan arriving mid-edit must not eat the editor.
+let inlineEditing = null;
+
+/* ─── Only the rows in view are on the page — CS-026 ──────────────
+   Above WINDOW_THRESHOLD rows a pane no longer holds a row for every file:
+   10,000 rows took about 1.5 seconds to build and lay out, and every one of
+   them was in the page for the dozens a person can see. It holds the rows in
+   view plus a buffer, between two spacers as tall as the rows that are not
+   there, so the scrollbar and the scroll position mean what they always did.
+
+   What is mounted is a VIEW. Selection, focus, edits, the plan and the
+   rename all work on scannedFiles/matchResults/selectedSet, which hold every
+   row whether it is on the page or not. Both panes are given the same
+   window, from the same scroll position, so their rows stay side by side. */
+
+function rowHeight() {
+    if (measuredRowHeight) return measuredRowHeight;
+    const declared = typeof getComputedStyle === "function"
+        ? parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--row-h"))
+        : NaN;
+    return declared > 0 ? declared : FALLBACK_ROW_HEIGHT;
+}
+
+function isWindowed() { return scannedFiles.length > WINDOW_THRESHOLD; }
+
+function viewportHeight() {
+    return leftList.clientHeight || FALLBACK_VIEWPORT_ROWS * rowHeight();
+}
+
+/* Which rows to mount, for both panes: `indexes` in the order they are
+   shown, the spacer heights around them, and where each visible row stands
+   among the visible rows (what a screen reader is told). A small list mounts
+   everything, filtered-out rows included, exactly as it always has. */
+function rowWindow() {
+    const visible = visibleRowIndexes();
+    const position = new Map(visible.map((index, at) => [index, at + 1]));
+    if (!isWindowed()) {
+        return { key: `all:${scannedFiles.length}`, windowed: false, position, total: visible.length,
+                 indexes: scannedFiles.map((_, index) => index), before: 0, after: 0 };
+    }
+    const height = rowHeight();
+    const inView = Math.ceil(viewportHeight() / height);
+    const top = Math.min(Math.floor((leftList.scrollTop || 0) / height), visible.length);
+    const { first, last } = mountedRange(top, inView, visible.length, height);
+    const indexes = visible.slice(first, last);
+    return { key: `window:${height}:${visible.length}:${indexes.join(",")}`, windowed: true,
+             position, total: visible.length, indexes,
+             before: first * height, after: (visible.length - last) * height };
+}
+
+// The range last mounted, and what it was mounted for.
+let mountedRows = null;
+
+/* Which slice of the visible rows to mount for a viewport starting at row
+   `top`. The range last mounted is kept for as long as it still covers the
+   viewport with half a buffer to spare on each side — so scrolling a few
+   rows mounts nothing — and is otherwise laid out afresh around the
+   viewport. */
+function mountedRange(top, inView, count, height) {
+    const spare = WINDOW_BUFFER_ROWS / 2;
+    const kept = mountedRows;
+    const stillCovers = kept && kept.count === count && kept.height === height
+        && kept.first <= Math.max(0, top - spare)
+        && kept.last >= Math.min(count, top + inView + spare)
+        && kept.last - kept.first <= inView + 2 * WINDOW_BUFFER_ROWS;
+    if (stillCovers) return kept;
+    mountedRows = { count, height, first: Math.max(0, top - WINDOW_BUFFER_ROWS),
+                    last: Math.min(count, top + inView + WINDOW_BUFFER_ROWS) };
+    return mountedRows;
+}
+
+// The window the panes are being drawn for. Row markup reads its position
+// and the total from it.
+let currentWindow = null;
+
+function spacer(height) {
+    return `<div class="${SPACER_CLASS}" style="height:${height}px" aria-hidden="true"></div>`;
+}
+
+function forgetDrawnRow(pane, index) {
+    const slot = pane.indexes ? pane.indexes.indexOf(index) : -1;
+    if (slot >= 0) pane.rows[slot] = null;
+}
+
+function canPatch(list, pane, view) {
+    const kids = list.children;
+    const lead = view.windowed ? 1 : 0;
+    return !!pane.rows && pane.key === view.key && view.indexes.length > 0
+        && !!kids && kids.length === view.indexes.length + lead * 2
+        && !!kids[lead].classList && kids[lead].classList.contains("row-item");
+}
+
+function drawRows(list, pane, htmlFor, wireAll, wireOne) {
+    const view = currentWindow = rowWindow();
+    const fresh = view.indexes.map(htmlFor);
+    const lead = view.windowed ? 1 : 0;
+
+    const editing = inlineEditing && pane === drawn.right
+        ? view.indexes.indexOf(scannedFiles.indexOf(inlineEditing)) : -1;
+    const changed = [];
+    const patchable = canPatch(list, pane, view);
+    if (patchable) {
+        for (let slot = 0; slot < fresh.length; slot++) {
+            if (fresh[slot] !== pane.rows[slot] && slot !== editing) changed.push(slot);
+        }
+    }
+    if (!patchable || changed.length > fresh.length * PATCH_LIMIT_SHARE) {
+        list.innerHTML = view.windowed
+            ? spacer(view.before) + fresh.join("") + spacer(view.after)
+            : fresh.join("");
+        wireAll();
+        Object.assign(pane, { rows: fresh, key: view.key, indexes: view.indexes });
+        inlineEditing = null;
+        drawStats.full++;
+        return;
+    }
+    for (const slot of changed) {
+        const stale = list.children[slot + lead];
+        const hadFocus = stale.contains(document.activeElement);
+        stale.outerHTML = fresh[slot];
+        const row = list.children[slot + lead];
+        wireOne(row);
+        if (hadFocus) row.focus();
+        drawStats.rows++;
+    }
+    if (editing >= 0) fresh[editing] = null;       // drawn again when the editor closes
+    Object.assign(pane, { rows: fresh, key: view.key, indexes: view.indexes });
+}
+
+function markFocusedRow() {
+    if (focusedIdx === null || focusedIdx >= scannedFiles.length) return;
+    leftList.querySelector(`.row-item[data-idx="${focusedIdx}"]`)?.classList.add("row-focused");
+    rightList.querySelector(`.row-item[data-idx="${focusedIdx}"]`)?.classList.add("row-focused");
+}
+
+/* Mount the rows for where the panes are scrolled to now. Nothing about the
+   review changed, so nothing else is recomputed. */
+function redrawWindow() {
+    if (!isWindowed() || !drawn.left.rows) return;
+    drawRows(leftList, drawn.left, leftRowHtml, wireLeftRows, wireLeftRow);
+    if (drawn.right.rows) drawRows(rightList, drawn.right, rightRowHtml, wireRightRows, wireRightRow);
+    markFocusedRow();
+    markRemapSource();
+    measureRowHeight();
+}
+
+/* Either pane may be the one that was scrolled. The other is brought to the
+   same place HERE, before the window is worked out: the frame-throttled sync
+   below can skip a scroll event, and a pane left behind would be showing a
+   spacer where its rows are — measured, with two scrolls inside one frame. */
+function onPaneScroll(event) {
+    if (!isWindowed() || !drawn.left.rows) return;
+    const scrolled = event && event.target === rightList ? rightList : leftList;
+    const other = scrolled === leftList ? rightList : leftList;
+    if (other.scrollTop !== scrolled.scrollTop) other.scrollTop = scrolled.scrollTop;
+    if (rowWindow().key !== drawn.left.key) redrawWindow();
+}
+
+/* A row's real height, from one that is mounted. A different answer than
+   the one the window was laid out with means the spacers are wrong, so the
+   window is drawn once more with the right one. */
+function measureRowHeight() {
+    const row = leftList.querySelector(".row-item");
+    const height = row ? row.offsetHeight : 0;
+    if (!height || height === measuredRowHeight) return;
+    const assumed = rowHeight();
+    measuredRowHeight = height;
+    if (height !== assumed) redrawWindow();
+}
+
+function onViewportChange() {
+    measuredRowHeight = null;
+    redrawWindow();
+}
+
+/* Put a row on the page and in view. In a windowed pane the row may not be
+   mounted at all, so the panes are scrolled to where it is and drawn there;
+   after this the row can be focused, edited or pointed at. */
+function revealRow(idx, block = "nearest") {
+    if (!isWindowed()) {
+        leftList.querySelector(`.row-item[data-idx="${idx}"]`)?.scrollIntoView({ block });
+        return;
+    }
+    const at = visibleRowIndexes().indexOf(idx);
+    if (at < 0) return;
+    const height = rowHeight(), view = viewportHeight(), current = leftList.scrollTop || 0;
+    const top = at * height;
+    let target = current;
+    if (block === "center") target = top - (view - height) / 2;
+    else if (top < current) target = top;
+    else if (top + height > current + view) target = top + height - view;
+    leftList.scrollTop = rightList.scrollTop = Math.max(0, Math.round(target));
+    redrawWindow();
+}
+
+/* Where a row stands among the rows that are shown, and how many there are:
+   with only a window of them mounted, counting the elements says nothing. */
+function ariaPosition(i) {
+    const at = currentWindow && currentWindow.position.get(i);
+    return at ? `aria-posinset="${at}" aria-setsize="${currentWindow.total}"` : "";
+}
+
+function onLeftTick(e) {
+    const idx = parseInt(e.target.dataset.idx);
+    if (e.target.checked) selectedSet.add(idx);
+    else selectedSet.delete(idx);
+    approveByTick(idx, e.target.checked);
+    e.target.closest(".row-item")?.classList.toggle("row-dim", !e.target.checked);
+    // The box and the dimming were changed in place: what is on screen is
+    // no longer what was drawn, so the next render compares against nothing.
+    forgetDrawnRow(drawn.left, idx);
+    updateFooter();
+}
+
+function wireLeftRow(row) {
+    row.querySelector('input[type="checkbox"]')?.addEventListener("change", onLeftTick);
+    // Row click → set keyboard focus (ignore checkbox clicks)
+    row.addEventListener("click", e => {
+        if (e.target.tagName === "INPUT") return;
+        focusRow(parseInt(row.dataset.idx));
+    });
+}
+
+function wireLeftRows() {
+    leftList.querySelectorAll('input[type="checkbox"]').forEach(cb =>
+        cb.addEventListener("change", onLeftTick));
+    leftList.querySelectorAll(".row-item[data-idx]").forEach(el => {
+        el.addEventListener("click", e => {
+            if (e.target.tagName === "INPUT") return;
+            focusRow(parseInt(el.dataset.idx));
+        });
+    });
+}
+
+function wireRightRow(row) {
+    // Row click → set keyboard focus
+    row.addEventListener("click", e => {
+        if (e.target.closest(".row-edit-btn")) return;
+        focusRow(parseInt(row.dataset.idx));
+    });
+}
+
+function wireRightRows() {
+    rightList.querySelectorAll(".row-item[data-idx]").forEach(wireRightRow);
+}
+
+function leftRowHtml(i) {
+    const f = scannedFiles[i];
+    const checked = selectedSet.has(i) ? "checked" : "";
+    const dimCls = selectedSet.has(i) ? "" : " row-dim";
+    const sizeTag = f.size ? `<span class="tag tag-size" title="File size">${fmt(f.size)}</span>` : "";
+    const musicTag = f.media_type === "music" ? `<span class="tag music" title="Audio file — matches via MusicBrainz">♪</span>` : "";
+    // Detection details (type, SxE, quality) live in the row tooltip and
+    // the "View metadata" dialog; rows stay clean: checkbox + name + size.
+    const tip = [f.path,
+                 f.media_type === "series" ? "TV" : f.media_type === "movie" ? "Film" : f.media_type === "music" ? "Music" : "",
+                 f.season != null ? `S${String(f.season).padStart(2,"0")}E${String(f.episode).padStart(2,"0")}` : "",
+                 f.video_format || ""].filter(Boolean).join("  ·  ");
+
+    return `<div class="row-item${rowHiddenCls(i)}${dimCls}" data-idx="${i}" draggable="true"
+                  role="option" tabindex="-1" aria-selected="${selectedSet.has(i)}"
+                  ${ariaPosition(i)}
+                  aria-label="${esc(f.filename)}"
+                  data-on-mouseenter="hoverRow ${i}" data-on-mouseleave="unhoverRow ${i}"
+                  data-on-contextmenu="showContextMenu event ${i} left"
+                  data-on-dragstart="dragStart event ${i} left"
+                  data-on-dragover="dragOver event ${i} left"
+                  data-on-drop="drop event ${i} left"
+                  data-on-dragend="dragEnd event">
+        <div class="row-cb"><input type="checkbox" ${checked} data-idx="${i}" aria-label="Select ${esc(f.filename)}"></div>
+        <span class="row-text original" title="${esc(tip)}">${esc(f.filename)}</span>
+        <div class="row-tags">${musicTag}${sizeTag}</div>
+    </div>`;
+}
+
 function renderLeft() {
     leftCount.textContent = scannedFiles.length;
 
@@ -5038,6 +6117,7 @@ function renderLeft() {
         const hint = isElectron
             ? "or click Browse to choose a folder or files"
             : "or enter a folder path above, or click Browse, then Scan";
+        drawn.left.rows = null;
         leftList.innerHTML = `
             <div class="drop-zone active" id="drop-zone">
                 <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2" opacity="0.25">
@@ -5051,59 +6131,9 @@ function renderLeft() {
         return;
     }
 
-    let html = "";
-    for (let i = 0; i < scannedFiles.length; i++) {
-        const f = scannedFiles[i];
-        const checked = selectedSet.has(i) ? "checked" : "";
-        const dimCls = selectedSet.has(i) ? "" : " row-dim";
-        const sizeTag = f.size ? `<span class="tag tag-size" title="File size">${fmt(f.size)}</span>` : "";
-        const musicTag = f.media_type === "music" ? `<span class="tag music" title="Audio file — matches via MusicBrainz">♪</span>` : "";
-        // Detection details (type, SxE, quality) live in the row tooltip and
-        // the "View metadata" dialog; rows stay clean: checkbox + name + size.
-        const tip = [f.path,
-                     f.media_type === "series" ? "TV" : f.media_type === "movie" ? "Film" : f.media_type === "music" ? "Music" : "",
-                     f.season != null ? `S${String(f.season).padStart(2,"0")}E${String(f.episode).padStart(2,"0")}` : "",
-                     f.video_format || ""].filter(Boolean).join("  ·  ");
-
-        html += `<div class="row-item${rowHiddenCls(i)}${dimCls}" data-idx="${i}" draggable="true"
-                      role="option" tabindex="-1" aria-selected="${selectedSet.has(i)}"
-                      aria-label="${esc(f.filename)}"
-                      onmouseenter="R.hoverRow(${i})" onmouseleave="R.unhoverRow(${i})"
-                      oncontextmenu="R.showContextMenu(event, ${i}, 'left')"
-                      ondragstart="R.dragStart(event, ${i}, 'left')"
-                      ondragover="R.dragOver(event, ${i}, 'left')"
-                      ondrop="R.drop(event, ${i}, 'left')"
-                      ondragend="R.dragEnd(event)">
-            <div class="row-cb"><input type="checkbox" ${checked} data-idx="${i}" aria-label="Select ${esc(f.filename)}"></div>
-            <span class="row-text original" title="${esc(tip)}">${esc(f.filename)}</span>
-            <div class="row-tags">${musicTag}${sizeTag}</div>
-        </div>`;
-    }
-    leftList.innerHTML = html;
-
-    // Checkbox listeners
-    leftList.querySelectorAll('input[type="checkbox"]').forEach(cb => {
-        cb.addEventListener("change", e => {
-            const idx = parseInt(e.target.dataset.idx);
-            if (e.target.checked) selectedSet.add(idx);
-            else selectedSet.delete(idx);
-            e.target.closest(".row-item")?.classList.toggle("row-dim", !e.target.checked);
-            updateFooter();
-        });
-    });
-
-    // Row click → set keyboard focus (ignore checkbox clicks)
-    leftList.querySelectorAll(".row-item[data-idx]").forEach(el => {
-        el.addEventListener("click", e => {
-            if (e.target.tagName === "INPUT") return;
-            focusRow(parseInt(el.dataset.idx));
-        });
-    });
-
-    // Restore focused row highlight after re-render
-    if (focusedIdx !== null && focusedIdx < scannedFiles.length) {
-        leftList.querySelector(`.row-item[data-idx="${focusedIdx}"]`)?.classList.add("row-focused");
-    }
+    drawRows(leftList, drawn.left, leftRowHtml, wireLeftRows, wireLeftRow);
+    markFocusedRow();        // the highlight is not part of a row's markup
+    measureRowHeight();
 
     updateFooter();
 }
@@ -5114,112 +6144,106 @@ const ICON_REV  = `<svg class="ric rev" width="13" height="13" viewBox="0 0 24 2
 const ICON_NONE = `<svg class="ric none" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-label="No match"><circle cx="12" cy="12" r="10"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg>`;
 const PENCIL_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>`;
 
+function rightRowHtml(i) {
+    const m = matchResults[i];
+    // Show file size on every result row — matched OR not — so duplicates can
+    // be compared and the right copy kept. Source: scannedFiles[i].size (already
+    // returned by /api/scan and /api/scan-batch).
+    const fsize = scannedFiles[i]?.size;
+    const sizeTag = fsize ? `<span class="tag tag-size" title="File size">${fmt(fsize)}</span>` : "";
+
+    /* ── Not yet attempted (scan done, match not run) ── */
+    if (!m) {
+        return `<div class="row-item${rowHiddenCls(i)}" data-idx="${i}"
+                      data-on-mouseenter="hoverRow ${i}" data-on-mouseleave="unhoverRow ${i}"
+                      data-on-contextmenu="showContextMenu event ${i} right"
+                      data-on-dblclick="startInlineEdit ${i}">
+            <span class="row-text unmatched">—</span>
+            <div class="row-tags">${sizeTag}</div>
+            <button class="row-edit-btn" title="Set name manually (double-click or F2)"
+                    data-on-click="stop startInlineEdit ${i}">${PENCIL_SVG}</button>
+        </div>`;
+    }
+
+    /* ── Auto-matched or manually named ── */
+    if (m.matched) {
+        const isManual = !!m.manual;
+        // Status icon replaces the old %-score tag: check = high confidence
+        // or manual, triangle = needs review. Exact score + per-metric
+        // breakdown remain in the right-click "View metadata" dialog.
+        const isHigh = !needsReview(m);
+        const icon = isHigh && !m.execution_error ? ICON_OK : ICON_REV;
+        const manualTag = isManual ? `<span class="tag manual">manual</span>` : "";
+
+        // For rename (in-place) show only the filename, not the full template path
+        const displayName = elAction.value === "rename"
+            ? (m.new_name || "")
+            : (m.preview || m.new_name || "");
+
+        // Rich tooltip: full path + matched show/episode metadata
+        let tip = m.new_path || displayName;
+        if (!isManual && m.metadata?.show) {
+            tip += `\n${m.metadata.show} • S${String(m.metadata.season||0).padStart(2,"0")}E${String(m.metadata.episode||0).padStart(2,"0")}`;
+            if (m.metadata.title) tip += ` • ${m.metadata.title}`;
+        } else if (!isManual && m.metadata?.title) {
+            tip += `\n${m.metadata.title}${m.metadata.year ? " (" + m.metadata.year + ")" : ""}`;
+        }
+        tip += `\nConfidence: ${Math.round(m.score * 100)}%`;
+        if (!isHigh) tip += `\n${reviewNote(m)}`;
+        // The server's own sentence, when it has one (both years of a
+        // conflict, for instance) — on a pick as well as on a hold.
+        if (m.reason) tip += `\n${m.reason}`;
+        if (m.runner_up && m.runner_up.name) tip += `\n${runnerUpNote(m.runner_up)}`;
+        if (m.show_evidence) tip += `\n${showEvidenceNote(m.show_evidence)}`;
+        if (m.execution_error) tip += `\nLast attempt: ${m.execution_error}`;
+
+        return `<div class="row-item${rowHiddenCls(i)}" data-idx="${i}" draggable="true"
+                      data-on-mouseenter="hoverRow ${i}" data-on-mouseleave="unhoverRow ${i}"
+                      data-on-contextmenu="showContextMenu event ${i} right"
+                      data-on-dragstart="dragStart event ${i} right"
+                      data-on-dragover="dragOver event ${i} right"
+                      data-on-drop="drop event ${i} right"
+                      data-on-dragend="dragEnd event"
+                      data-on-dblclick="startInlineEdit ${i}">
+            ${icon}
+            <span class="row-text newname" title="${esc(tip)}">${esc(displayName)}</span>
+            <div class="row-tags">
+                ${manualTag}
+                ${m.execution_error ? `<span class="tag" title="${esc(m.execution_error)}">Retry: ${esc(m.execution_error)}</span>` : ""}
+                ${m.plan_error ? `<span class="tag tag-held" title="${esc(m.plan_error)}">Held</span>` : ""}
+                ${sizeTag}
+                <button class="row-edit-btn" title="Edit name (double-click or F2)"
+                        data-on-click="stop startInlineEdit ${i}">${PENCIL_SVG}</button>
+            </div>
+        </div>`;
+    }
+
+    /* ── Match attempted, failed → prominent edit CTA ── */
+    return `<div class="row-item row-unmatched-cta${rowHiddenCls(i)}" data-idx="${i}"
+                  data-on-mouseenter="hoverRow ${i}" data-on-mouseleave="unhoverRow ${i}"
+                  data-on-contextmenu="showContextMenu event ${i} right"
+                  data-on-dblclick="startInlineEdit ${i}">
+        ${ICON_NONE}
+        <span class="row-text unmatched" title="${esc(m.reason || "")}">${esc(m.reason || "No match — name manually")}</span>
+        <div class="row-tags">${sizeTag}</div>
+        <button class="row-edit-btn row-edit-btn-cta" title="Name this file manually"
+                data-on-click="stop startInlineEdit ${i}">${PENCIL_SVG} Edit</button>
+    </div>`;
+}
+
 function renderRight() {
     const matched = matchResults.filter(r => r && r.matched).length;
     rightCount.textContent = matched;
 
     if (matchResults.every(r => r === null)) {
+        drawn.right.rows = null;
+        inlineEditing = null;
         rightList.innerHTML = `<div class="empty-right"><p>Click <strong>Match</strong> to look up metadata</p><p class="drop-hint" style="margin-top:6px">Right-click or press F2 to name files manually</p></div>`;
         return;
     }
 
-    let html = "";
-    for (let i = 0; i < scannedFiles.length; i++) {
-        const m = matchResults[i];
-        // Show file size on every result row — matched OR not — so duplicates can
-        // be compared and the right copy kept. Source: scannedFiles[i].size (already
-        // returned by /api/scan and /api/scan-batch).
-        const fsize = scannedFiles[i]?.size;
-        const sizeTag = fsize ? `<span class="tag tag-size" title="File size">${fmt(fsize)}</span>` : "";
-
-        /* ── Not yet attempted (scan done, match not run) ── */
-        if (!m) {
-            html += `<div class="row-item${rowHiddenCls(i)}" data-idx="${i}"
-                          onmouseenter="R.hoverRow(${i})" onmouseleave="R.unhoverRow(${i})"
-                          oncontextmenu="R.showContextMenu(event, ${i}, 'right')"
-                          ondblclick="R.startInlineEdit(${i})">
-                <span class="row-text unmatched">—</span>
-                <div class="row-tags">${sizeTag}</div>
-                <button class="row-edit-btn" title="Set name manually (double-click or F2)"
-                        onclick="event.stopPropagation();R.startInlineEdit(${i})">${PENCIL_SVG}</button>
-            </div>`;
-            continue;
-        }
-
-        /* ── Auto-matched or manually named ── */
-        if (m.matched) {
-            const isManual = !!m.manual;
-            // Status icon replaces the old %-score tag: check = high confidence
-            // or manual, triangle = needs review. Exact score + per-metric
-            // breakdown remain in the right-click "View metadata" dialog.
-            const isHigh = isManual || m.pinned || m.score >= REVIEW_CONFIDENCE;
-            const icon = isHigh && !m.execution_error ? ICON_OK : ICON_REV;
-            const manualTag = isManual ? `<span class="tag manual">manual</span>` : "";
-
-            // For rename (in-place) show only the filename, not the full template path
-            const displayName = elAction.value === "rename"
-                ? (m.new_name || "")
-                : (m.preview || m.new_name || "");
-
-            // Rich tooltip: full path + matched show/episode metadata
-            let tip = m.new_path || displayName;
-            if (!isManual && m.metadata?.show) {
-                tip += `\n${m.metadata.show} • S${String(m.metadata.season||0).padStart(2,"0")}E${String(m.metadata.episode||0).padStart(2,"0")}`;
-                if (m.metadata.title) tip += ` • ${m.metadata.title}`;
-            } else if (!isManual && m.metadata?.title) {
-                tip += `\n${m.metadata.title}${m.metadata.year ? " (" + m.metadata.year + ")" : ""}`;
-            }
-            tip += `\nConfidence: ${Math.round(m.score * 100)}%`;
-            if (m.execution_error) tip += `\nLast attempt: ${m.execution_error}`;
-
-            html += `<div class="row-item${rowHiddenCls(i)}" data-idx="${i}" draggable="true"
-                          onmouseenter="R.hoverRow(${i})" onmouseleave="R.unhoverRow(${i})"
-                          oncontextmenu="R.showContextMenu(event, ${i}, 'right')"
-                          ondragstart="R.dragStart(event, ${i}, 'right')"
-                          ondragover="R.dragOver(event, ${i}, 'right')"
-                          ondrop="R.drop(event, ${i}, 'right')"
-                          ondragend="R.dragEnd(event)"
-                          ondblclick="R.startInlineEdit(${i})">
-                ${icon}
-                <span class="row-text newname" title="${esc(tip)}">${esc(displayName)}</span>
-                <div class="row-tags">
-                    ${manualTag}
-                    ${m.execution_error ? `<span class="tag" title="${esc(m.execution_error)}">Retry: ${esc(m.execution_error)}</span>` : ""}
-                    ${m.plan_error ? `<span class="tag tag-held" title="${esc(m.plan_error)}">Held</span>` : ""}
-                    ${sizeTag}
-                    <button class="row-edit-btn" title="Edit name (double-click or F2)"
-                            onclick="event.stopPropagation();R.startInlineEdit(${i})">${PENCIL_SVG}</button>
-                </div>
-            </div>`;
-            continue;
-        }
-
-        /* ── Match attempted, failed → prominent edit CTA ── */
-        html += `<div class="row-item row-unmatched-cta${rowHiddenCls(i)}" data-idx="${i}"
-                      onmouseenter="R.hoverRow(${i})" onmouseleave="R.unhoverRow(${i})"
-                      oncontextmenu="R.showContextMenu(event, ${i}, 'right')"
-                      ondblclick="R.startInlineEdit(${i})">
-            ${ICON_NONE}
-            <span class="row-text unmatched" title="${esc(m.reason || "")}">${esc(m.reason || "No match — name manually")}</span>
-            <div class="row-tags">${sizeTag}</div>
-            <button class="row-edit-btn row-edit-btn-cta" title="Name this file manually"
-                    onclick="event.stopPropagation();R.startInlineEdit(${i})">${PENCIL_SVG} Edit</button>
-        </div>`;
-    }
-    rightList.innerHTML = html;
-
-    // Row click → set keyboard focus
-    rightList.querySelectorAll(".row-item[data-idx]").forEach(el => {
-        el.addEventListener("click", e => {
-            if (e.target.closest(".row-edit-btn")) return;
-            focusRow(parseInt(el.dataset.idx));
-        });
-    });
-
-    // Restore focused row highlight after re-render
-    if (focusedIdx !== null && focusedIdx < scannedFiles.length) {
-        rightList.querySelector(`.row-item[data-idx="${focusedIdx}"]`)?.classList.add("row-focused");
-    }
+    drawRows(rightList, drawn.right, rightRowHtml, wireRightRows, wireRightRow);
+    markFocusedRow();
 
     updateFooter();
 }
@@ -5281,7 +6305,10 @@ function createContextMenu() {
             case "meta":   R.showMetadata(ctxIdx); break;
             case "clear":  R.clearManual(ctxIdx); break;
             case "shift":  R.shiftEpisodes(ctxIdx); break;
+            case "by-title": R.matchByEpisodeTitle(ctxIdx); break;
             case "order":  R.episodeOrder(ctxIdx); break;
+            case "episode": R.chooseEpisode(ctxIdx); break;
+            case "relookup": R.lookUpAgain(ctxIdx); break;
         }
     });
     document.body.appendChild(menu);
@@ -5406,6 +6433,21 @@ function showContextMenu(e, idx, pane) {
         if (f && f.media_type === "series" && typeof f.episode === "number") {
             html += `<div class="ctx-sep"></div>`;
             html += `<div class="ctx-item" data-act="shift">↔ Shift episode numbers…</div>`;
+            if (m?.title_evidence?.points_to) {
+                html += `<div class="ctx-item" data-act="by-title">Use the episode its title names (${esc(m.title_evidence.points_to_title || "")})</div>`;
+            }
+        }
+        // Named from an earlier confirmed rename, without asking a
+        // provider. This asks again.
+        if (m?.reused) {
+            html += `<div class="ctx-item" data-act="relookup">↻ Look up again (remembered ${esc((m.reused.saved || "").slice(0, 10))})</div>`;
+        }
+        // One file, one episode: the fix for a single wrong number, where
+        // Shift would move the whole group.
+        if (f && f.media_type !== "music" && (f.media_type === "series" || f.correction
+                                               || m?.metadata?.show_id)) {
+            const from = m?.corrected?.detected;
+            html += `<div class="ctx-item" data-act="episode">🎯 Choose episode…${from ? ` (now corrected from ${esc(from)})` : ""}</div>`;
         }
         // An order belongs to a provider SHOW, so it can only be offered once
         // this row has been matched to one.
@@ -5514,7 +6556,7 @@ async function showSavedReviews() {
                 manual names so you can stop and come back.
             </p>
             <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
-                <button class="glass-btn btn-scan" onclick="R.closeModal()">Close</button>
+                <button class="glass-btn btn-scan" data-on-click="closeModal">Close</button>
             </div>`;
         wirePlanActions();
         return;
@@ -5694,9 +6736,9 @@ async function matchWithPick({ event, body, startingStatus, done }) {
 }
 
 window.R = {
-    // Inline onclick handlers run in GLOBAL scope, where the IIFE-local
-    // `modalOverlay` / `hideContextMenu` are not visible. Routing them through
-    // the global `R` object is what makes Cancel/Close/Done buttons work.
+    // What markup may name in a data-on-<event> attribute (see
+    // runDeclaredHandler). Nothing here is reached through an inline
+    // on<event> attribute: the page's policy does not allow inline script.
     closeModal() { closeModal(); },
     hideMenu() { hideContextMenu(); },
     hoverRow(idx) {
@@ -6013,7 +7055,7 @@ window.R = {
             modalBody.innerHTML = `
                 <p style="color:var(--txt2);font-size:12px;line-height:1.6">${esc(capability.reason)}</p>
                 <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
-                    <button class="glass-btn btn-scan" onclick="R.closeModal()">Close</button>
+                    <button class="glass-btn btn-scan" data-on-click="closeModal">Close</button>
                 </div>`;
             openModal();
             return;
@@ -6043,7 +7085,7 @@ window.R = {
         } catch (err) {
             modalBody.innerHTML = `<p class="browse-error">${esc(err.message)}</p>
                 <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
-                    <button class="glass-btn btn-scan" onclick="R.closeModal()">Close</button>
+                    <button class="glass-btn btn-scan" data-on-click="closeModal">Close</button>
                 </div>`;
             return;
         }
@@ -6063,7 +7105,7 @@ window.R = {
                     Nothing was changed. The name this row already had is untouched.
                 </p>
                 <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
-                    <button class="glass-btn btn-scan" onclick="R.closeModal()">Close</button>
+                    <button class="glass-btn btn-scan" data-on-click="closeModal">Close</button>
                 </div>`;
             return;
         }
@@ -6294,7 +7336,7 @@ window.R = {
             </div>
             ${review ? `<p style="margin-top:8px;font-size:11px;color:var(--amber)">${review} file${review === 1 ? "" : "s"} could not be placed confidently — those rows are applied but left <strong>unselected</strong>, so Rename skips them until you say otherwise.</p>` : ""}
             <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px">
-                <button class="glass-btn" onclick="R.closeModal()">Cancel</button>
+                <button class="glass-btn" data-on-click="closeModal">Cancel</button>
                 <button class="glass-btn btn-scan" id="release-apply">Use this release</button>
             </div>`;
         $id("release-apply").addEventListener("click", () => R.applyRelease());
@@ -6434,7 +7476,7 @@ window.R = {
                         ${overview}
                     </div>
                     <button class="glass-btn btn-primary" style="padding:4px 12px;font-size:11px"
-                            onclick="R.pickSearchResult(${idx}, ${ci})">Select</button>
+                            data-on-click="pickSearchResult ${idx} ${ci}">Select</button>
                 </div>`;
             });
             html += `</div>`;
@@ -6642,7 +7684,10 @@ window.R = {
     
     exportHistoryCsv() { exportHistoryCsv(); },
     shiftEpisodes(idx) { return shiftEpisodes(idx); },
+    matchByEpisodeTitle(idx) { return matchByEpisodeTitle(idx); },
     episodeOrder(idx) { return episodeOrder(idx); },
+    chooseEpisode(idx) { return chooseEpisode(idx); },
+    lookUpAgain(idx) { return lookUpAgain(idx); },
     showAllHistory() {
         showHistory(1000);
     },
@@ -6695,11 +7740,17 @@ window.R = {
             prefill = curDot > 0 ? cur.slice(0, curDot) : cur;
         }
 
+        // F2 on the focused row, which may have been scrolled away from.
+        if (!rightList.querySelector(`.row-item[data-idx="${idx}"]`)) revealRow(idx);
         const rowEl = rightList.querySelector(`.row-item[data-idx="${idx}"]`);
         if (!rowEl || rowEl.classList.contains("editing")) return;
 
         rowEl.classList.add("editing");
         rowEl.draggable = false;
+        // This row now shows an editor, not what was drawn for it — and it
+        // stays that way through any render until the edit ends.
+        inlineEditing = f;
+        forgetDrawnRow(drawn.right, idx);
         rowEl.innerHTML = `
             <div class="row-icon">${fileIcon("edit")}</div>
             <div style="flex:1;min-width:0;display:flex;align-items:center;gap:4px;overflow:hidden">
@@ -6719,7 +7770,7 @@ window.R = {
             const current = scannedFiles.indexOf(f);
             if (gen === sessionGen && current >= 0) R.commitInlineEdit(current, input.value);
         };
-        const cancel  = () => renderRight();
+        const cancel  = () => { inlineEditing = null; renderRight(); };
 
         input.addEventListener("keydown", e => {
             // Prevent global shortcuts (Delete, Ctrl+A, Esc) from firing while typing
@@ -6737,6 +7788,7 @@ window.R = {
         if (activeJob?.kind === "rename") return;
         const f = scannedFiles[idx];
         if (!f) return;
+        inlineEditing = null;
         if (!rawStem.trim()) { renderRight(); return; }   // empty → cancel
 
         // The backend decides where a hand-typed name lands, by the same
@@ -6821,6 +7873,11 @@ function updateGoTop() {
 }
 leftList.addEventListener("scroll", updateGoTop);
 rightList.addEventListener("scroll", updateGoTop);
+leftList.addEventListener("scroll", onPaneScroll);
+rightList.addEventListener("scroll", onPaneScroll);
+window.addEventListener("resize", onViewportChange);
+// A web font arriving changes the height the rows were measured at.
+document.fonts?.ready?.then(onViewportChange);
 btnGoTop?.addEventListener("click", () => {
     // Scrolling the left pane smoothly drags the right pane along via the sync
     // handler above; scroll both explicitly so it works regardless of focus.
@@ -6848,6 +7905,67 @@ document.querySelectorAll(".preset-btn[data-template]").forEach(btn => {
    the reference card — the same scroll-to mechanism the update banner uses. */
 $id("tokens-link")?.addEventListener("click", () => showSettings("tokens"));
 
+/* Ticking one row is the explicit choice a suggestion waits for; unticking
+   takes it back. A suggestion that needs a correction is told so instead —
+   the tick still selects the file, so it can be matched again. */
+function approveByTick(idx, checked) {
+    const m = matchResults[idx];
+    if (!needsReview(m)) return;
+    if (needsCorrection(m)) {
+        if (!checked) return;
+        status(`${scannedFiles[idx].filename} will not be renamed until it is corrected: ${reviewReasons(m).join("; ")}.`);
+        hideStatusLater(4500);
+        return;
+    }
+    m.approved = checked;
+    renderRight();
+}
+
+/* What an automatic choice was chosen over — kept so "why this one?" has an
+   answer that names the alternative. */
+function runnerUpNote(other) {
+    const year = other.year ? ` (${other.year})` : "";
+    const fit = typeof other.closeness === "number" ? `, ${Math.round(other.closeness * 100)}% fit` : "";
+    return `Chosen over: ${other.name}${year}${fit}`;
+}
+
+/* Episode titles as evidence, in words. */
+function episodeTitleNote(candidate) {
+    const agree = candidate.title_agreements, differ = candidate.title_disagreements || 0;
+    const plural = n => `${n} episode title${n === 1 ? "" : "s"}`;
+    if (!agree && !differ) return "no episode titles to compare";
+    if (!differ) return `${plural(agree)} agree${agree === 1 ? "s" : ""}`;
+    return `${plural(agree)} agree${agree === 1 ? "s" : ""}, ${differ} do${differ === 1 ? "es" : ""} not`;
+}
+
+function showEvidenceNote(evidence) {
+    const agreed = (evidence.agreed || []).map(a => `${a.position} ${a.title}`).join(", ");
+    const over = (evidence.over || []).length ? ` (not ${evidence.over.join(", ")})` : "";
+    return `Show chosen by its episode titles: ${agreed}${over}`;
+}
+
+/* A file whose title names another episode than its number: try the title's
+   episode instead. One file, re-matched — the user asked for exactly this
+   reading of exactly this file, and nothing else is renumbered. */
+function matchByEpisodeTitle(idx) {
+    if (activeJob) return;
+    const file = scannedFiles[idx];
+    const named = matchResults[idx]?.title_evidence?.points_to;
+    if (!file || !Array.isArray(named)) return;
+    [file.season, file.episode] = named;
+    file.episode_end = null;
+    file.absolute = null;
+    window._pendingMatchFiles = [file];
+    status(`Trying S${String(named[0]).padStart(2, "0")}E${String(named[1]).padStart(2, "0")} for ${file.filename} — re-matching…`);
+    doMatch();
+}
+
+function reviewNote(m) {
+    const reasons = reviewReasons(m).join("; ") || "confidence is below the review threshold";
+    if (needsCorrection(m)) return `Needs a correction before it can be renamed: ${reasons}`;
+    return m.approved ? `Approved by you (was held: ${reasons})` : `Suggestion — tick the file to include it: ${reasons}`;
+}
+
 /* ─── Bulk selection actions (operate on the left-pane checkboxes) ── */
 function bulkSelect(predicate) {
     selectedSet = new Set();
@@ -6858,8 +7976,7 @@ function bulkSelect(predicate) {
     renderRight();
 }
 $id("bulk-matched")?.addEventListener("click", () => bulkSelect(m => !!(m && m.matched)));
-$id("bulk-high")?.addEventListener("click", () => bulkSelect(m =>
-    !!(m && m.matched && (m.manual || m.pinned || m.score >= REVIEW_CONFIDENCE))));
+$id("bulk-high")?.addEventListener("click", () => bulkSelect(m => !!(m && m.matched && !needsReview(m))));
 $id("bulk-clear-unmatched")?.addEventListener("click", () => {
     // Deselect rows that have no match; leave matched selections untouched.
     for (let i = 0; i < scannedFiles.length; i++) {
@@ -7031,8 +8148,8 @@ function moveRowFocus(step) {
     const next = at < 0
         ? (step > 0 ? visible[0] : visible[visible.length - 1])
         : visible[Math.min(Math.max(at + step, 0), visible.length - 1)];
+    revealRow(next);
     focusRow(next);
-    leftList.querySelector(`.row-item[data-idx="${next}"]`)?.scrollIntoView({ block: "nearest" });
 }
 
 function markRemapSource() {
@@ -7234,6 +8351,49 @@ function fileIcon(type) {
         <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="13 2 13 9 20 9"/>
     </svg>`;
 }
+
+/* ─── Declared handlers ───────────────────────────────────── */
+// Markup names its handler as data-on-<event>="method argument…" — or
+// "stop method argument…" to keep the event from the listeners beneath —
+// instead of carrying script in an on<event> attribute. That is what lets
+// the Content-Security-Policy refuse inline script altogether.
+const DECLARED_EVENTS = ["click", "dblclick", "contextmenu", "dragstart", "dragover",
+                         "drop", "dragend", "mouseenter", "mouseleave"];
+// These do not bubble: only the element itself may answer for them.
+const UNBUBBLED_EVENTS = new Set(["mouseenter", "mouseleave"]);
+const STOP_WORD = "stop";
+const EVENT_WORD = "event";
+const WHOLE_NUMBER = /^-?\d+$/;
+
+function declaredArgument(word, event) {
+    if (word === EVENT_WORD) return event;
+    return WHOLE_NUMBER.test(word) ? Number(word) : word;
+}
+
+function declaringElement(event) {
+    const attribute = `data-on-${event.type}`;
+    const target = event.target;
+    if (!target || typeof target.closest !== "function") return null;
+    if (UNBUBBLED_EVENTS.has(event.type)) return target.hasAttribute(attribute) ? target : null;
+    return target.closest(`[${attribute}]`);
+}
+
+function runDeclaredHandler(event) {
+    const element = declaringElement(event);
+    if (!element) return;
+    const words = element.getAttribute(`data-on-${event.type}`).split(" ").filter(Boolean);
+    if (words[0] === STOP_WORD) {
+        event.stopPropagation();
+        words.shift();
+    }
+    const [method, ...rest] = words;
+    if (!Object.hasOwn(window.R, method)) return;
+    window.R[method](...rest.map(word => declaredArgument(word, event)));
+}
+
+// Capture phase: mouseenter/mouseleave never bubble up to the document, and
+// "stop" has to act before the listeners on the panes.
+DECLARED_EVENTS.forEach(type => document.addEventListener(type, runDeclaredHandler, true));
 
 /* ─── Init ────────────────────────────────────────────────── */
 renderLeft();             // build-aware empty state (replaces the static drop-zone)

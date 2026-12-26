@@ -8,7 +8,8 @@ scan, rename, settings and history to the whole LAN with no identity at all.
 The rules under test, in the order they apply:
   1. a cross-site request is refused whatever else it carries;
   2. a configured token must match;
-  3. without a token, only loopback is served.
+  3. without a token, loopback is served and everyone else has to sign in
+     (the sign-in itself is covered in test_login.py).
 """
 
 import sys
@@ -51,6 +52,8 @@ def isolated(tmp_path, monkeypatch):
     from app.core.history import RenameHistory
     (tmp_path / "history.json").write_text("[]", encoding="utf-8")
     monkeypatch.setattr(main, "history", RenameHistory(tmp_path / "history.json"))
+    # A refused remote request creates the sign-in password; it belongs here.
+    monkeypatch.setenv("CINESORT_DATA_DIR", str(tmp_path))
     monkeypatch.delenv("CINESORT_TOKEN", raising=False)
     monkeypatch.delenv(ALLOW_UNAUTHENTICATED, raising=False)
     monkeypatch.delenv("CINESORT_ALLOWED_ORIGINS", raising=False)
@@ -190,12 +193,9 @@ def test_a_token_lets_a_remote_client_in(isolated, monkeypatch):
 def test_a_remote_client_without_a_token_is_refused(isolated, method, path, body):
     response = lan_client().request(method, path, json=body)
 
-    assert response.status_code == 403
-    detail = response.json()["detail"]
-    # The migration path has to be in the refusal itself: this is what an
-    # existing LAN install sees after upgrading.
-    assert "CINESORT_TOKEN" in detail
-    assert ALLOW_UNAUTHENTICATED in detail
+    assert response.status_code == 401
+    # What makes the page show its sign-in screen instead of an error.
+    assert response.json()["sign_in"] is True
 
 
 def test_a_rebinding_host_cannot_reach_a_tokenless_instance(isolated):
@@ -204,7 +204,7 @@ def test_a_rebinding_host_cannot_reach_a_tokenless_instance(isolated):
     victim's own browser — so this is the case only the Host check stops."""
     response = lan_client("attacker.example", peer=LOOPBACK_CLIENT).get("/api/browse")
 
-    assert response.status_code == 403
+    assert response.status_code == 401
 
 
 @pytest.mark.parametrize("method, path, body", GUARDED)
@@ -215,8 +215,7 @@ def test_a_spoofed_loopback_host_from_another_machine_is_refused(isolated, metho
     against a real server before this was fixed."""
     response = lan_client("127.0.0.1").request(method, path, json=body)
 
-    assert response.status_code == 403
-    assert "CINESORT_TOKEN" in response.json()["detail"]
+    assert response.status_code == 401
 
 
 def test_a_spoofed_host_cannot_reach_the_health_check(isolated, monkeypatch):
@@ -445,3 +444,33 @@ def test_the_app_installs_the_limit_at_the_batch_size():
 
     assert installed and installed[0].kwargs["max_bytes"] == main.MAX_REQUEST_BYTES
     assert main.MAX_REQUEST_BYTES == main.MAX_BATCH_FILES * main.MAX_ITEM_BYTES
+
+
+# ── Protective headers on every answer ───────────────────────────────────
+#
+# Only the page carried them. Its stylesheet, its scripts, its logo and every
+# JSON answer went out with none, so each could be type-sniffed, framed or
+# pulled into another site's page.
+
+@pytest.mark.parametrize("path", ["/", "/static/app.js", "/static/style.css",
+                                  "/CineSort.png", "/api/version", "/api/no-such-route"])
+def test_every_answer_carries_the_protective_headers(path):
+    response = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT).get(path)
+
+    for name, value in main.RESPONSE_HEADERS.items():
+        assert response.headers.get(name) == value, f"{path} lacks {name}"
+
+
+def test_a_refused_request_carries_them_too(isolated):
+    response = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT).get(
+        "/api/history", headers={"Origin": "https://attacker.example"})
+
+    assert response.status_code >= 400
+    assert response.headers.get("X-Content-Type-Options") == "nosniff"
+
+
+def test_the_page_sends_each_header_once_and_keeps_its_policy():
+    response = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT).get("/")
+
+    assert response.headers.get_list("X-Content-Type-Options") == ["nosniff"]
+    assert response.headers["Content-Security-Policy"] == main.CONTENT_SECURITY_POLICY

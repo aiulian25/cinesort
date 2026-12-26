@@ -294,3 +294,98 @@ def test_a_move_plan_within_one_filesystem_forecasts_nothing(client, library):
     }).json()
 
     assert plan["capacity"]["bytes_needed"] == 0
+
+
+# ── CS-024: a forecast asks about each destination folder once ───────────
+
+def counted_devices(monkeypatch, devices=None):
+    """Record every path whose filesystem is asked for. `devices` maps a
+    path prefix to a device number; anything else is asked for real."""
+    asked, real = [], capacity.device_of
+
+    def device_of(path):
+        asked.append(str(path))
+        for prefix, device in (devices or {}).items():
+            if str(path).startswith(prefix):
+                return device
+        return real(path)
+
+    monkeypatch.setattr(capacity, "device_of", device_of)
+    return asked
+
+
+def test_files_bound_for_one_folder_ask_which_filesystem_it_is_on_once(library, monkeypatch):
+    sources, target = library / "downloads", library / "library"
+    asked = counted_devices(monkeypatch)
+    operations = [operation(sources / f"{n}.mkv", target / "Show" / f"E{n:02d}.mkv")
+                  for n in range(1, 41)]
+
+    capacity.forecast(operations, "move")
+
+    folder = str(target / "Show")
+    assert asked.count(folder) == 1
+    assert len(asked) == 40 + 1                              # each source, and the folder
+
+
+def test_every_source_is_still_asked_about_itself(library, monkeypatch):
+    """Two files in one folder, one of them a link to another disk: the
+    folder's filesystem is not the file's, so nothing is assumed for it."""
+    sources, target = library / "downloads", library / "library"
+    asked = counted_devices(monkeypatch, {str(sources / "linked.mkv"): 777})
+    operations = [operation(sources / "plain.mkv", target / "plain.mkv"),
+                  operation(sources / "linked.mkv", target / "linked.mkv")]
+
+    forecast = capacity.forecast(operations, "move")
+
+    assert str(sources / "plain.mkv") in asked and str(sources / "linked.mkv") in asked
+    assert forecast["bytes_needed"] == GIGABYTE              # only the one that crosses
+
+
+def test_a_filesystem_mounted_inside_the_destination_is_its_own_answer(library, monkeypatch):
+    """/library and /library/Archive on different devices: a folder's answer
+    is never borrowed by a folder below it."""
+    sources, target = library / "downloads", library / "library"
+    counted_devices(monkeypatch, {str(target / "Archive"): 555})
+    operations = [operation(sources / "a.mkv", target / "Show" / "a.mkv"),
+                  operation(sources / "b.mkv", target / "Archive" / "Old" / "b.mkv")]
+
+    forecast = capacity.forecast(operations, "move")
+    by_folder = {entry["path"]: entry for entry in forecast["destinations"]}
+
+    assert by_folder[str(target / "Show")]["bytes_needed"] == 0
+    assert by_folder[str(target / "Archive" / "Old")]["bytes_needed"] == GIGABYTE
+    assert by_folder[str(target / "Archive" / "Old")]["device"] == 555
+
+
+def test_a_folder_whose_filesystem_cannot_be_read_stays_unknown(library, monkeypatch):
+    sources, target = library / "downloads", library / "library"
+    counted_devices(monkeypatch, {str(target): None})
+    operations = [operation(sources / f"{n}.mkv", target / f"{n}.mkv") for n in (1, 2, 3)]
+
+    forecast = capacity.forecast(operations, "move")
+
+    assert forecast["unknown_files"] == 3
+
+
+def test_the_next_forecast_asks_again(library, monkeypatch):
+    sources, target = library / "downloads", library / "library"
+    asked = counted_devices(monkeypatch)
+    operations = [operation(sources / "a.mkv", target / "Show" / "a.mkv")]
+
+    capacity.forecast(operations, "move")
+    capacity.forecast(operations, "move")
+
+    assert asked.count(str(target / "Show")) == 2
+
+
+def test_the_cost_of_one_operation_is_what_it_was_without_a_forecast(library):
+    """operation_cost on its own — the CLI and tests call it directly — still
+    works the destination's filesystem out for itself."""
+    sources, target = library / "downloads", library / "library"
+    source = sources / "a.mkv"
+    source.write_bytes(b"x")
+
+    assert capacity.operation_cost(source, target / "a.mkv", "move", GIGABYTE) == (
+        capacity.SAME_DEVICE_FREE, 0)
+    assert capacity.operation_cost(source, target / "a.mkv", "copy", GIGABYTE) == (
+        capacity.WRITES_BYTES, GIGABYTE)

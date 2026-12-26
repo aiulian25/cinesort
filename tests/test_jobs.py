@@ -339,3 +339,172 @@ def test_a_filesystem_without_locks_does_not_block_the_work(tmp_path, capsys):
 
     assert lock.unsupported is True
     assert "does not support locking" in capsys.readouterr().out
+
+
+# ── CS-017: a watch rule and the window matching at the same time ────────
+
+def test_two_matches_at_once_share_the_provider_limit_and_nothing_else(monkeypatch, tmp_path):
+    """Each job runs its groups side by side, and both jobs are on one event
+    loop. Together they stay inside the provider's limit; each gets its own
+    rows, its own failures and its own progress."""
+    import asyncio
+    from app.api import retry
+    from app.core.cache import provider_cache
+    from tests.test_provider_failures import (
+        FilmProvider, TitledFilms, http_error, titled_file,
+    )
+
+    monkeypatch.setenv("CINESORT_DATA_DIR", str(tmp_path))
+    window_titles = [f"Window{chr(65 + index)}" for index in range(8)]
+    watch_titles = [f"Watch{chr(65 + index)}" for index in range(8)]
+    everything = window_titles + watch_titles
+    provider = TitledFilms(everything, latency={title: 0.005 for title in everything},
+                           failures={"WatchC": http_error(503)})
+    monkeypatch.setattr(main, "tmdb", provider)
+    monkeypatch.setattr(main, "omdb", FilmProvider(enabled=False))
+    monkeypatch.setitem(retry.PROVIDER_CONCURRENCY, "tmdb", 3)
+    provider_cache.clear()
+
+    def request(titles):
+        return main.MatchRequest(datasource="tmdb", files=[
+            titled_file(title, everything.index(title)) for title in titles])
+
+    window_progress, watch_progress = {}, {}
+
+    async def both():
+        return await asyncio.gather(
+            main._match_files_impl(request(window_titles), progress=window_progress),
+            main._match_files_impl(request(watch_titles), progress=watch_progress))
+
+    window, watch = asyncio.run(both())
+
+    assert 1 < provider.peak <= 3                         # overlapped, inside the shared limit
+    assert [row["filename"].split(".")[0] for row in window["results"]] == window_titles
+    assert [row["filename"].split(".")[0] for row in watch["results"]] == watch_titles
+    assert all(row["matched"] for row in window["results"])
+    assert window["provider_failures"] == [] and window["source_errors"] == {}
+    assert [row["matched"] for row in watch["results"]].count(False) == 1
+    assert watch["provider_failures"] and "tmdb" in watch["source_errors"]
+    assert window_progress["current"] == watch_progress["current"] == 8
+
+
+# ── CS-024: the conflict pass is optional, and never on the event loop ───
+
+def films_to_match(monkeypatch, tmp_path, count=3):
+    from app.core.cache import provider_cache
+    from tests.test_provider_failures import FilmProvider, TitledFilms, titled_file
+
+    monkeypatch.setenv("CINESORT_DATA_DIR", str(tmp_path / "data"))
+    titles = [f"Film{chr(65 + index)}" for index in range(count)]
+    monkeypatch.setattr(main, "tmdb", TitledFilms(titles))
+    monkeypatch.setattr(main, "omdb", FilmProvider(enabled=False))
+    provider_cache.clear()
+    return [titled_file(title, index) for index, title in enumerate(titles)]
+
+
+def test_a_match_without_the_conflict_pass_asks_the_disk_about_no_destination(monkeypatch,
+                                                                            tmp_path):
+    import asyncio
+    from app.core import planner
+
+    files = films_to_match(monkeypatch, tmp_path)
+    asked = []
+    real = planner.describe_path
+    monkeypatch.setattr(planner, "describe_path", lambda path: asked.append(path) or real(path))
+
+    data = asyncio.run(main._match_files_impl(
+        main.MatchRequest(files=files, datasource="tmdb", skip_conflicts=True), progress={}))
+
+    assert data["conflicts"] == [] and data["conflicts_skipped"] is True
+    assert all(row["matched"] for row in data["results"])
+    assert asked == []
+
+
+def test_by_default_a_match_still_reports_its_conflicts(monkeypatch, tmp_path):
+    """The CLI and anything else that reads the match's own list get what
+    they always got."""
+    import asyncio
+
+    files = films_to_match(monkeypatch, tmp_path, count=2)
+    library = tmp_path / "library"
+    library.mkdir()
+    (library / "FilmA (2000)").mkdir()
+    (library / "FilmA (2000)" / "FilmA (2000).mkv").write_bytes(b"already here")
+
+    data = asyncio.run(main._match_files_impl(main.MatchRequest(
+        files=files, datasource="tmdb", output_dir=str(library),
+        template="{n} ({y})/{n} ({y})"), progress={}))
+
+    assert data["conflicts_skipped"] is False
+    assert [conflict["type"] for conflict in data["conflicts"]] == ["file_exists"]
+    assert data["conflicts"][0]["existing"]["size"] == len(b"already here")
+
+
+def test_the_conflict_pass_and_the_plan_leave_the_event_loop_free(monkeypatch, tmp_path):
+    """Both ask the disk about every destination. On the event loop that
+    froze progress polling and the cancel button for as long as it took."""
+    import asyncio
+    import threading
+    import time
+
+    files = films_to_match(monkeypatch, tmp_path)
+    loop_thread = threading.current_thread()
+    ran_on = {}
+
+    def slow(name, real):
+        def run(*args, **kwargs):
+            ran_on[name] = threading.current_thread()
+            time.sleep(0.15)
+            return real(*args, **kwargs)
+        return run
+
+    monkeypatch.setattr(main, "_match_conflicts", slow("conflicts", main._match_conflicts))
+    monkeypatch.setattr(main, "_plan_operations", slow("plan", main._plan_operations))
+
+    async def scenario():
+        turns = 0
+
+        async def heartbeat():
+            nonlocal turns
+            while True:
+                turns += 1
+                await asyncio.sleep(0.005)
+
+        beating = asyncio.ensure_future(heartbeat())
+        data = await main._match_files_impl(
+            main.MatchRequest(files=files, datasource="tmdb"), progress={})
+        rows = [main.PlanRow(original=row["original"], file={"path": row["original"]},
+                             metadata=row["metadata"]) for row in data["results"]]
+        await main.plan_rows(main.PlanRequest(rows=rows, template="{n} ({y})", action="move"))
+        beating.cancel()
+        return turns
+
+    turns = asyncio.run(scenario())
+
+    assert ran_on["conflicts"] is not loop_thread and ran_on["plan"] is not loop_thread
+    assert turns > 20                    # the loop kept turning through 0.3 s of disk work
+
+
+def test_a_watch_rule_does_not_ask_for_a_conflict_list_it_never_reads(monkeypatch, tmp_path):
+    import asyncio
+    from app.core.watches import _clean
+
+    folder = tmp_path / "watched"
+    folder.mkdir()
+    (folder / "Show.S01E01.mkv").write_bytes(b"x")
+    monkeypatch.setenv("CINESORT_DATA_DIR", str(tmp_path / "data"))
+    asked_for = []
+
+    async def matched(req, progress=None, **kwargs):
+        asked_for.append(req.skip_conflicts)
+        return {"results": [], "conflicts": [], "selections": []}
+
+    monkeypatch.setattr(main, "_match_files_impl", matched)
+    main._watch_state.clear()
+    rule = _clean({"folder": str(folder), "template": "{n}", "datasource": "tmdb",
+                   "action": "move"}, check_fs=False)
+    for _ in range(main._watch_settle_polls() + 1):
+        asyncio.run(main._watch_one(rule))
+    main._watch_state.clear()
+
+    assert asked_for == [True]

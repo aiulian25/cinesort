@@ -26,13 +26,13 @@ jobs:
     name: Regression suites
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
         with:
           node-version: ${{ env.NODE_VERSION }}
 
@@ -55,7 +55,7 @@ jobs:
     name: Docker image builds and answers
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
       - name: Build from the tracked lock
         run: docker build --build-arg PYTHON_VERSION=${{ env.PYTHON_VERSION }} -t cinesort:ci .
@@ -80,10 +80,13 @@ jobs:
             sleep 2
           done
           docker exec cinesort-ci curl -fsS http://127.0.0.1:8888/api/health
-          # From outside, the API needs the token the container generated on
-          # its first start, and works with it.
+          # From outside, the API asks for a sign-in; the password the app
+          # generated on that first refusal is in the log, and signs in.
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8888/api/prefs)" = 401
-          token="$(docker exec cinesort-ci cat /data/config/token)"
+          password="$(docker logs cinesort-ci 2>&1 | sed -n 's/.*Sign-in password.*: //p' | tail -1)"
+          token="$(curl -fsS -H 'Content-Type: application/json' \
+            -d "{\"password\": \"$password\"}" http://127.0.0.1:8888/api/login \
+            | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
           curl -fsS -H "X-CineSort-Token: $token" http://127.0.0.1:8888/api/prefs >/dev/null
           docker stop cinesort-ci
 
@@ -97,9 +100,9 @@ jobs:
     name: Dependency inventory
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
         with:
           node-version: ${{ env.NODE_VERSION }}
 
@@ -116,9 +119,9 @@ jobs:
       - name: Production JavaScript advisories
         run: npm audit --omit=dev
 
-      # Reported, not enforced: the build chain carries known advisories that
-      # only an electron-builder upgrade clears, and that upgrade has to be
-      # validated against all six package targets. Making this step fail would
-      # leave CI red until then, which teaches people to ignore it.
-      - name: Build-chain advisories (informational)
-        run: npm audit || true
+      # Clean since the move to electron-builder 26 (with tar, minimatch and
+      # semver overridden to their fixed releases in package.json), so a high
+      # or critical advisory in the build chain now fails the job. Lower ones
+      # are printed and left to the next dependency pass.
+      - name: Build-chain advisories
+        run: npm audit --audit-level=high

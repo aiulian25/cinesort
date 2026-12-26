@@ -76,6 +76,24 @@ class _SearchPage:
         return bool(self.total and self.total > self.returned)
 
 
+class SearchResults(list):
+    """Search results, with what their page said about the whole set.
+
+    The page used to be left on the client as `last_search`: one attribute
+    for every search in progress, so two searches at once each overwrote the
+    other's totals. It belongs to the answer it describes.
+    """
+
+    def __init__(self, results=(), page: Optional[_SearchPage] = None):
+        super().__init__(results)
+        self.page = page or _SearchPage(returned=len(self))
+
+
+def _page_of(data: dict) -> _SearchPage:
+    return _SearchPage(returned=len(data.get("results") or []),
+                       total=data.get("total_results"), pages=data.get("total_pages"))
+
+
 def _payload(resp, expect: str = "") -> dict:
     """The JSON object a TMDb response carries.
 
@@ -135,14 +153,10 @@ class TMDbClient:
         resp = await self._client.get("/search/movie", params=params)
         resp.raise_for_status()
         data = _payload(resp, "results")
-        # One page is what this app asks for and all it uses; record what was
-        # left so a caller can say "the first 20 of 134" instead of implying
-        # the list is complete.
-        self.last_search = _SearchPage(
-            returned=len(data.get("results") or []),
-            total=data.get("total_results"),
-            pages=data.get("total_pages"))
-        results = []
+        # One page is what this app asks for and all it uses; the results
+        # carry what was left, so a caller can say "the first 20 of 134"
+        # instead of implying the list is complete.
+        results = SearchResults(page=_page_of(data))
         for item in data.get("results", []):
             if not isinstance(item, dict) or item.get("id") is None:
                 continue        # a row this app cannot address is not a result
@@ -168,11 +182,7 @@ class TMDbClient:
         resp = await self._client.get("/search/tv", params=params)
         resp.raise_for_status()
         data = _payload(resp, "results")
-        self.last_search = _SearchPage(
-            returned=len(data.get("results") or []),
-            total=data.get("total_results"),
-            pages=data.get("total_pages"))
-        results = []
+        results = SearchResults(page=_page_of(data))
         for item in data.get("results", []):
             if not isinstance(item, dict) or item.get("id") is None:
                 continue
@@ -207,8 +217,34 @@ class TMDbClient:
             ))
         return episodes
 
+    async def get_episode_groups(self, tv_id: int) -> list[dict]:
+        """The alternate orders TMDb publishes for a show — DVD, absolute,
+        digital and so on — as summaries. Asked for on demand only: an
+        ordinary match never needs it."""
+        resp = await self._client.get(f"/tv/{tv_id}/episode_groups")
+        resp.raise_for_status()
+        data = _payload(resp, "results")
+        return [{
+            "id": str(item["id"]),
+            "name": item.get("name") or "",
+            "description": item.get("description") or "",
+            "type": item.get("type"),
+            "episode_count": item.get("episode_count") or 0,
+            "group_count": item.get("group_count") or 0,
+        } for item in data["results"] if isinstance(item, dict) and item.get("id")]
+
+    async def get_episode_group(self, group_id: str) -> dict:
+        """One episode group in full: its groups, and in each the episodes
+        with their aired season and episode numbers and their order."""
+        resp = await self._client.get(f"/tv/episode_group/{group_id}")
+        resp.raise_for_status()
+        return _payload(resp, "groups")
+
     async def get_tv_details(self, tv_id: int) -> dict:
-        resp = await self._client.get(f"/tv/{tv_id}")
+        """A show's record, with its ids on other databases under
+        ``external_ids`` — one request for what used to take two."""
+        resp = await self._client.get(
+            f"/tv/{tv_id}", params={"append_to_response": "external_ids"})
         resp.raise_for_status()
         return _payload(resp)
 

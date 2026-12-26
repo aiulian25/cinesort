@@ -17,16 +17,18 @@ Three rules, checked in this order:
 2. **A configured token must match.** The desktop app generates one per launch
    and injects it for its own window, so desktop users never see it. A server
    deployment sets CINESORT_TOKEN.
-3. **Without a token, only loopback is served** — and loopback means the
-   CONNECTION came from this machine, not that the request says so. Both are
-   checked: the socket peer address (which a client cannot choose) and the
-   Host header (which a browser cannot forge, so it is the DNS-rebinding
-   defence). Deciding on Host alone let any non-browser client send
-   `Host: 127.0.0.1` from anywhere and be treated as local.
+3. **Without a token, loopback is served and everyone else signs in** with
+   CineSort's password (app/core/login.py), which answers with a session
+   token carried the same way. Loopback means the CONNECTION came from this
+   machine, not that the request says so. Both are checked: the socket peer
+   address (which a client cannot choose) and the Host header (which a
+   browser cannot forge, so it is the DNS-rebinding defence). Deciding on
+   Host alone let any non-browser client send `Host: 127.0.0.1` from anywhere
+   and be treated as local.
 
-What this is not: a login system. CineSort is a single-user tool, so the token
-is a capability — whoever holds it is the user — and the refusals below are
-worded to tell that user how to get in, not to interrogate them.
+CineSort is a single-user tool, so both tokens are capabilities — whoever
+holds one is the user — and the refusals below are worded to tell that user
+how to get in, not to interrogate them.
 """
 
 import hashlib
@@ -34,7 +36,7 @@ import hmac
 import ipaddress
 import os
 import re
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import urlparse
 
 # The header the UI and the desktop shell send. A query parameter is accepted
@@ -53,11 +55,16 @@ _TOKEN_IN_QUERY = re.compile(rf"([?&]{TOKEN_QUERY}=)[^&#\s\"]*", re.IGNORECASE)
 # Served to anyone: the app shell and its assets carry no data, and the page
 # has to load before it can authenticate anything.
 PUBLIC_PREFIXES = ("/static/",)
-PUBLIC_PATHS = frozenset({"/", "/favicon.ico"})
+# The logo is the page's icon and the face of its sign-in screen.
+PUBLIC_PATHS = frozenset({"/", "/favicon.ico", "/CineSort.png"})
 
 # Served without a token, but only to loopback: the container's own health
 # check, which must not need a secret to say "the process is up".
 LOOPBACK_ONLY_PATHS = frozenset({"/api/health"})
+
+# Where a password is exchanged for the session token. It has to answer a
+# client that holds nothing yet.
+SIGN_IN_PATH = "/api/login"
 
 LOOPBACK_NAMES = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 
@@ -67,13 +74,9 @@ LOOPBACK_NAMES = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 # ignored, so an operator who added one "for safety" was open regardless.
 ALLOW_UNAUTHENTICATED = "CINESORT_ALLOW_UNAUTHENTICATED"
 
-_NO_TOKEN_OFF_LOOPBACK = (
-    "CineSort is reachable from outside this machine but has no token, so it "
-    "will not act on files. Set CINESORT_TOKEN to a secret of your choice and "
-    "open the app with #token=<that secret> — or set "
-    "CINESORT_ALLOW_UNAUTHENTICATED=1 if something in front of CineSort is "
-    "already authenticating. See the README, 'Reaching CineSort over a network'."
-)
+# The page shows its sign-in screen on exactly this refusal (see the
+# middleware in app/main.py), so it is public by name.
+SIGN_IN_REQUIRED = (401, "Sign in with the CineSort password to continue.")
 
 _BAD_TOKEN = (
     "This request carried no valid CineSort token. Open the app with "
@@ -122,6 +125,13 @@ def configured_token() -> Optional[str]:
 
 def allow_unauthenticated() -> bool:
     return os.environ.get(ALLOW_UNAUTHENTICATED, "") == "1"
+
+
+def sign_in_enabled() -> bool:
+    """Is the password how a remote client gets in? Not when the deployment
+    manages access itself: a token (the desktop shell, an operator's own) or
+    a proxy that authenticates in front."""
+    return configured_token() is None and not allow_unauthenticated()
 
 
 def allowed_origins() -> frozenset:
@@ -225,15 +235,27 @@ def redact_token(text: str) -> str:
     return _TOKEN_IN_QUERY.sub(rf"\g<1>{REDACTED}", text)
 
 
+def _same_secret(presented: Optional[str], expected: Optional[str]) -> bool:
+    """compare_digest, not ==: a plain comparison returns as soon as two bytes
+    differ, which leaks the prefix to anyone who can time it. As bytes,
+    because compare_digest refuses a non-ASCII str and a header can carry one."""
+    if not presented or not expected:
+        return False
+    return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+
+
 def check_request(path: str, host: str, origin: Optional[str] = None,
                   sec_fetch_site: Optional[str] = None,
                   authorization: Optional[str] = None,
                   token_header: Optional[str] = None,
                   token_param: Optional[str] = None,
-                  client_host: Optional[str] = None):
+                  client_host: Optional[str] = None,
+                  session: Callable[[], Optional[str]] = lambda: None):
     """None when the request may proceed, else (status_code, explanation).
 
     `client_host` is the socket peer address. Absent, nothing is local.
+    `session` yields the token a signed-in page holds; it is only called for
+    a request that has no other way in.
     """
     if path in PUBLIC_PATHS or path.startswith(PUBLIC_PREFIXES):
         return None
@@ -244,19 +266,19 @@ def check_request(path: str, host: str, origin: Optional[str] = None,
     if path in LOOPBACK_ONLY_PATHS:
         return None if is_local(client_host, host) else (403, _HEALTH_OFF_LOOPBACK)
 
+    presented = token_from_request(authorization, token_header, token_param)
     required = configured_token()
     if required is not None:
-        presented = token_from_request(authorization, token_header, token_param)
-        # compare_digest, not ==: a plain comparison returns as soon as two
-        # bytes differ, which leaks the prefix to anyone who can time it.
-        if presented and hmac.compare_digest(presented, required):
-            return None
-        return 401, _BAD_TOKEN
+        return None if _same_secret(presented, required) else (401, _BAD_TOKEN)
 
     if allow_unauthenticated():
         return None
 
-    if not is_local(client_host, host):
-        return 403, _NO_TOKEN_OFF_LOOPBACK
+    if is_local(client_host, host):
+        return None
 
-    return None
+    if _same_secret(presented, session()):
+        return None
+    if path == SIGN_IN_PATH:
+        return None
+    return SIGN_IN_REQUIRED

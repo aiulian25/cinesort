@@ -115,8 +115,15 @@ def free_space(path: Path) -> tuple[Optional[int], Optional[int], Optional[Path]
 
 
 def operation_cost(source: Path, destination: Path, action: str,
-                   size: Optional[int] = None) -> tuple[str, int]:
-    """(kind, bytes this operation adds at the destination)."""
+                   size: Optional[int] = None, folder_device=None) -> tuple[str, int]:
+    """(kind, bytes this operation adds at the destination).
+
+    `folder_device`, when given, answers "which filesystem is this folder
+    on" for the destination's folder — a forecast passes one that remembers
+    its answers, since every file bound for one folder asks the same thing.
+    The SOURCE is always asked about itself: a link, or a file mounted into
+    its folder, is not on its folder's filesystem.
+    """
     if action == "rename":
         return IN_PLACE, 0
     if action in ("hardlink", "symlink", "reflink"):
@@ -133,7 +140,8 @@ def operation_cost(source: Path, destination: Path, action: str,
 
     if action == "move":
         source_device = device_of(source)
-        target_device = device_of(destination)
+        target_device = (folder_device(destination.parent) if folder_device
+                         else device_of(destination))
         if source_device is None or target_device is None:
             return UNKNOWN, size
         if source_device == target_device:
@@ -153,6 +161,14 @@ def forecast(operations: list, action: str) -> dict:
     """
     destinations: dict = {}
     unknown_total = 0
+    # For this forecast only: the next one asks the disk again.
+    devices: dict = {}
+
+    def folder_device(folder: Path) -> Optional[int]:
+        key = str(folder)
+        if key not in devices:
+            devices[key] = device_of(folder)
+        return devices[key]
 
     for operation in operations:
         source = Path(operation.get("original") or "")
@@ -160,13 +176,14 @@ def forecast(operations: list, action: str) -> dict:
         if not operation.get("new_path"):
             continue
         folder = target.parent
-        kind, cost = operation_cost(source, target, action, operation.get("size"))
+        kind, cost = operation_cost(source, target, action, operation.get("size"),
+                                    folder_device)
 
         key = str(folder)
         entry = destinations.get(key)
         if entry is None:
             free, total, answered_by = free_space(folder)
-            entry = Destination(path=key, device=device_of(folder),
+            entry = Destination(path=key, device=folder_device(folder),
                                 free=free, total=total,
                                 measured_at=str(answered_by) if answered_by else None)
             if free is None:

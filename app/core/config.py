@@ -160,6 +160,8 @@ MANAGED_KEYS = (
     "CINESORT_WATCH_INTERVAL", "CINESORT_CACHE_TTL",
     # Desktop tray mode (see electron/main.js). "1" or "0".
     "CINESORT_TRAY",
+    # Keep what each renamed file was confirmed as (core/match_store.py).
+    "CINESORT_REMEMBER_MATCHES",
 )
 
 # Bounds enforced at the CONFIG layer as well as the API layer: keys.env is
@@ -214,6 +216,7 @@ _LANG_RE = re.compile(r'^[a-z]{2}(-[A-Z]{2})?$')
 _RULES = {
     "TMDB_LANGUAGE": "an ISO code like 'de' or 'de-DE' (empty clears it)",
     "CINESORT_TRAY": "'0' or '1'",
+    "CINESORT_REMEMBER_MATCHES": "'0' or '1'",
     "CINESORT_LOW_CONFIDENCE": "a number from 0 to 1",
     "CINESORT_REVIEW_CONFIDENCE": "a number from 0 to 1",
     "CINESORT_WATCH_INTERVAL": "seconds, from 2 to 86400",
@@ -236,7 +239,7 @@ def _validate_for(key: str, value: str) -> bool:
     """Per-key validation rule (API keys, the language code, numeric knobs)."""
     if key == "TMDB_LANGUAGE":
         return bool(_LANG_RE.fullmatch(value))
-    if key == "CINESORT_TRAY":
+    if key in ("CINESORT_TRAY", "CINESORT_REMEMBER_MATCHES"):
         return value in ("0", "1")
     if key in _NUMERIC_KEYS:
         low, high = _NUMERIC_KEYS[key]

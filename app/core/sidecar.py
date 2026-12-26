@@ -28,7 +28,7 @@ import httpx
 
 from app.core.matcher import normalize
 from app.core.renamer import claim_path, commit_to, describe_path
-from app.core.scope import require
+from app.core.scope import permits, require
 
 
 # Poster hosts we will fetch from. The URL reaches us inside the rename
@@ -303,6 +303,84 @@ def title_folder_for(video_path: Path, title: str,
         if normalize(_undecorate(folder.name)) == wanted:
             return folder
     return None
+
+
+# ── Reading the ids back ──────────────────────────────────────────────────
+#
+# The writers above leave a film's ids in <stem>.nfo and a show's in
+# tvshow.nfo. Reading them is how a library CineSort already organised is
+# recognised without a title search — and it is a read of files somebody else
+# may have written, so every part of it is bounded.
+
+# An .nfo is a few hundred bytes of XML. Anything past this is not one.
+MAX_NFO_BYTES = 256 * 1024
+TVSHOW_NFO = "tvshow.nfo"
+MOVIE_ROOT = "movie"
+TVSHOW_ROOT = "tvshow"
+SOURCE_NFO = "nfo"
+# A declaration that lets a document pull in or expand other content. None of
+# the files this module writes has one, so a file that does is not read.
+_DECLARATION_MARKERS = (b"<!DOCTYPE", b"<!ENTITY")
+_IMDB_ID_RE = re.compile(r"tt\d{7,10}")
+_TMDB_ID_RE = re.compile(r"\d{1,9}")
+
+
+def _typed_ids(root: ET.Element) -> dict:
+    """The tmdb and imdb <uniqueid> values directly under `root`, shape-checked."""
+    ids: dict = {}
+    for element in root.findall("uniqueid"):
+        kind = (element.get("type") or "").strip().lower()
+        value = (element.text or "").strip()
+        if kind == "imdb" and _IMDB_ID_RE.fullmatch(value.lower()):
+            ids.setdefault("imdb", value.lower())
+        if kind == "tmdb" and _TMDB_ID_RE.fullmatch(value):
+            ids.setdefault("tmdb", int(value))
+    return ids
+
+
+def read_nfo_ids(nfo_path: Path, root_tag: str) -> dict:
+    """Ids from one .nfo — {"imdb": "tt…"} and/or {"tmdb": N} — or {}.
+
+    Anything short of a small, regular, in-scope, well-formed file whose root
+    element is the expected kind is missing evidence, never an error: a link,
+    a file outside the allowed roots, one too large, one that declares a
+    document type or entities, or one that does not parse.
+    """
+    identity = describe_path(nfo_path)
+    if identity is None or identity["kind"] != "file" or identity["size"] > MAX_NFO_BYTES:
+        return {}
+    if not permits(nfo_path):
+        return {}
+    try:
+        payload = nfo_path.read_bytes()
+    except OSError:
+        return {}
+    if len(payload) > MAX_NFO_BYTES or any(marker in payload.upper()
+                                           for marker in _DECLARATION_MARKERS):
+        return {}
+    try:
+        root = ET.fromstring(payload)
+    except (ET.ParseError, ValueError):
+        return {}
+    return _typed_ids(root) if root.tag == root_tag else {}
+
+
+def nfo_for(video_path: Path, show_title: Optional[str]) -> tuple:
+    """(path, root element) of the sidecar that speaks for this video, or
+    (None, None).
+
+    The same places the writers use, and no others. A film is identified only
+    by the .nfo that shares its stem — a folder-level movie.nfo would claim
+    every film in a collection folder. An episode is identified by its SHOW:
+    tvshow.nfo in the folder that is that show's own, found by the rule
+    write_tvshow_nfo's caller uses. The episode's own .nfo carries no id.
+    """
+    if show_title is None:
+        return video_path.with_suffix(".nfo"), MOVIE_ROOT
+    folder = title_folder_for(video_path, show_title, MAX_TITLE_FOLDER_DEPTH)
+    if folder is None:
+        return None, None
+    return folder / TVSHOW_NFO, TVSHOW_ROOT
 
 
 # ── One file's worth of sidecars ──────────────────────────────────────────

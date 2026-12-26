@@ -93,6 +93,12 @@ new suite that is not documented here fails the suite.
 | File | Guards against |
 |---|---|
 | `test_api_security.py` | FIX-004 the trust boundary in front of every endpoint |
+| `test_login.py` | Password sign-in for a browser on another machine — the generated password, the strength policy, lockout, changing it, and where sign-in does not apply |
+| `test_matching_corpus.py` | CS-001 offline known answers — empty files and synthetic catalogues through the real scan, matcher and watch worker; today's wrong decisions reproduced, the desired ones as strict expected failures |
+| `test_benchmarks.py` | CS-007 the benchmark workloads in `tests/benchmarks/` at a small size — two runs give the same decisions and operation counts, the counts the roadmap targets are pinned, the runner's report shape; never a timing |
+| `test_provider_cache.py` | CS-015 the provider cache — two bounded least-recently-used tiers, expiry, one shared request for simultaneous identical reads, cancellation and failure, separate event loops, no stale refill after a clear, and what a running match keeps |
+| `test_release_verification.py` | CS-027 the release as a whole — both known-answer sets (the development corpus and the held-out set) with no wrong automatic rename, no known failure, every hard conflict held and every control keeping its record and name; `release_report.py` prints the counts by media type |
+| `test_match_store.py` | CS-021 what a renamed file was confirmed as, reused after a restart — offline re-render, what invalidates reuse (replacement, episode order, ids, numbers, language, a pick), what is never learned, forget/clear, an unreadable, newer or failing store, bounds |
 | `test_path_scoping.py` | F10 `CINESORT_SCOPE_TO_BROWSE_ROOTS`, at the filesystem primitives |
 | `test_frontend_security.py` | FIX-005 the escaping policy, from the Python suite |
 | `test_electron_security.py` | FIX-006 what the desktop shell trusts, from the Python suite |
@@ -184,3 +190,62 @@ No network: the match tests stub the provider clients, so the suite runs
 offline and identically on every platform. `tests/test_cli.py` additionally
 points the subprocess at a refused proxy, so a live provider cannot decide a
 test's exit code.
+
+## Release report
+
+```bash
+PYTHONPATH=.devtools .venv/bin/python3 -m tests.release_report          # add --json for the full record
+```
+
+Matches two sets of files whose right answer is known and counts, by media type, what happened to each: renamed unattended and right, renamed unattended and **wrong**, right record under a wrong name, held as it should be, held when it need not have been, or missed. Exit status 1 if anything is in a box a release must not contain. `tests/test_release_verification.py` asserts the same on every run.
+
+- `fixtures/matching/corpus.json` — the cases the matching work was developed against.
+- `fixtures/matching/holdout.json` — written before it was run. **Do not tune it**: an answer the app gets wrong stays in the file and shows up as a failure, and a correction to the fixture itself is recorded in its `about.corrections`. Add new cases the same way — write the right answer first, then run.
+
+To compare with an older version, extract its `app/` beside a copy of this `tests/` folder (`git archive <rev> app | tar -x -C <scratch>`) and run the same command there. Versions before the decision model need a stand-in for `app.core.decision.eligible` (matched, a destination, and a score at or above the review floor), which is what their watch rules used.
+
+The benchmark workloads (below) are the other half: run them with `--repeat 20` for a 95th percentile, on both versions, with the same `--latency-ms`.
+
+## Benchmarks
+
+`tests/benchmarks/` rebuilds the workloads of the roadmap's speed table on
+synthetic catalogues and temporary files. They are standalone: `npm test` runs
+only `test_benchmarks.py`, which checks at a small size that two runs give the
+same decisions and the same operation counts. No timing is ever a pass
+criterion, and nothing here contacts a provider or downloads a browser.
+
+```bash
+# every workload: 1 warmup + 5 measured runs, medians beside the historical numbers
+PYTHONPATH=.devtools .venv/bin/python3 -m tests.benchmarks.run
+
+# one workload, the review's 20 ms provider delay, enough runs for a p95, a JSON report
+PYTHONPATH=.devtools .venv/bin/python3 -m tests.benchmarks.run \
+    --workload season_fetch --latency-ms 20 --repeat 20 --out season-fetch.json
+
+# the real page with 2,000 rows in headless Chrome (needs a Chrome/Chromium already installed)
+node tests/benchmarks/browser.js --rows 2000 --repeat 5 --out browser.json
+```
+
+| Workload | What it is | The count to watch |
+|---|---|---|
+| `explicit_position_present` / `_absent` | 30 files naming one position of a cached 600-episode show | `measured.scored` |
+| `season_fetch` | one episode of a 30-season show, cold then warm — the slow-provider case with `--latency-ms` | `cold.tmdb.get_tv_season`, peak in flight |
+| `distinct_films` | 20 films found by both providers | provider calls, peak in flight |
+| `saved_choices` | 500 titles against 500 remembered choices | `aliases.loads` |
+| `watch_scan` | 2,000 empty videos: scan, then readiness | stage timings |
+| `audio_second_poll` | 100 unchanged audio files, second settling poll | `second_poll.tags.reads` |
+| `album_tracks` | 12 tracks of one album | `musicbrainz.search_recording` |
+| `recordings_repeat` | 300 recordings matched twice (cache holds 256) | `repeat.musicbrainz.search_recording` |
+| `large_review` | 2,000 episode rows: warm match, plan with 10 conflicts, capacity forecast | `plan.fs.stat`, `capacity.fs.stat` |
+| `cancellation` | a match cancelled after 10 lookups | requests after the cancel |
+
+Reading a report: counts and decisions are compared across every run, and a
+workload whose runs disagree is marked NOT DETERMINISTIC instead of averaged.
+A p95 appears only from twenty observations. `fs.stat` depends on how deep the
+work directory is, so compare it between runs that use the same `--workdir`.
+The report records the Python version, OS, storage type, revision, sample
+size and cache state; `baseline.json` holds the numbers the review recorded
+for 1.7.2 and a line on why a current number differs. When an item changes a
+count on purpose, update the pinned figure in `test_benchmarks.py` and the
+`since` line in `baseline.json` in the same change.
+

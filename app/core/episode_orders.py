@@ -58,6 +58,16 @@ MAX_EPISODE = 10000
 KEY_SEPARATOR = ":"
 MANUAL_PROVENANCE = "entered by hand"
 
+# TMDb's episode group types, as its API documents them.
+ABSOLUTE_GROUP_TYPE = 2
+GROUP_TYPE_NAMES = {1: "Original air date", 2: "Absolute", 3: "DVD", 4: "Digital",
+                    5: "Story arc", 6: "Production", 7: "TV"}
+UNKNOWN_GROUP_TYPE = "Alternate"
+# Within an episode group, the group ordered 0 is its specials.
+SPECIALS_GROUP_ORDER = 0
+MAX_GROUP_ID_LENGTH = 64
+PROVIDER_NAME_SUFFIX = " (TMDb)"
+
 # "S01E05", "1x05", "s1e5" — a source position that names its season.
 SEASON_EPISODE = re.compile(r"^s(?:eason\s*)?(\d{1,3})\s*(?:e|x|ep|episode\s*)(\d{1,4})$",
                             re.IGNORECASE)
@@ -167,9 +177,77 @@ def validate_entries(rows) -> list[dict]:
                              f"entry {targets[target]} — two files would get one name.")
         sources[source] = index
         targets[target] = index
-        entries.append({"from_season": from_season, "from_episode": from_episode,
-                        "season": season, "episode": episode})
+        entry = {"from_season": from_season, "from_episode": from_episode,
+                 "season": season, "episode": episode}
+        # The provider's own id for the aired episode, where the map came
+        # from a provider: numbers get renumbered, an id does not.
+        episode_id = row.get("episode_id")
+        if isinstance(episode_id, int) and not isinstance(episode_id, bool) and episode_id > 0:
+            entry["episode_id"] = episode_id
+        entries.append(entry)
     return entries
+
+
+# ── Orders a provider publishes ───────────────────────────────────────────
+
+def group_type_name(group_type) -> str:
+    return GROUP_TYPE_NAMES.get(group_type, UNKNOWN_GROUP_TYPE)
+
+
+def _ordered(items) -> list:
+    """The dict items of a provider list, by their documented `order`."""
+    usable = [item for item in (items or []) if isinstance(item, dict)]
+    return sorted(usable, key=lambda item: item.get("order") or 0)
+
+
+def _numbered_groups(groups: list, group_type) -> set:
+    """Indexes of the groups an ABSOLUTE order counts straight through. Its
+    specials group (order 0, when there are other groups) keeps season 0."""
+    if group_type != ABSOLUTE_GROUP_TYPE:
+        return set()
+    counted = {index for index, group in enumerate(groups)
+               if (group.get("order") or 0) != SPECIALS_GROUP_ORDER}
+    return counted or set(range(len(groups)))
+
+
+def rows_from_group(detail: dict, show_id) -> tuple[list[dict], int]:
+    """(rows for validate_entries, episodes left out) for one TMDb episode
+    group.
+
+    The source position is where the GROUP puts an episode: its group's
+    `order` is the season and the episode's own zero-based `order`, plus
+    one, is the number within it. An absolute order has no seasons: its
+    episodes are counted straight through, as files numbered that way are.
+    The target is the aired position the same record carries
+    (`season_number`, `episode_number`).
+
+    An episode that names another show refuses the whole group: an order for
+    one show says nothing about any other. An episode with no usable aired
+    number is left out and counted.
+    """
+    groups = _ordered((detail or {}).get("groups"))
+    counted_through = _numbered_groups(groups, (detail or {}).get("type"))
+    rows, left_out, running = [], 0, 0
+    for index, group in enumerate(groups):
+        for episode in _ordered(group.get("episodes")):
+            owner = episode.get("show_id")
+            if owner is not None and str(owner) != str(show_id):
+                raise OrderError("This order lists an episode of another show "
+                                 f"({owner}) — it cannot be used for this one.")
+            if index in counted_through:
+                running += 1
+                source = (None, running)
+            else:
+                source = (group.get("order") or 0, (episode.get("order") or 0) + 1)
+            season, number = episode.get("season_number"), episode.get("episode_number")
+            if not isinstance(season, int) or not isinstance(number, int) or number < 1:
+                left_out += 1
+                continue
+            rows.append({"from_season": source[0], "from_episode": source[1],
+                         "season": season, "episode": number,
+                         "episode_id": episode.get("id"),
+                         "title": episode.get("name") or ""})
+    return rows, left_out
 
 
 def parse_csv(text: str) -> list[dict]:
@@ -235,12 +313,23 @@ def _clean_show(show) -> Optional[dict]:
             "version": int(order.get("version") or 1),
             "provenance": str(order.get("provenance") or "")[:MAX_PROVENANCE_LENGTH],
             "updated": str(order.get("updated") or "")[:32],
+            **_group_fields(order),
         }
     if not orders:
         return None
     active = show.get("active")
     active = str(active) if active in orders else None
     return {"active": active, "orders": orders}
+
+
+def _group_fields(order: dict) -> dict:
+    """Which provider group an order was imported from, when it was."""
+    group_id = order.get("group_id")
+    if not group_id:
+        return {}
+    return {"group_id": str(group_id)[:MAX_GROUP_ID_LENGTH],
+            "group_type": order.get("group_type") if isinstance(order.get("group_type"), int)
+            else None}
 
 
 def _write_lock():
@@ -263,6 +352,28 @@ def for_show(source: str, show_id) -> dict:
     return load().get(key) or {"active": None, "orders": {}}
 
 
+def _stored(show: dict, name: str, entries: list, provenance: str,
+            group: Optional[dict] = None) -> dict:
+    """Put one order into `show` under `name`, as its next version."""
+    previous = show["orders"].get(name)
+    show["orders"][name] = {
+        "entries": entries,
+        "version": int((previous or {}).get("version") or 0) + 1,
+        "provenance": (provenance or MANUAL_PROVENANCE).strip()[:MAX_PROVENANCE_LENGTH],
+        "updated": datetime.now().isoformat(timespec="seconds"),
+        **_group_fields(group or {}),
+    }
+    return show["orders"][name]
+
+
+def _room_for(shows: dict, show: dict, name: str) -> None:
+    if name not in show["orders"] and len(show["orders"]) >= MAX_ORDERS_PER_SHOW:
+        raise OrderError(f"This show already has {MAX_ORDERS_PER_SHOW} orders — "
+                         f"delete one first.")
+    if len(shows) > MAX_SHOWS:
+        raise OrderError(f"At most {MAX_SHOWS} shows can carry orders.")
+
+
 def save_order(source: str, show_id, name: str, rows, provenance: str = "",
                activate: bool = False) -> dict:
     """Store one named order for one show, bumping its version.
@@ -282,23 +393,68 @@ def save_order(source: str, show_id, name: str, rows, provenance: str = "",
     with _write_lock():
         shows = load()
         show = shows.setdefault(key, {"active": None, "orders": {}})
-        previous = show["orders"].get(name)
-        if previous is None and len(show["orders"]) >= MAX_ORDERS_PER_SHOW:
-            raise OrderError(f"This show already has {MAX_ORDERS_PER_SHOW} orders — "
-                             f"delete one first.")
-        if len(shows) > MAX_SHOWS:
-            raise OrderError(f"At most {MAX_SHOWS} shows can carry orders.")
-
-        show["orders"][name] = {
-            "entries": entries,
-            "version": int((previous or {}).get("version") or 0) + 1,
-            "provenance": (provenance or MANUAL_PROVENANCE).strip()[:MAX_PROVENANCE_LENGTH],
-            "updated": datetime.now().isoformat(timespec="seconds"),
-        }
+        _room_for(shows, show, name)
+        order = _stored(show, name, entries, provenance)
         if activate:
             show["active"] = name
         _write(shows)
-        return show["orders"][name]
+        return order
+
+
+def name_of_group(show: dict, group_id: str) -> Optional[str]:
+    """The name this show's copy of a provider group is stored under."""
+    return next((name for name, order in show["orders"].items()
+                 if order.get("group_id") == group_id), None)
+
+
+def _name_for_group(show: dict, group: dict) -> str:
+    """Where to store a provider group: where it already is, else under its
+    own name — and never over a map that came from somewhere else. A CSV
+    someone built by hand is not replaced because a provider happens to use
+    the same name."""
+    existing = name_of_group(show, group["id"])
+    if existing:
+        return existing
+    name = (group.get("name") or "").strip() or f"{group_type_name(group.get('type'))} order"
+    name = name[:MAX_NAME_LENGTH]
+    if name not in show["orders"]:
+        return name
+    marked = name[:MAX_NAME_LENGTH - len(PROVIDER_NAME_SUFFIX)] + PROVIDER_NAME_SUFFIX
+    if marked in show["orders"]:
+        raise OrderError(f"This show already has orders named {name!r} and {marked!r} "
+                         f"that did not come from this provider order — delete or rename one.")
+    return marked
+
+
+def save_provider_order(source: str, show_id, group: dict, rows,
+                        activate: bool = False) -> dict:
+    """Store, or refresh, the order imported from one provider group:
+    {"name", "unchanged", **order}.
+
+    `group` is its summary — id, name, type. A refresh that finds the same
+    entries keeps the stored version: the version says the MAP changed, and
+    history records it against every rename.
+    """
+    key = show_key(source, show_id)
+    if not key or not group.get("id"):
+        raise OrderError("An order must name the provider, the show and the group it came from.")
+    entries = validate_entries(rows)
+    provenance = f"TMDb episode group {group['id']} ({group_type_name(group.get('type'))})"
+
+    with _write_lock():
+        shows = load()
+        show = shows.setdefault(key, {"active": None, "orders": {}})
+        name = _name_for_group(show, group)
+        _room_for(shows, show, name)
+        previous = show["orders"].get(name)
+        unchanged = bool(previous) and previous["entries"] == entries
+        order = previous if unchanged else _stored(
+            show, name, entries, provenance,
+            {"group_id": group["id"], "group_type": group.get("type")})
+        if activate:
+            show["active"] = name
+        _write(shows)
+        return {"name": name, "unchanged": unchanged, **order}
 
 
 def activate(source: str, show_id, name: Optional[str]) -> bool:

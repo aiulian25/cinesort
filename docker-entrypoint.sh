@@ -25,9 +25,7 @@ DATA_DIR="${CINESORT_DATA_DIR:-/data}"
 HISTORY_FILE="$DATA_DIR/history.json"
 CONFIG_DIR="$DATA_DIR/config"
 CONFIG_MODE=700          # see prepare_state()
-TOKEN_FILE="$CONFIG_DIR/token"
-TOKEN_FILE_MODE=600
-TOKEN_BYTES=32           # secrets.token_urlsafe: 32 bytes -> 43 URL-safe chars
+LEGACY_TOKEN_FILE="$CONFIG_DIR/token"   # see describe_access()
 # Must stay in sync with the Dockerfile's CMD — see exec_service().
 STOCK_COMMAND="python -m uvicorn app.main:app --host 0.0.0.0 --port 8888"
 
@@ -129,55 +127,32 @@ verify_state_writable() {
         || die "$HISTORY_FILE exists but is not writable by $PUID:$PGID. Undo history would be lost on every rename."
 }
 
-# ── access token ─────────────────────────────────────────────────────────
+# ── access ───────────────────────────────────────────────────────────────
 #
 # A container cannot tell the host's own browser from any other client.
 # Docker delivers a published port's traffic from the bridge gateway (e.g.
 # 172.17.0.1), not from loopback, and every other container on the network
-# arrives from a bridge address too. So the app's "without a token, only
-# loopback" rule cannot protect a container: judged honestly by peer address
-# it locks the user out, and judged by the Host header — as it used to be —
-# it let anyone in who simply claimed to be 127.0.0.1.
+# arrives from a bridge address too. So every browser signs in: the app
+# generates its password the first time a sign-in is needed and prints it in
+# this log once. Nothing is set up here — this only says which of the three
+# ways in applies, so the log answers "how do I get in?".
 #
-# A container therefore always has a token: the operator's own
-# CINESORT_TOKEN, or one generated here once and kept in the state volume, so
-# it survives restarts and recreations and the browser only needs it once
-# (the page keeps it). CINESORT_ALLOW_UNAUTHENTICATED=1 is the explicit way
-# out, for a proxy that authenticates in front.
+# The token file an earlier version generated is no longer read: exporting
+# it would put the container back in token mode and hide the sign-in page.
 
-prepare_token() {
+describe_access() {
     if [ -n "${CINESORT_TOKEN:-}" ]; then
-        echo "Access token: CINESORT_TOKEN from the environment."
+        echo "Access: CINESORT_TOKEN from the environment."
         return 0
     fi
     if [ "${CINESORT_ALLOW_UNAUTHENTICATED:-0}" = "1" ]; then
-        echo "Access token: none — CINESORT_ALLOW_UNAUTHENTICATED=1, so whatever is in front of CineSort must authenticate."
+        echo "Access: open — CINESORT_ALLOW_UNAUTHENTICATED=1, so whatever is in front of CineSort must authenticate."
         return 0
     fi
-
-    local generated=0
-    if [ ! -s "$TOKEN_FILE" ]; then
-        ( umask 077 && python -c "import secrets; print(secrets.token_urlsafe($TOKEN_BYTES))" > "$TOKEN_FILE" ) \
-            || die "could not write $TOKEN_FILE."
-        generated=1
-    fi
-    chown "$PUID:$PGID" "$TOKEN_FILE" 2>/dev/null || true
-    chmod "$TOKEN_FILE_MODE" "$TOKEN_FILE" 2>/dev/null || true
-
-    CINESORT_TOKEN="$(cat "$TOKEN_FILE")"
-    [ -n "$CINESORT_TOKEN" ] || die "$TOKEN_FILE is empty. Delete it to have a new token generated."
-    export CINESORT_TOKEN
-
-    # The full URL once, on the start that created the token, so a first run
-    # works without reading any documentation. Never again after that: logs
-    # are shipped and kept, and the token is the whole of the access control.
-    if [ "$generated" -eq 1 ]; then
-        echo "Access token: generated. Open CineSort once with:"
-        echo "    http://localhost:${CINESORT_PORT:-8888}/#token=$CINESORT_TOKEN"
-        echo "  (the page remembers it; the token is kept in $TOKEN_FILE)"
-    else
-        echo "Access token: kept in $TOKEN_FILE — read it with"
-        echo "    docker exec <this container> cat $TOKEN_FILE"
+    echo "Access: sign in with the CineSort password. A new install prints it in this"
+    echo "  log the first time the page is opened; change it in Settings."
+    if [ -e "$LEGACY_TOKEN_FILE" ]; then
+        echo "  $LEGACY_TOKEN_FILE is from an earlier version and is no longer used; you can delete it."
     fi
 }
 
@@ -219,7 +194,7 @@ fi
 
 prepare_state
 verify_state_writable
-prepare_token
+describe_access
 
 echo "Data directory: $DATA_DIR"
 echo "Media directory: /media (mount your media here)"

@@ -32,7 +32,9 @@ def format_sxe(season: Optional[int], episode: Optional[int], episode_end: Optio
     s = _pad(season) if season is not None else "00"
     e = _pad(episode) if episode is not None else "00"
     result = f"S{s}E{e}"
-    if episode_end is not None and episode_end != episode:
+    # Only a range that runs forwards. "S01E05-E03" names nothing, and a
+    # caller that got here with one is better served by the single episode.
+    if episode_end is not None and episode is not None and episode_end > episode:
         result += f"-E{_pad(episode_end)}"
     return result
 

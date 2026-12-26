@@ -235,3 +235,243 @@ def test_a_single_episode_is_rendered_exactly_as_before():
                                    EPISODE_META, RENDER_TEMPLATE, None)
 
     assert new_path.name == "Breaking Bad - S01E01 - Pilot.mkv"
+
+
+# ── CS-004: a re-plan names the range the match verified ─────────────────
+
+def test_a_replan_uses_the_aired_range_end_the_match_stored():
+    """Under an episode order the file's own numbers are the SOURCE order's.
+    The file says E05-E06; the match verified aired S01E01-E02."""
+    original = "/media/tv/Breaking.Bad.S01E05-E06.mkv"
+    metadata = dict(EPISODE_META, episode_end=2, range_title="Pilot & Cat's in the Bag")
+    new_path, _ = main._render_row(original, main._file_entry(Path(original)),
+                                   metadata, RENDER_TEMPLATE, None)
+
+    assert new_path.name == "Breaking Bad - S01E01-E02 - Pilot & Cat's in the Bag.mkv"
+
+
+def test_a_stored_single_episode_is_not_given_the_files_range_back():
+    """`episode_end: None` is a verified single episode, not a missing value."""
+    original = "/media/tv/Breaking.Bad.S01E01-E02.mkv"
+    new_path, _ = main._render_row(original, main._file_entry(Path(original)),
+                                   dict(EPISODE_META, episode_end=None), RENDER_TEMPLATE, None)
+
+    assert new_path.name == "Breaking Bad - S01E01 - Pilot.mkv"
+
+
+# ── CS-009: a re-plan cannot print an ordinal nobody looked up ────────────
+
+ORDINAL_TEMPLATE = "{n} - {absolute} - {t}"
+
+
+def test_a_template_that_needs_the_ordinal_asks_for_a_rematch_when_it_is_unknown():
+    """Only the season the file named was fetched, so the show-wide number was
+    never derived. Rendering it empty would give 'Breaking Bad -  - Pilot'."""
+    original = "/media/tv/Breaking.Bad.S01E01.mkv"
+
+    with pytest.raises(main.NotRenderable) as refusal:
+        main._render_row(original, main._file_entry(Path(original)), EPISODE_META,
+                         ORDINAL_TEMPLATE, None)
+
+    assert "{absolute}" in str(refusal.value) and "Run Match again" in str(refusal.value)
+
+
+def test_a_match_that_carries_the_ordinal_re_plans_with_it():
+    original = "/media/tv/Breaking.Bad.S01E01.mkv"
+    new_path, _ = main._render_row(original, main._file_entry(Path(original)),
+                                   dict(EPISODE_META, absolute=1), ORDINAL_TEMPLATE, None)
+
+    assert new_path.name == "Breaking Bad - 1 - Pilot.mkv"
+
+
+def test_a_file_numbered_by_ordinal_re_plans_from_its_own_number():
+    original = "/media/tv/Breaking Bad - 07.mkv"
+    new_path, _ = main._render_row(original, main._file_entry(Path(original)),
+                                   EPISODE_META, ORDINAL_TEMPLATE, None)
+
+    assert new_path.name == "Breaking Bad - 7 - Pilot.mkv"
+
+
+# ── CS-019: a position corrected by an order survives a template change ──
+
+def test_changing_the_template_keeps_the_position_the_order_corrected(client, monkeypatch, tmp_path):
+    """The file says S01E01; the imported DVD order says that is aired
+    S01E02. Re-planning with another template renders the corrected
+    position, and the row still says which order and version it came from."""
+    import asyncio
+    from tests.test_episode_orders import (
+        DVD_GROUP, GroupedTMDb, SHOW_ID, disc_file, imported,
+    )
+    from app.core.cache import provider_cache
+
+    monkeypatch.setenv("CINESORT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(main, "tmdb", GroupedTMDb())
+    provider_cache.clear()
+    imported()
+    file = disc_file(1, 1)
+    matched = asyncio.run(main._match_files_impl(main.MatchRequest(
+        files=[file], datasource="tmdb", selected_show_id=SHOW_ID,
+        template=SERIES_TEMPLATE), progress={}))["results"][0]
+    assert matched["new_name"] == "Test Show - S01E02 - Two.mkv"
+
+    status, plan = replan(client, original=file["path"], file=file,
+                          metadata=matched["metadata"], template="{n} {s}x{e} {t}")
+
+    assert status == 200
+    assert plan["new_name"] == "Test Show 1x2 Two.mkv"
+    assert matched["metadata"]["episode_order"] == {
+        "name": "DVD Order", "version": 1, "group_id": DVD_GROUP}
+    assert main._history_metadata(matched["metadata"])["episode_order"]["version"] == 1
+    provider_cache.clear()
+
+
+# ── CS-020: a corrected file keeps its correction through a template edit ─
+
+def test_editing_the_template_does_not_restore_the_detected_range(client, monkeypatch):
+    """The file says E01-E02; a person chose E03-E04. Re-planning renders the
+    chosen run — it used to be possible only by re-detecting, which brought
+    the wrong range back."""
+    from tests.test_match_overrides import SeasonsTMDb, choice, numbered
+
+    monkeypatch.setattr(main, "tmdb", SeasonsTMDb())
+    file = numbered(1, episode_end=2, correction=choice((1, 3), (1, 4)))
+    matched = run_match(files=[file], datasource="tmdb", template=SERIES_TEMPLATE)["results"][0]
+    assert "S01E03-E04" in matched["new_name"]
+
+    status, plan = replan(client, original=file["path"], file=file,
+                          metadata=matched["metadata"], template="{n} {s00e00}")
+
+    assert status == 200
+    assert plan["new_name"] == "Breaking Bad S01E03-E04.mkv"
+
+
+def test_a_corrected_single_episode_replans_without_the_files_old_range_end(client, monkeypatch):
+    from tests.test_match_overrides import SeasonsTMDb, choice, numbered
+
+    monkeypatch.setattr(main, "tmdb", SeasonsTMDb())
+    file = numbered(1, episode_end=2, correction=choice((2, 1)))
+    matched = run_match(files=[file], datasource="tmdb", template=SERIES_TEMPLATE)["results"][0]
+
+    _, plan = replan(client, original=file["path"], file=file,
+                     metadata=matched["metadata"], template="{n} {s00e00}")
+
+    assert plan["new_name"] == "Breaking Bad S02E01.mkv"
+
+
+# ── CS-022: an album applied to files, then planned ──────────────────────
+
+def applied_release(client, tmp_path, monkeypatch, tagged):
+    """Apply the two-disc release to files tagged (disc, track) and return
+    the result rows by filename."""
+    from tests.test_music_releases import RELEASE_ID, audio, two_disc_release
+
+    async def get_release(release_id):
+        return two_disc_release()
+
+    monkeypatch.setattr(main.mb, "get_release", get_release)
+    monkeypatch.setattr(main, "cached", lambda key, factory: factory())
+    files = [audio(tmp_path, name, disc=disc, track=number) for name, disc, number in tagged]
+    response = client.post("/api/music/release/apply", json={
+        "release_id": RELEASE_ID, "files": files,
+        "template": "{albumartist}/{album}/{disc}-{track} {title}"})
+    assert response.status_code == 200, response.text
+    return {row["filename"]: row for row in response.json()["results"]}
+
+
+def plan_of(client, rows):
+    response = client.post("/api/plan", json={
+        "template": "{albumartist}/{album}/{disc}-{track} {title}", "action": "move",
+        "rows": [{"original": row["original"], "path": row["new_path"], "selected": True}
+                 for row in rows]})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_a_clean_release_plans_to_the_paths_and_discs_it_was_applied_with(client, tmp_path,
+                                                                         monkeypatch):
+    rows = applied_release(client, tmp_path, monkeypatch,
+                           [("a.flac", 1, 2), ("b.flac", 2, 2)])
+
+    plan = plan_of(client, rows.values())
+
+    assert plan["conflicts"] == []
+    assert sorted(row["new_name"] for row in plan["rows"]) == [
+        "1-02 Paranoid Android.flac", "2-02 Pearly.flac"]
+    assert all(row["decision"] == "confirmed" for row in rows.values())
+
+
+def test_two_files_placed_on_one_track_are_held_and_the_plan_refuses_the_pair(client, tmp_path,
+                                                                              monkeypatch):
+    """Held at the mapping, with the reason — and if both are ticked anyway
+    the plan still says they would land on one name."""
+    rows = applied_release(client, tmp_path, monkeypatch,
+                           [("a.flac", 1, 1), ("b.flac", 1, 1)])
+
+    assert all(row["decision"] == "review" and "track_claimed_twice" in row["reason_codes"]
+               for row in rows.values())
+    plan = plan_of(client, rows.values())
+
+    assert [conflict["type"] for conflict in plan["conflicts"]] == ["duplicate_destination"]
+
+
+# ── CS-024: the plan's shortcuts keep every refusal it had ───────────────
+
+def scoped_rows(tmp_path, monkeypatch):
+    """A library the path policy allows, a folder it does not, and a link
+    inside the library that points out of it."""
+    from app.core import scope
+
+    library, outside = tmp_path / "library", tmp_path / "outside"
+    library.mkdir()
+    outside.mkdir()
+    for folder in (library, outside):
+        (folder / "Film.2010.mkv").write_bytes(b"x")
+    (library / "Second.2010.mkv").write_bytes(b"x")
+    (library / "Linked.2010.mkv").symlink_to(outside / "Film.2010.mkv")
+    monkeypatch.setenv(scope.BROWSE_ROOTS_VAR, str(library))
+    monkeypatch.setenv(scope.SCOPE_FLAG, "1")
+    return library, outside
+
+
+def planned_row(client, path):
+    status, row = replan(client, original=str(path), file={"path": str(path)},
+                         metadata={"title": "Inception", "year": 2010, "datasource": "tmdb"},
+                         template="{n} ({y})")
+    assert status == 200
+    return row
+
+
+def test_with_the_path_policy_on_a_row_outside_the_roots_is_still_refused(client, tmp_path,
+                                                                         monkeypatch):
+    library, outside = scoped_rows(tmp_path, monkeypatch)
+
+    assert planned_row(client, library / "Film.2010.mkv")["error"] is None
+    assert planned_row(client, library / "Second.2010.mkv")["error"] is None
+    assert "restricted to the configured roots" in planned_row(
+        client, outside / "Film.2010.mkv")["error"]
+
+
+def test_a_link_out_of_the_roots_is_refused_though_its_folder_was_allowed(client, tmp_path,
+                                                                         monkeypatch):
+    """The folder's location is worked out once for the plan. A file that is
+    a link is not where its folder is, so it is checked on its own."""
+    library, _outside = scoped_rows(tmp_path, monkeypatch)
+    metadata = {"title": "Inception", "year": 2010, "datasource": "tmdb"}
+    rows = [{"original": str(library / name), "file": {"path": str(library / name)},
+             "metadata": metadata}
+            for name in ("Film.2010.mkv", "Linked.2010.mkv", "Second.2010.mkv")]
+
+    body = client.post("/api/plan", json={"rows": rows, "template": "{n} ({y})",
+                                          "action": "move"}).json()
+
+    errors = [row["error"] for row in body["rows"]]
+    assert errors[0] is None and errors[2] is None
+    assert "restricted to the configured roots" in errors[1]
+
+
+def test_a_relative_path_is_still_checked_the_long_way(client, tmp_path, monkeypatch):
+    library, _outside = scoped_rows(tmp_path, monkeypatch)
+
+    row = planned_row(client, Path("../../etc/passwd"))
+
+    assert "restricted to the configured roots" in row["error"]

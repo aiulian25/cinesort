@@ -1,0 +1,460 @@
+{
+  "about": "Search-and-choose examples for CS-013. 'development' is what the query budget and the minimum gap were chosen on; 'validation' is checked afterwards and never tuned to. 'expect' is the id that should be chosen automatically, 'ask' when the user has to choose, or null when nothing should be offered as an automatic answer. 'also_matches' lists queries a provider's fuzzy search would return the entry for.",
+  "development": [
+    {
+      "id": "misleading-first-hit",
+      "media": "series",
+      "name": "Glass Harbor Proper",
+      "year": null,
+      "catalogue": [
+        {
+          "id": 11,
+          "title": "Proper Glass",
+          "year": 2001,
+          "also_matches": [
+            "glass harbor proper"
+          ]
+        },
+        {
+          "id": 12,
+          "title": "Glass Harbor",
+          "year": 2014
+        }
+      ],
+      "expect": 12,
+      "why": "The full query's only hit is unrelated; the title without its stray last word finds the show."
+    },
+    {
+      "id": "generic-article",
+      "media": "series",
+      "name": "The Qwertyuiop Zxcv",
+      "year": null,
+      "catalogue": [
+        {
+          "id": 21,
+          "title": "The Lighthouse",
+          "year": 2010
+        },
+        {
+          "id": 22,
+          "title": "The Signal",
+          "year": 2012
+        }
+      ],
+      "expect": null,
+      "why": "Nothing resembles it. Trimming to 'The' used to offer every show that starts with it."
+    },
+    {
+      "id": "localized-title",
+      "media": "series",
+      "name": "Luces del Puerto",
+      "year": null,
+      "catalogue": [
+        {
+          "id": 31,
+          "title": "Luces",
+          "year": 2009
+        },
+        {
+          "id": 32,
+          "title": "Harbor Lights",
+          "year": 2018,
+          "original_title": "Luces del Puerto"
+        }
+      ],
+      "expect": 32,
+      "why": "The file uses the original title; the display title is English."
+    },
+    {
+      "id": "remake-with-year",
+      "media": "movie",
+      "name": "Heat",
+      "year": 1995,
+      "catalogue": [
+        {
+          "id": 41,
+          "title": "Heat",
+          "year": 1986
+        },
+        {
+          "id": 42,
+          "title": "Heat",
+          "year": 1995
+        }
+      ],
+      "expect": 42,
+      "why": "The year picks the remake."
+    },
+    {
+      "id": "remake-without-year",
+      "media": "movie",
+      "name": "Heat",
+      "year": null,
+      "catalogue": [
+        {
+          "id": 41,
+          "title": "Heat",
+          "year": 1986
+        },
+        {
+          "id": 42,
+          "title": "Heat",
+          "year": 1995
+        }
+      ],
+      "expect": "ask",
+      "why": "Nothing in the name chooses between them."
+    },
+    {
+      "id": "sequel-present",
+      "media": "movie",
+      "name": "Iron Tide 2",
+      "year": null,
+      "catalogue": [
+        {
+          "id": 51,
+          "title": "Iron Tide",
+          "year": 2010
+        },
+        {
+          "id": 52,
+          "title": "Iron Tide 2",
+          "year": 2013
+        }
+      ],
+      "expect": 52,
+      "why": "The sequel exists and is named exactly."
+    },
+    {
+      "id": "sequel-absent",
+      "media": "movie",
+      "name": "Iron Tide 3",
+      "year": null,
+      "catalogue": [
+        {
+          "id": 51,
+          "title": "Iron Tide",
+          "year": 2010
+        },
+        {
+          "id": 52,
+          "title": "Iron Tide 2",
+          "year": 2013
+        }
+      ],
+      "expect": null,
+      "why": "The third film is not in the catalogue; the first two are different films, not near misses."
+    },
+    {
+      "id": "clear-winner-among-several",
+      "media": "series",
+      "name": "Orbit",
+      "year": null,
+      "catalogue": [
+        {
+          "id": 61,
+          "title": "Orbital Mechanics",
+          "year": 2015
+        },
+        {
+          "id": 62,
+          "title": "Orbit",
+          "year": 2000
+        },
+        {
+          "id": 63,
+          "title": "In Orbit",
+          "year": 2019
+        }
+      ],
+      "expect": 62,
+      "why": "One result is the title; the others merely contain it."
+    },
+    {
+      "id": "same-name-reboot",
+      "media": "series",
+      "name": "Orbit",
+      "year": null,
+      "catalogue": [
+        {
+          "id": 62,
+          "title": "Orbit",
+          "year": 2000
+        },
+        {
+          "id": 64,
+          "title": "Orbit",
+          "year": 2019
+        }
+      ],
+      "expect": "ask",
+      "why": "Two shows share the name exactly."
+    },
+    {
+      "id": "exact-title-over-a-near-spelling",
+      "media": "movie",
+      "name": "Alien Harbor",
+      "year": null,
+      "catalogue": [
+        {
+          "id": 71,
+          "title": "Alien Harbor",
+          "year": 2001
+        },
+        {
+          "id": 72,
+          "title": "Alien Harbour",
+          "year": 2003,
+          "also_matches": [
+            "alien harbor"
+          ]
+        }
+      ],
+      "expect": 71,
+      "why": "One result is the title exactly; the other is a letter off and shares no whole word run with it, so the app's title measure puts them 0.41 apart. First labelled as a question; relabelled during development once the measure was read — the exact title is chosen."
+    },
+    {
+      "id": "unrelated-same-year",
+      "media": "movie",
+      "name": "Heat",
+      "year": 1995,
+      "catalogue": [
+        {
+          "id": 81,
+          "title": "Heatwave Summer Nights",
+          "year": 1995,
+          "also_matches": [
+            "heat"
+          ]
+        }
+      ],
+      "expect": null,
+      "why": "The only result shares the year and little else: it must not be chosen for the year."
+    },
+    {
+      "id": "region-marker",
+      "media": "series",
+      "name": "The Bureau UK",
+      "year": null,
+      "catalogue": [
+        {
+          "id": 91,
+          "title": "The Bureau",
+          "year": 2005
+        },
+        {
+          "id": 92,
+          "title": "The Bureau UK",
+          "year": 2011
+        }
+      ],
+      "expect": 92,
+      "why": "The region names which show."
+    }
+  ],
+  "validation": [
+    {
+      "id": "misleading-first-hit-film",
+      "media": "movie",
+      "name": "Paper Lanterns Remastered",
+      "year": 2008,
+      "catalogue": [
+        {
+          "id": 111,
+          "title": "Remastered Paper",
+          "year": 2008,
+          "also_matches": [
+            "paper lanterns remastered"
+          ]
+        },
+        {
+          "id": 112,
+          "title": "Paper Lanterns",
+          "year": 2008
+        }
+      ],
+      "expect": 112,
+      "why": "As above, for a film with a year."
+    },
+    {
+      "id": "generic-article-film",
+      "media": "movie",
+      "name": "A Vbnmasdf Qwer",
+      "year": null,
+      "catalogue": [
+        {
+          "id": 121,
+          "title": "A Quiet Place Apart",
+          "year": 2011
+        },
+        {
+          "id": 122,
+          "title": "A Simple Plan Twice",
+          "year": 2002
+        }
+      ],
+      "expect": null,
+      "why": "Nothing resembles it."
+    },
+    {
+      "id": "localized-film",
+      "media": "movie",
+      "name": "La Casa Azul",
+      "year": 2012,
+      "catalogue": [
+        {
+          "id": 131,
+          "title": "The Blue House",
+          "year": 2012,
+          "original_title": "La Casa Azul"
+        },
+        {
+          "id": 132,
+          "title": "La Casa",
+          "year": 2012
+        }
+      ],
+      "expect": 131,
+      "why": "Original title in the filename."
+    },
+    {
+      "id": "remake-series-with-year",
+      "media": "series",
+      "name": "Tidewater",
+      "year": 2019,
+      "catalogue": [
+        {
+          "id": 141,
+          "title": "Tidewater",
+          "year": 1998
+        },
+        {
+          "id": 142,
+          "title": "Tidewater",
+          "year": 2019
+        }
+      ],
+      "expect": 142,
+      "why": "The year picks the reboot."
+    },
+    {
+      "id": "sequel-roman",
+      "media": "movie",
+      "name": "Stone Garden II",
+      "year": null,
+      "catalogue": [
+        {
+          "id": 151,
+          "title": "Stone Garden",
+          "year": 1999
+        }
+      ],
+      "expect": null,
+      "why": "Only the first film exists."
+    },
+    {
+      "id": "clear-winner-film",
+      "media": "movie",
+      "name": "Amber Road",
+      "year": 2004,
+      "catalogue": [
+        {
+          "id": 161,
+          "title": "Amber Road",
+          "year": 2004
+        },
+        {
+          "id": 162,
+          "title": "Amber Road Trip Diaries",
+          "year": 2004
+        },
+        {
+          "id": 163,
+          "title": "The Amber Road Back",
+          "year": 2004
+        }
+      ],
+      "expect": 161,
+      "why": "One exact title among longer ones from the same year."
+    },
+    {
+      "id": "near-tie-series",
+      "media": "series",
+      "name": "Northern Lights",
+      "year": null,
+      "catalogue": [
+        {
+          "id": 171,
+          "title": "Northern Lights",
+          "year": 2006
+        },
+        {
+          "id": 172,
+          "title": "Northern Light",
+          "year": 2016,
+          "also_matches": [
+            "northern lights"
+          ]
+        }
+      ],
+      "expect": "ask",
+      "why": "A letter apart."
+    },
+    {
+      "id": "unrelated-same-year-series",
+      "media": "series",
+      "name": "Marlow",
+      "year": 2016,
+      "catalogue": [
+        {
+          "id": 181,
+          "title": "Marlowe and the Midnight Garden Party",
+          "year": 2016,
+          "also_matches": [
+            "marlow"
+          ]
+        }
+      ],
+      "expect": null,
+      "why": "Shares a year and a prefix, nothing more."
+    },
+    {
+      "id": "stray-token-then-exact",
+      "media": "series",
+      "name": "Low Tide Complete",
+      "year": null,
+      "catalogue": [
+        {
+          "id": 191,
+          "title": "Low Tide",
+          "year": 2012
+        }
+      ],
+      "expect": 191,
+      "why": "A stray trailing word; the shorter query finds the only show."
+    },
+    {
+      "id": "distinct-titles-close-scores",
+      "media": "movie",
+      "name": "The Long Night",
+      "year": null,
+      "catalogue": [
+        {
+          "id": 201,
+          "title": "The Long Night",
+          "year": 2007
+        },
+        {
+          "id": 202,
+          "title": "The Long Nights",
+          "year": 2015,
+          "also_matches": [
+            "the long night"
+          ]
+        }
+      ],
+      "expect": "ask",
+      "why": "Plural and singular, no year."
+    }
+  ]
+}

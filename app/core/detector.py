@@ -47,6 +47,23 @@ class DetectionResult:
     # Multi-part movies ({part}/{partN}); None for a single-file release.
     part: Optional[int] = None
     original_filename: str = ""
+    # Evidence the cleaning used to discard (video and subtitles only).
+    # `episode_title` is the text after the episode or date marker — never
+    # part of the search name, which is the SHOW's. `year_source` says where
+    # `year` was read ("filename" or "folder"), because a year beside the
+    # title and a year on a folder are not equally trustworthy.
+    # `title_candidates` holds what a nearby folder said when it disagrees
+    # with the filename: kept for review, never applied.
+    episode_title: Optional[str] = None
+    year_source: Optional[str] = None
+    title_candidates: list = field(default_factory=list)
+    # Provider ids written in the name or on its title folder —
+    # {"imdb": "tt0133093"} and/or {"tmdb": 603} — and where they were read.
+    # `provider_id_conflict` is what the folder says when it names a
+    # DIFFERENT record than the filename: kept, never silently resolved.
+    provider_ids: dict = field(default_factory=dict)
+    provider_id_source: Optional[str] = None
+    provider_id_conflict: dict = field(default_factory=dict)
     # Music-only fields; None for video/subtitle files. These hold the
     # CHOSEN value — the file's own tags where it has them, the filename and
     # folders where it does not.
@@ -363,6 +380,14 @@ GENERIC_FOLDERS = frozenset({
     "home", "mnt", "srv", "data", "volume1", "public", "share", "shared",
 })
 
+# Stems that name nothing: the title of such a file is in its folder.
+GENERIC_STEMS = frozenset({
+    "movie", "film", "video", "feature", "main", "title", "untitled", "index", "file",
+})
+
+YEAR_FROM_FILENAME = "filename"
+YEAR_FROM_FOLDER = "folder"
+
 # A stem that is only an episode number. Meaningless on its own — "300" is a
 # film — so it is read as an episode ONLY when a season folder says so.
 BARE_EPISODE_RE = re.compile(r'^E?(\d{1,3})$', re.IGNORECASE)
@@ -385,12 +410,70 @@ def season_from_folder(name: str) -> Optional[int]:
     return int(number) if number else SPECIALS_SEASON
 
 
+# ---------- Provider id markers ----------
+# The hints CineSort's own templates write ("[imdbid-tt0133093]",
+# "[tmdbid-603]"), the brace form other tools write ("{imdb-tt0133093}",
+# "{tmdb-603}"), and an IMDb id standing on its own. Deliberately narrow: a
+# TMDb id is just a number, so it counts only inside a marker that says so —
+# never a bare number, a year or a resolution.
+_IMDB_MARKER_RE = re.compile(r'[\[{(]\s*imdb(?:id)?\s*[-=:]\s*(tt\d{7,10})\s*[\]})]', re.IGNORECASE)
+_TMDB_MARKER_RE = re.compile(r'[\[{(]\s*tmdb(?:id)?\s*[-=:]\s*(\d{1,9})\s*[\]})]', re.IGNORECASE)
+_BARE_IMDB_RE = re.compile(r'(?<![A-Za-z0-9])(tt\d{7,10})(?![A-Za-z0-9])', re.IGNORECASE)
+PROVIDER_ID_KINDS = ("imdb", "tmdb")
+
+
+def extract_provider_ids(text: str) -> dict:
+    """The provider ids `text` carries: {"imdb": "tt…"} and/or {"tmdb": N}."""
+    ids: dict = {}
+    imdb = _IMDB_MARKER_RE.search(text) or _BARE_IMDB_RE.search(text)
+    if imdb:
+        ids["imdb"] = imdb.group(1).lower()
+    tmdb = _TMDB_MARKER_RE.search(text)
+    if tmdb:
+        ids["tmdb"] = int(tmdb.group(1))
+    return ids
+
+
+def _without_id_markers(text: str) -> str:
+    for pattern in (_IMDB_MARKER_RE, _TMDB_MARKER_RE, _BARE_IMDB_RE):
+        text = pattern.sub(' ', text)
+    return text
+
+
+def provider_ids_from_folders(path: Path) -> dict:
+    """Ids on the nearest folder above `path` that carries any, within the
+    same reach as the title walk and never past a library root."""
+    for folder in list(path.parents)[:MAX_FOLDER_WALK]:
+        if not folder.name or folder.name.lower() in GENERIC_FOLDERS:
+            break
+        ids = extract_provider_ids(folder.name)
+        if ids:
+            return ids
+    return {}
+
+
+def ids_disagree(first: dict, second: dict) -> bool:
+    """Do two sets of ids name different records? Only a kind both carry can
+    say so: an IMDb id and a TMDb id cannot contradict each other here."""
+    return any(kind in first and kind in second and first[kind] != second[kind]
+               for kind in PROVIDER_ID_KINDS)
+
+
+def _is_quality_folder(name: str) -> bool:
+    """Is this folder name nothing but release tags? clean_name cannot answer
+    that: it protects a name that is ALL noise, in case it is a title."""
+    for pattern in NOISE_PATTERNS:
+        name = pattern.sub('', name)
+    return not _has_title_text(name)
+
+
 def infer_from_folders(path: Path) -> tuple[Optional[str], Optional[int], Optional[int]]:
     """(show name, year, season) read from the folders above `path`.
 
     Walks up at most MAX_FOLDER_WALK levels: disc folders are stepped over,
     season folders contribute the season number and are stepped over, and the
-    first ordinary folder is the show. Hitting a generic library root stops the
+    first ordinary folder is the title. A folder that is nothing but quality
+    tags is stepped over too. Hitting a generic library root stops the
     walk with no name — better to report nothing than to name a series after
     the folder every unrelated download also sits in.
     """
@@ -409,7 +492,12 @@ def infer_from_folders(path: Path) -> tuple[Optional[str], Optional[int], Option
             continue
         if name.lower() in GENERIC_FOLDERS:
             break
-        return clean_name(name), extract_year(name), season
+        if _is_quality_folder(name):
+            continue          # "1080p", "BluRay.x264": tags, not a title
+        title = clean_name(name)
+        if title.lower() in GENERIC_FOLDERS:
+            break             # "Movies 2023" is still a library root
+        return title, extract_year(name), season
 
     return None, None, season
 
@@ -510,6 +598,19 @@ NOISE_PATTERNS = [
 # apart, and both the year extractor and the title cleaner must agree on which
 # match they picked, or the title keeps a year the search filter does not use.
 YEAR_MIN, YEAR_MAX = 1920, 2030
+
+
+def _year_is_the_whole_title(stem: str) -> bool:
+    """Is the only "year" here all the title there is? `1984.mkv` is a film
+    called 1984; reading the number as its release year leaves no title, and
+    the file was then named after the folder it happened to sit in."""
+    match = _release_year_match(stem)
+    if match is None or stem[:match.start()].strip(" ._-([{"):
+        return False
+    rest = stem[match.end():]
+    for pattern in NOISE_PATTERNS:
+        rest = pattern.sub('', rest)
+    return not _has_title_text(rest)
 
 
 def _release_year_match(name: str):
@@ -655,6 +756,11 @@ def clean_name(name: str, episode_info: Optional[EpisodeInfo] = None) -> str:
 
     # Remove file extension
     name = Path(name).stem
+    # An id marker is not title text — unless it is all there is, in which
+    # case the name is left alone rather than emptied.
+    unmarked = _without_id_markers(name)
+    if _has_title_text(unmarked):
+        name = unmarked
     stem0 = name          # pre-cut copy — used to recognize scene grammar below
 
     # Cut at the season/episode marker — but ignore pseudo-SxE fragments that
@@ -681,8 +787,12 @@ def clean_name(name: str, episode_info: Optional[EpisodeInfo] = None) -> str:
     year_val = None
     if ym:
         year_val = int(ym.group(1))
-        # Only cut if it looks like a movie (no episode info)
-        if episode_info is None:
+        # Only cut if it looks like a movie (no episode info) — and never
+        # when the number is the title itself.
+        if episode_info is None and _year_is_the_whole_title(name):
+            name = name[:ym.end()]
+            cut_applied = True
+        elif episode_info is None:
             name = name[:ym.start()]
             cut_applied = True
         else:
@@ -783,11 +893,124 @@ def extract_release_group(filename: str) -> Optional[str]:
     return None
 
 
+# ── The episode title ─────────────────────────────────────────────────────
+# What follows the episode or date marker, up to the first release token.
+# "Is this token release noise?" has to be stricter here than in clean_name:
+# there a stray word costs a search variant; here it would cut a real title in
+# half — "The Final Problem", "The Web", "Opus" all contain a word the noise
+# patterns know.
+
+# Lower-case spellings that are never ordinary words.
+_UNAMBIGUOUS_RELEASE_WORDS = frozenset({
+    "bluray", "bdrip", "brrip", "hdrip", "dvdrip", "dvdscr", "webdl", "webrip",
+    "hdtv", "pdtv", "sdtv", "tvrip", "satrip", "camrip", "telecine", "telesync",
+    "xvid", "divx", "hevc", "truehd", "remux", "repack", "rerip", "uhd", "dubbed",
+    "subbed", "vostfr", "eac3", "lpcm", "dovi",
+})
+_EDITION_SUFFIX_RE = re.compile(r'(?:cut|edition|version)$', re.IGNORECASE)
+_INNER_CAPITAL_RE = re.compile(r'[a-z0-9][A-Z]')
+_TITLE_EDGE = " ._-–—"
+
+
+def _is_release_token(token: str) -> bool:
+    """Is this noise-pattern match release grammar rather than a title word?
+
+    Release tokens carry a digit (720p, x264, DD5.1), are written in capitals
+    (HDTV, REPACK, WEB), have a capital or hyphen inside (BluRay, WEB-DL), are
+    spellings no title uses, or are an edition phrase. A plainly capitalised
+    word — Final, Web, Opus, Extended — is a word.
+    """
+    letters = re.sub(r'[^A-Za-z]', '', token)
+    return (
+        any(character.isdigit() for character in token)
+        or (bool(letters) and letters.isupper())
+        or _INNER_CAPITAL_RE.search(token) is not None
+        or "-" in token
+        or token.lower().replace(".", "").replace("-", "") in _UNAMBIGUOUS_RELEASE_WORDS
+        or (len(token.split()) > 1 or "." in token) and _EDITION_SUFFIX_RE.search(token) is not None
+    )
+
+
+def _release_noise_start(text: str) -> int:
+    """Where release grammar begins in `text`; its length when it never does."""
+    starts = [match.start() for pattern in NOISE_PATTERNS
+              for match in pattern.finditer(text) if _is_release_token(match.group(0))]
+    # A year is release grammar when something follows it ("….2019.BluRay");
+    # standing alone at the end it may well be the episode's title.
+    for match in YEAR_PATTERN.finditer(text):
+        plausible = YEAR_MIN <= int(match.group(1)) <= YEAR_MAX
+        if plausible and text[match.end():].strip(_TITLE_EDGE):
+            starts.append(match.start())
+    return min(starts, default=len(text))
+
+
+def _episode_marker_end(stem: str) -> Optional[int]:
+    """Where the episode marker (or, failing one, the date) ends — the same
+    marker clean_name cuts the show's name at."""
+    date = DATE_PATTERN.search(stem)
+    for pattern in SXE_PATTERNS:
+        match = pattern.search(stem)
+        if match is None:
+            continue
+        if date and match.start() >= date.start() and match.end() <= date.end():
+            continue
+        return match.end()
+    return date.end() if date else None
+
+
+def extract_episode_title(filename: str) -> Optional[str]:
+    """The episode's own title, from the text after its marker, or None.
+
+    `Show.S01E02.Diversity.Day.720p.HDTV.x264-LOL` → "Diversity Day". Real
+    punctuation, accents and numbers are kept ("24 Hours", "La Niña"); a
+    separator-only or quality-only tail is no title.
+    """
+    path = Path(filename)
+    stem = path.stem
+    language = extract_subtitle_lang_tag(path) if is_subtitle_file(path) else ""
+    if language:
+        stem = stem[:len(stem) - len(language)]
+    marker_end = _episode_marker_end(stem)
+    if marker_end is None:
+        return None
+
+    tail = stem[marker_end:]
+    tail = tail[:_release_noise_start(tail)]
+    if _looks_like_release(stem):
+        tail = _TRAILING_GROUP_RE.sub('', tail.strip())
+    # Dots and underscores are separators only where the name has no spaces
+    # of its own: "Mr. Robot" keeps its dot, "Diversity.Day" loses it.
+    if " " not in tail.strip(_TITLE_EDGE):
+        tail = re.sub(r'[._]', ' ', tail)
+    title = re.sub(r'\s+', ' ', tail).strip(_TITLE_EDGE)
+    return title if any(character.isalnum() for character in title) else None
+
+
+def _names_nothing(name: str, stem: str) -> bool:
+    """Is there no title here at all? `name` is the cleaned title, `stem` the
+    file's own stem. Empty; a stem that is ONLY a generic word ("movie.mkv" —
+    "Movie.2010.mkv" is a film called Movie); or one character that is not a
+    letter ("1", "-"). One LETTER is a title: X."""
+    if not name or stem.strip().lower() in GENERIC_STEMS:
+        return True
+    return len(name) == 1 and not name.isalpha()
+
+
+def _same_title(first: str, second: str) -> bool:
+    """Do two cleaned titles name the same thing, punctuation and case aside?"""
+    def bare(text: str) -> str:
+        return re.sub(r'[\W_]+', '', text.lower())
+    return bool(bare(first)) and bare(first) == bare(second)
+
+
 def extract_year(filename: str) -> Optional[int]:
     """Release year, agreeing with the one clean_name cut on (see
     _release_year_match) — otherwise the title would keep a year the provider
     search does not filter by."""
-    m = _release_year_match(Path(filename).stem)
+    stem = Path(filename).stem
+    if _year_is_the_whole_title(stem):
+        return None
+    m = _release_year_match(stem)
     return int(m.group(1)) if m else None
 
 
@@ -1055,25 +1278,48 @@ def detect(path: Path) -> DetectionResult:
     ep = parse_episode_info(filename)
     name = clean_name(filename, ep)
     year = extract_year(filename)
+    year_source = YEAR_FROM_FILENAME if year is not None else None
+    title_candidates: list = []
+    folder_name, folder_year, folder_season = infer_from_folders(path)
 
+    # Does the stem carry a title at all? A one-letter or all-digit title is
+    # a title ("X", "1984") — the old length test sent both to the folder. A
+    # series stem can also be nothing but its marker: "S01E01", "E01", "01".
+    # A one-character title that comes with its own year is a release name,
+    # however short: "9.2009.mkv" is the film 9, not an untitled file to be
+    # named after whatever folder it sits in.
+    short_title_with_year = len(name) == 1 and year is not None
+    title_is_absent = _names_nothing(name, path.stem) and not short_title_with_year
     if media_type == MediaType.SERIES:
-        folder_name, folder_year, folder_season = infer_from_folders(path)
-
-        # The stem carries an episode marker and nothing else — "S01E01",
-        # "E01", "01" — so what survives cleaning is either empty or the
-        # season folder's own name. The title is in the tree.
         title_is_absent = (
-            len(name) < 2
+            title_is_absent
             or season_from_folder(name) is not None
             or BARE_EPISODE_RE.match(name) is not None
         )
-        if folder_name and title_is_absent:
-            name = folder_name
-            # The year is only borrowed from a folder we already trusted for
-            # the title, so a film sitting in "Movies 2023" keeps its own.
-            if year is None:
-                year = folder_year
 
+    if folder_name and (title_is_absent or _same_title(folder_name, name)):
+        # The folder is trusted for the year only where it is also the title:
+        # because the stem has none, or because the two agree. A film sitting
+        # in "Movies 2023" keeps its own.
+        if title_is_absent:
+            stem_says_something_else = (len(name) == 1 and media_type != MediaType.SERIES
+                                        and not _same_title(folder_name, name))
+            if stem_says_something_else:
+                # "7.mkv" in "Se7en (1995)": the folder is the better guess,
+                # and what the file itself said is kept beside it. (In a
+                # series folder a bare number is the episode, not a title.)
+                title_candidates.append({"clean_name": name, "year": year,
+                                         "source": YEAR_FROM_FILENAME})
+            name = folder_name
+        if year is None and folder_year is not None:
+            year, year_source = folder_year, YEAR_FROM_FOLDER
+    elif folder_name:
+        # The folder says something else. The filename wins, and what the
+        # folder said is kept beside it rather than thrown away.
+        title_candidates.append({"clean_name": folder_name, "year": folder_year,
+                                 "source": YEAR_FROM_FOLDER})
+
+    if media_type == MediaType.SERIES:
         if ep is None and folder_season is not None:
             # "E01"/"01" is an episode number ONLY because a season folder
             # says so — read out of context it is a film called 300.
@@ -1083,9 +1329,27 @@ def detect(path: Path) -> DetectionResult:
         elif ep is not None and ep.season is None and folder_season is not None:
             ep.season = folder_season
 
-    # If name is too short, try parent folder
-    if len(name) < 2 and path.parent.name:
-        name = clean_name(path.parent.name, ep)
+    file_ids = extract_provider_ids(path.stem)
+    folder_ids = provider_ids_from_folders(path)
+    provider_ids = file_ids or folder_ids
+    provider_id_source = None
+    if provider_ids:
+        provider_id_source = YEAR_FROM_FILENAME if file_ids else YEAR_FROM_FOLDER
+    provider_id_conflict = folder_ids if ids_disagree(file_ids, folder_ids) else {}
+
+    # Still nothing that could be searched for: the parent folder's name is
+    # the last resort. Not for a generic stem — "movie" under a library root
+    # is better left as it is than renamed after the root.
+    # Nor for a library root: "Movies/9.mkv" is a file called 9 in the
+    # Movies folder, and "Movies" is the title of nothing.
+    parent_title = clean_name(path.parent.name, ep) if path.parent.name else ""
+    parent_is_a_root = GENERIC_FOLDERS & {path.parent.name.lower(), parent_title.lower()}
+    still_untitled = _names_nothing(name, "") and not short_title_with_year
+    if still_untitled and parent_title and not parent_is_a_root:
+        name = parent_title
+    # Never empty: a row has to be called something, and the file's own stem
+    # is at least what the user sees on disk.
+    name = name or path.stem
 
     return DetectionResult(
         media_type=media_type,
@@ -1100,4 +1364,10 @@ def detect(path: Path) -> DetectionResult:
         edition=extract_edition(filename),
         part=extract_part(filename),
         original_filename=filename,
+        episode_title=extract_episode_title(filename) if ep is not None else None,
+        year_source=year_source,
+        title_candidates=title_candidates,
+        provider_ids=provider_ids,
+        provider_id_source=provider_id_source,
+        provider_id_conflict=provider_id_conflict,
     )

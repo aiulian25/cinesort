@@ -25,6 +25,14 @@ API_BASE = "https://musicbrainz.org/ws/2"
 # and version — it must track the shipped build, never a frozen literal.
 USER_AGENT = f"CineSort/{__version__} (https://github.com/aiulian25/cinesort)"
 MIN_REQUEST_INTERVAL = 1.0   # seconds — MusicBrainz hard rate limit
+# When its servers are shedding load MusicBrainz answers 503 with a
+# Retry-After (one second, in practice) for anyone, at any request rate.
+# Waiting as long as it asks and trying again is following its instruction,
+# not hammering it — so it is done, a bounded number of times, and never
+# without that header.
+BUSY_STATUS = 503
+MAX_BUSY_RETRIES = 2
+MAX_RETRY_AFTER = 5.0        # seconds — the longest wait it is allowed to ask for
 
 
 @dataclass
@@ -197,6 +205,18 @@ def _medium_from(payload: dict, *, with_tracks: bool) -> MBMedium:
     )
 
 
+def _busy_wait(response: httpx.Response) -> Optional[float]:
+    """Seconds to wait before asking again, when `response` is MusicBrainz
+    saying it is busy and naming a wait; None for anything else."""
+    if response.status_code != BUSY_STATUS:
+        return None
+    try:
+        asked = float(response.headers.get("Retry-After", ""))
+    except ValueError:
+        return None
+    return min(max(asked, 0.0), MAX_RETRY_AFTER)
+
+
 class MusicBrainzClient:
     def __init__(self):
         self._client = httpx.AsyncClient(
@@ -208,16 +228,28 @@ class MusicBrainzClient:
         self._lock = asyncio.Lock()
         self._last_request = 0.0
 
+    async def _spaced_get(self, url: str, params: dict) -> httpx.Response:
+        """One GET, at least MIN_REQUEST_INTERVAL after the previous one."""
+        wait = MIN_REQUEST_INTERVAL - (time.monotonic() - self._last_request)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        try:
+            return await self._client.get(url, params=params)
+        finally:
+            self._last_request = time.monotonic()
+
     async def _throttled_get(self, url: str, params: dict) -> httpx.Response:
-        """GET with the mandatory ≥1 s spacing between requests."""
+        """GET with the mandatory ≥1 s spacing between requests, repeated when
+        the server says it is busy and says when to come back."""
         async with self._lock:
-            wait = MIN_REQUEST_INTERVAL - (time.monotonic() - self._last_request)
-            if wait > 0:
-                await asyncio.sleep(wait)
-            try:
-                return await self._client.get(url, params=params)
-            finally:
-                self._last_request = time.monotonic()
+            response = await self._spaced_get(url, params)
+            for _attempt in range(MAX_BUSY_RETRIES):
+                come_back_in = _busy_wait(response)
+                if come_back_in is None:
+                    break
+                await asyncio.sleep(come_back_in)
+                response = await self._spaced_get(url, params)
+            return response
 
     async def search_recording(
         self,

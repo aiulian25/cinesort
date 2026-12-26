@@ -193,42 +193,34 @@ check "a state directory the app cannot write stops the start" "1" \
 contains "a state directory the app cannot write says how to fix it" "not writable by" \
     "$(entrypoint 'id' -v "$LOCKED:/data:ro")"
 
-# ── access token ─────────────────────────────────────────────────────────
+# ── access ───────────────────────────────────────────────────────────────
 #
 # C-1: a container cannot tell the host's browser from another container —
-# both arrive from bridge addresses — so it must always have a token.
+# both arrive from bridge addresses — so every browser signs in. The password
+# is the app's to generate; the entrypoint must not put a token in its way.
 
-TOKEN_STATE="$WORKSPACE/token"
-mkdir -p "$TOKEN_STATE"
-FIRST="$(entrypoint 'printf "%s" "$CINESORT_TOKEN"' -v "$TOKEN_STATE:/data")"
-FIRST_TOKEN="$(printf '%s\n' "$FIRST" | tail -1)"
-check "a token is generated when none is configured" "43" "${#FIRST_TOKEN}"
-contains "the first start prints the URL to open" "#token=$FIRST_TOKEN" "$FIRST"
-check "the generated token is owner-only" "600" \
-    "$(entrypoint 'stat -c %a /data/config/token' -v "$TOKEN_STATE:/data" | tail -1)"
+FRESH_STATE="$WORKSPACE/fresh"
+mkdir -p "$FRESH_STATE"
+FRESH="$(entrypoint 'printf "token=[%s]" "${CINESORT_TOKEN:-}"' -v "$FRESH_STATE:/data")"
+contains "a fresh container is left without a token, so the app asks for its password" \
+    "token=[]" "$FRESH"
+contains "and the log says how to get in" "sign in with the CineSort password" "$FRESH"
+check "no token file is written any more" "absent" \
+    "$(entrypoint '[ -e /data/config/token ] && echo present || echo absent' \
+        -v "$FRESH_STATE:/data" | tail -1)"
 
-SECOND="$(entrypoint 'printf "%s" "$CINESORT_TOKEN"' -v "$TOKEN_STATE:/data")"
-check "the same token is used on the next start" "$FIRST_TOKEN" \
-    "$(printf '%s\n' "$SECOND" | tail -1)"
-case "$SECOND" in
-    *"#token="*) fail "a later start does not print the token again" ;;
-    *) pass "a later start does not print the token again" ;;
-esac
+UPGRADED_STATE="$WORKSPACE/upgraded"
+mkdir -p "$UPGRADED_STATE/config"
+echo "a-token-from-an-earlier-version" > "$UPGRADED_STATE/config/token"
+UPGRADED="$(entrypoint 'printf "token=[%s]" "${CINESORT_TOKEN:-}"' -v "$UPGRADED_STATE:/data")"
+contains "a token file from an earlier version is not used" "token=[]" "$UPGRADED"
+contains "and the log says it can go" "no longer used" "$UPGRADED"
 
 OWN_STATE="$WORKSPACE/own-token"
 mkdir -p "$OWN_STATE"
 check "an operator's own CINESORT_TOKEN is used as given" "operator-secret" \
     "$(entrypoint 'printf "%s" "$CINESORT_TOKEN"' -e 'CINESORT_TOKEN=operator-secret' \
         -v "$OWN_STATE:/data" | tail -1)"
-check "and no token file is written for it" "absent" \
-    "$(entrypoint '[ -e /data/config/token ] && echo present || echo absent' \
-        -e 'CINESORT_TOKEN=operator-secret' -v "$OWN_STATE:/data" | tail -1)"
-
-PROXY_STATE="$WORKSPACE/proxy"
-mkdir -p "$PROXY_STATE"
-check "a proxy deployment that opted out gets no token" "" \
-    "$(entrypoint 'printf "%s" "${CINESORT_TOKEN:-}"' -e 'CINESORT_ALLOW_UNAUTHENTICATED=1' \
-        -v "$PROXY_STATE:/data" | tail -1 | grep -v '^Access token' || true)"
 
 # ── the application still starts ─────────────────────────────────────────
 
@@ -248,12 +240,18 @@ check "the backend answers with the requested ids" "200" \
     "$(docker exec "$CONTAINER" curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8888/api/health)"
 check "the health check refuses a caller outside the container" "403" \
     "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18888/api/health)"
-check "the host's browser needs the token" "401" \
+check "the host's browser has to sign in" "401" \
     "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18888/api/prefs)"
-RUNTIME_TOKEN="$(docker exec "$CONTAINER" cat /data/config/token 2>/dev/null)"
-check "and gets in with it" "200" \
+RUNTIME_PASSWORD="$(docker logs "$CONTAINER" 2>&1 | sed -n 's/.*Sign-in password.*: //p' | tail -1)"
+RUNTIME_TOKEN="$(curl -s -H 'Content-Type: application/json' \
+    -d "{\"password\": \"$RUNTIME_PASSWORD\"}" http://127.0.0.1:18888/api/login \
+    | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
+check "the password from the log signs it in" "200" \
     "$(curl -s -o /dev/null -w '%{http_code}' -H "X-CineSort-Token: $RUNTIME_TOKEN" http://127.0.0.1:18888/api/prefs)"
-check "a spoofed Host does not get in without it" "401" \
+check "a wrong password does not" "403" \
+    "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+        -d '{"password": "not-the-password"}' http://127.0.0.1:18888/api/login)"
+check "a spoofed Host does not get in without signing in" "401" \
     "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: 127.0.0.1' http://127.0.0.1:18888/api/prefs)"
 check "the server process runs as the requested account" "$ALT_UID" \
     "$(docker exec "$CONTAINER" id -u cinesort 2>/dev/null)"

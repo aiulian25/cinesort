@@ -51,7 +51,7 @@ These are dependencies installed from their publishers, and their licences trave
 | Electron (and its bundled Chromium and Node.js) | 43.8.7 | MIT (plus the licences of its own bundled components, in the package's `LICENSES.chromium.html`) | The shell the packages are built around |
 | The Python environment in `.venv` | see the table below | see the table below | `package.json` → `extraResources` copies the whole venv into every package |
 
-`electron-builder` (25.1.8, MIT) and the rest of `devDependencies` are build
+`electron-builder` (26.18, MIT) and the rest of `devDependencies` are build
 tools: `package.json` packs only `electron/**` and `app/**`, so nothing from
 `node_modules` reaches a user.
 

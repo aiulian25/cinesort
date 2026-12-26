@@ -351,3 +351,99 @@ def test_the_session_directory_is_owner_only(client, media, tmp_path):
 
     assert oct(directory.stat().st_mode & 0o777) == "0o700"
     assert oct((directory / f"{saved['id']}.json").stat().st_mode & 0o777) == "0o600"
+
+
+# ── CS-002: a resumed review remembers what was only a suggestion ─────────
+
+def test_a_decision_its_reasons_and_an_approval_survive_the_round_trip(client, media):
+    _, matches = rows(media)
+    matches[0].update(decision="confirmed", reason_codes=[])
+    matches[1].update(decision="review", reason_codes=["below_floor"], approved=True)
+    matches[2].update(decision="review", reason_codes=["needs_review"])
+    saved = save(client, media, matches=matches)
+
+    resumed = client.get(f"/api/sessions/{saved['id']}").json()["matches"]
+
+    assert [m["decision"] for m in resumed] == ["confirmed", "review", "review"]
+    assert resumed[1]["reason_codes"] == ["below_floor"] and resumed[1]["approved"] is True
+    assert resumed[2]["reason_codes"] == ["needs_review"] and "approved" not in resumed[2]
+
+
+# ── CS-010: a resumed review keeps the detection evidence ────────────────
+
+def test_the_new_detection_fields_survive_and_older_reviews_do_without_them(client, media):
+    files, _ = rows(media)
+    files[0].update(episode_title="Diversity Day", year_source="folder",
+                    title_candidates=[{"clean_name": "Other", "year": 2001, "source": "folder"}])
+    saved = save(client, media, files=files)
+
+    resumed = client.get(f"/api/sessions/{saved['id']}").json()["files"]
+
+    assert resumed[0]["episode_title"] == "Diversity Day"
+    assert resumed[0]["year_source"] == "folder"
+    assert resumed[0]["title_candidates"][0]["clean_name"] == "Other"
+    assert "episode_title" not in resumed[1]            # an entry without them is still usable
+    assert resumed[1]["filename"] == "b.mkv"
+
+
+# ── CS-020: a saved review keeps a per-file correction ───────────────────
+
+CORRECTION = {"datasource": "tmdb", "show_id": "1396", "positions": [[2, 1]], "size": 4}
+
+
+def corrected_review(client, media, correction):
+    files, matches = rows(media)
+    files[1]["correction"] = correction
+    matches[1]["corrected"] = {**CORRECTION, "detected": "S01E02"}
+    saved = save(client, media, files=files, matches=matches)
+    return client.get(f"/api/sessions/{saved['id']}").json()
+
+
+def test_a_correction_comes_back_with_the_review_on_its_own_file(client, media):
+    resumed = corrected_review(client, media, CORRECTION)
+
+    assert resumed["files"][1]["correction"] == CORRECTION
+    assert resumed["matches"][1]["corrected"]["detected"] == "S01E02"
+    assert "correction" not in resumed["files"][0] and "correction" not in resumed["files"][2]
+
+
+def test_a_saved_correction_is_bounded_not_stored_as_sent(client, media):
+    padded = {**CORRECTION, "show_id": 1396, "positions": [[2, 1], [2, 1]],
+              "notes": "x" * 50_000}
+
+    resumed = corrected_review(client, media, padded)
+
+    assert resumed["files"][1]["correction"] == CORRECTION
+
+
+def test_something_that_is_not_a_correction_is_not_saved(client, media):
+    resumed = corrected_review(client, media, {"datasource": "tmdb", "positions": "all"})
+
+    assert "correction" not in resumed["files"][1]
+
+
+def test_a_resumed_correction_matches_as_it_did_before_the_review_was_saved(client, media,
+                                                                             monkeypatch):
+    """Resume, then Match again: the corrected file is still the chosen
+    episode, and its siblings are still what they detect as."""
+    import asyncio
+    from tests.test_match_overrides import SeasonsTMDb
+    from app.core.cache import provider_cache
+
+    monkeypatch.setattr(main, "tmdb", SeasonsTMDb())
+    provider_cache.clear()
+    files = [{"path": str(path), "filename": path.name, "media_type": "series",
+              "clean_name": "Breaking Bad", "season": 1, "episode": index, "year": None,
+              "size": path.stat().st_size}
+             for index, path in enumerate(media, start=1)]
+    files[1]["correction"] = {**CORRECTION, "size": files[1]["size"]}
+    saved = save(client, media, files=files)
+    resumed = client.get(f"/api/sessions/{saved['id']}").json()
+
+    data = asyncio.run(main._match_files_impl(main.MatchRequest(
+        files=resumed["files"], datasource="tmdb"), progress={}))
+    episodes = [(row["metadata"]["season"], row["metadata"]["episode"])
+                for row in sorted(data["results"], key=lambda row: row["original"])]
+    provider_cache.clear()
+
+    assert sorted(episodes) == sorted([(1, 1), (2, 1), (1, 3)])

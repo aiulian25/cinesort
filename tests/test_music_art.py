@@ -133,3 +133,37 @@ def test_art_that_loses_the_race_is_reported_not_overwritten(album, monkeypatch)
     assert len(art) == 1 and art[0].success is False
     assert (destination / "cover.jpg").read_bytes() == b"theirs"
     assert (source / "cover.jpg").read_bytes() == b"\xff\xd8art"
+
+
+# ── CS-023: an album matched together still takes its art with it ────────
+
+def test_an_album_matched_as_one_edition_moves_with_its_cover(tmp_path, monkeypatch):
+    """The rows come from the album path now, not from one search per file.
+    What a rename does with them — the art included — is unchanged."""
+    import asyncio
+    from tests.test_music_releases import Catalogue, album_release, tracks_on_disk
+
+    monkeypatch.setenv("CINESORT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(main, "cached", lambda key, factory: factory())
+    titles = ["One", "Two", "Three"]
+    Catalogue(monkeypatch, album_release(titles=titles))
+    source = tmp_path / "incoming" / "In Rainbows"
+    files = tracks_on_disk(source, titles)
+    (source / "cover.jpg").write_bytes(b"\xff\xd8art")
+    library = tmp_path / "library"
+    library.mkdir()
+
+    data = asyncio.run(main._match_files_impl(main.MatchRequest(
+        files=files, datasource="musicbrainz", output_dir=str(library),
+        template="{albumartist}/{album}/{track} - {title}"), progress={}))
+    operations = [{"original": row["original"], "new_path": row["new_path"],
+                   "metadata": row["metadata"]} for row in data["results"]]
+    results, history = main._rename_sync(operations, RenameAction.MOVE, "batch-1",
+                                         {"current": 0, "total": 3, "file": ""})
+
+    album = library / "Radiohead" / "In Rainbows"
+    assert all(result["success"] for result in results)
+    assert sorted(path.name for path in album.iterdir()) == [
+        "01 - One.flac", "02 - Two.flac", "03 - Three.flac", "cover.jpg"]
+    assert not (source / "cover.jpg").exists()
+    assert any(entry.destination.endswith("cover.jpg") for entry in history)

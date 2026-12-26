@@ -130,6 +130,7 @@ import asyncio   # noqa: E402
 
 import app.main as main   # noqa: E402
 from app.core.history import RenameHistory   # noqa: E402
+from app.core import decision   # noqa: E402
 
 LOW_SCORE = 0.2
 HIGH_SCORE = 0.95
@@ -168,17 +169,21 @@ def rule(folder, **overrides):
     return _clean({**BASE, "folder": str(folder), **overrides}, check_fs=False)
 
 
-def stub_match(monkeypatch, score=HIGH_SCORE, destination=None):
-    """Replace the whole match step: these tests are about the worker."""
+def stub_match(monkeypatch, score=HIGH_SCORE, destination=None, forced=None, **overrides):
+    """Replace the whole match step: these tests are about the worker.
+    `forced` overrides the decision fields; `overrides` any other field."""
+    forced = forced or {}
     async def matched(req, progress=None, **kwargs):
-        return {
-            "results": [{"original": f["path"], "filename": f["filename"],
-                          "new_path": destination(f) if destination
-                                      else str(Path(f["path"]).parent / "organized" / f["filename"]),
-                          "matched": True, "score": score, "metadata": {}}
-                         for f in req.files],
-            "conflicts": [], "source_errors": {}, "selections": [],
-        }
+        results = [{"original": f["path"], "filename": f["filename"],
+                    "new_path": destination(f) if destination
+                                else str(Path(f["path"]).parent / "organized" / f["filename"]),
+                    "matched": True, "score": score, "metadata": {},
+                    **overrides}
+                   for f in req.files]
+        # Decided the way the real matcher decides, unless a test forces one.
+        for result in results:
+            result.update({**decision.decide(result, REVIEW_FLOOR), **forced})
+        return {"results": results, "conflicts": [], "source_errors": {}, "selections": []}
     monkeypatch.setattr(main, "_match_files_impl", matched)
 
 
@@ -420,3 +425,557 @@ def test_a_file_already_at_its_destination_is_not_renamed_again(watched, monkeyp
     assert media.is_file()
     assert "already organized" in messages()[-1]
     assert not any("organized 1 of" in m for m in messages())
+
+
+# ── CS-002: the worker acts on a decision, not on a score ─────────────────
+
+def test_a_conflict_at_full_score_never_reaches_the_rename_worker(watched, monkeypatch):
+    """A match held for a reason other than its score is held at 1.00 too."""
+    stub_match(monkeypatch, score=1.0,
+               forced={"decision": decision.REVIEW,
+                       "reason_codes": [decision.NEEDS_REVIEW]})
+    media = watched / "Show.S01E01.mkv"
+    media.write_bytes(b"x" * 10)
+
+    settle(rule(watched, min_confidence=0.0))
+
+    assert media.exists()
+    assert "nothing safe to organize" in messages()[-1]
+
+
+def test_a_result_without_a_decision_is_left_in_place(watched, monkeypatch):
+    """An old-shaped answer says nothing about being safe, so it is not."""
+    stub_match(monkeypatch, score=1.0, forced={"decision": None})
+    media = watched / "Show.S01E01.mkv"
+    media.write_bytes(b"x" * 10)
+
+    settle(rule(watched))
+
+    assert media.exists()
+
+
+def test_a_stricter_rule_still_wins_over_a_confirmed_match(watched, monkeypatch):
+    stub_match(monkeypatch, score=0.7)
+    media = watched / "Show.S01E01.mkv"
+    media.write_bytes(b"x" * 10)
+
+    settle(rule(watched, min_confidence=0.9))
+
+    assert media.exists()
+
+
+# ── CS-003: a position the show lacks is left exactly where it is ────────
+
+def test_a_file_whose_episode_does_not_exist_is_left_in_place(watched, monkeypatch):
+    """The real matcher's answer for such a file, handed to the worker: no
+    destination, no stand-in episode, and nothing for a low floor to release."""
+    async def missing(req, progress=None, **kwargs):
+        results = [{"original": f["path"], "filename": f["filename"], "new_path": None,
+                    "matched": False, "score": 0, "metadata": None,
+                    "reason_codes": [decision.EPISODE_MISSING]} for f in req.files]
+        for result in results:
+            result.update(decision.decide(result, REVIEW_FLOOR))
+        return {"results": results, "conflicts": [], "source_errors": {}, "selections": []}
+
+    monkeypatch.setattr(main, "_match_files_impl", missing)
+    media = watched / "Show.S02E99.mkv"
+    media.write_bytes(b"x" * 10)
+
+    settle(rule(watched, min_confidence=0.0))
+
+    assert media.exists()
+    assert "nothing safe to organize" in messages()[-1]
+
+
+# ── CS-004: a date or a range that names no single answer stays put ──────
+
+@pytest.mark.parametrize("code", [decision.DATE_AMBIGUOUS, decision.DATE_UNKNOWN,
+                                  decision.RANGE_INCOMPLETE, decision.RANGE_INVALID])
+def test_a_held_date_or_range_is_left_in_place(watched, monkeypatch, code):
+    async def held(req, progress=None, **kwargs):
+        results = [{"original": f["path"], "filename": f["filename"], "new_path": None,
+                    "matched": False, "score": 0, "metadata": None,
+                    "reason_codes": [code]} for f in req.files]
+        for result in results:
+            result.update(decision.decide(result, REVIEW_FLOOR))
+        return {"results": results, "conflicts": [], "source_errors": {}, "selections": []}
+
+    monkeypatch.setattr(main, "_match_files_impl", held)
+    media = watched / "Show.2024.05.01.mkv"
+    media.write_bytes(b"x" * 10)
+
+    settle(rule(watched, min_confidence=0.0))
+
+    assert media.exists()
+
+
+# ── CS-005: a year conflict is not something a floor can release ──────────
+
+def test_a_year_conflict_above_every_floor_is_left_in_place(watched, monkeypatch):
+    stub_match(monkeypatch, score=0.727,
+               forced={"decision": decision.REVIEW,
+                       "reason_codes": [decision.YEAR_CONFLICT]})
+    media = watched / "Heat.1995.mkv"
+    media.write_bytes(b"x" * 10)
+
+    settle(rule(watched, min_confidence=0.0))
+
+    assert media.exists()
+    assert "nothing safe to organize" in messages()[-1]
+
+
+# ── CS-012: a corrected sidecar is a reason to look again ─────────────────
+
+def test_a_held_file_is_reconsidered_when_its_sidecar_appears_or_changes(watched, monkeypatch):
+    asked = []
+
+    async def weak(req, progress=None, **kwargs):
+        asked.append([f.get("provider_ids") for f in req.files])
+        results = [{"original": f["path"], "filename": f["filename"],
+                    "new_path": str(Path(f["path"]).parent / "organized" / f["filename"]),
+                    "matched": True, "score": LOW_SCORE, "metadata": {}} for f in req.files]
+        for result in results:
+            result.update(decision.decide(result, REVIEW_FLOOR))
+        return {"results": results, "conflicts": [], "source_errors": {}, "selections": []}
+
+    monkeypatch.setattr(main, "_match_files_impl", weak)
+    media = watched / "Heat (1995).mkv"
+    media.write_bytes(b"x" * 10)
+    folder_rule = rule(watched)
+
+    settle(folder_rule)
+    settle(folder_rule)                       # held: not asked about again
+    assert len(asked) == 1 and asked[0] == [None]
+
+    sidecar_file = media.with_suffix(".nfo")
+    sidecar_file.write_text("<movie><uniqueid type='tmdb'>949</uniqueid></movie>", encoding="utf-8")
+    settle(folder_rule)                       # the sidecar appeared
+    assert len(asked) == 2 and asked[1] == [{"tmdb": 949}]
+
+    sidecar_file.write_text("<movie><uniqueid type='tmdb'>1000</uniqueid></movie>", encoding="utf-8")
+    settle(folder_rule)                       # ...and was corrected
+    assert len(asked) == 3 and asked[2] == [{"tmdb": 1000}]
+
+    settle(folder_rule)                       # unchanged: left alone again
+    assert len(asked) == 3
+
+
+# ── CS-018: a quiet folder costs a walk, not a detection ─────────────────
+#
+# Every poll used to detect every file — parse its name and folders, open
+# audio for tags, read sidecars — and only then ask whether the file was
+# ready or already decided. Now the poll surveys names and versions, and
+# detects the files it is about to act on.
+
+import errno   # noqa: E402
+import os      # noqa: E402
+
+
+def spy(monkeypatch, name):
+    """Record every call to main.<name>, and still make it."""
+    calls, real = [], getattr(main, name)
+
+    def recorded(*args, **kwargs):
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(main, name, recorded)
+    return calls
+
+
+def counted_match(monkeypatch, **kwargs):
+    """stub_match, returning the list of batches (as filename lists) it was asked for."""
+    stub_match(monkeypatch, **kwargs)
+    batches, stubbed = [], main._match_files_impl
+
+    async def recorded(req, progress=None, **more):
+        batches.append([f["filename"] for f in req.files])
+        return await stubbed(req, progress=progress, **more)
+
+    monkeypatch.setattr(main, "_match_files_impl", recorded)
+    return batches
+
+
+def video(folder, name="Show.S01E01.mkv", content=b"x" * 10):
+    path = folder / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    return path
+
+
+def state_of(folder):
+    return main._watch_state[str(folder)]
+
+
+def test_nothing_is_detected_while_files_settle(watched, monkeypatch):
+    detections = spy(monkeypatch, "_file_entry")
+    stub_match(monkeypatch, score=LOW_SCORE)
+    for number in range(1, 4):
+        video(watched, f"Show.S01E0{number}.mkv")
+
+    poll(rule(watched), main._watch_settle_polls())
+    assert detections == []
+
+    poll(rule(watched))
+    assert len(detections) == 3
+
+
+def test_a_decided_file_that_has_not_changed_is_never_detected_again(watched, monkeypatch):
+    stub_match(monkeypatch, score=LOW_SCORE)
+    video(watched)
+    settle(rule(watched))
+    detections = spy(monkeypatch, "_file_entry")
+    batches = counted_match(monkeypatch, score=LOW_SCORE)
+
+    poll(rule(watched), 10)
+
+    assert detections == [] and batches == []
+
+
+def test_only_the_changed_file_is_looked_at_again(watched, monkeypatch):
+    stub_match(monkeypatch, score=LOW_SCORE)
+    for number in range(1, 4):
+        video(watched, f"Show.S01E0{number}.mkv")
+    settle(rule(watched))
+    batches = counted_match(monkeypatch, score=LOW_SCORE)
+
+    video(watched, "Show.S01E02.mkv", b"a longer file than before")
+    settle(rule(watched))
+
+    assert batches == [["Show.S01E02.mkv"]]
+
+
+def test_a_replacement_of_the_same_size_is_a_new_file(watched, monkeypatch):
+    stub_match(monkeypatch, score=LOW_SCORE)
+    media = video(watched)
+    settle(rule(watched))
+    batches = counted_match(monkeypatch, score=LOW_SCORE)
+
+    replacement = watched.parent / "incoming.mkv"
+    replacement.write_bytes(b"y" * 10)                     # same size, another file
+    os.replace(replacement, media)
+    settle(rule(watched))
+
+    assert batches == [["Show.S01E01.mkv"]]
+
+
+def test_a_deleted_file_is_forgotten(watched, monkeypatch):
+    stub_match(monkeypatch, score=LOW_SCORE)
+    kept, gone = video(watched, "Show.S01E01.mkv"), video(watched, "Show.S01E02.mkv")
+    settle(rule(watched))
+    state = state_of(watched)
+    assert str(gone) in state["done"]
+
+    gone.unlink()
+    poll(rule(watched))
+
+    for part in ("seen", "done", "retry", "nfo"):
+        assert str(gone) not in state[part]
+    assert str(kept) in state["done"]
+
+
+def test_a_folder_that_is_gone_keeps_what_was_decided(watched, monkeypatch):
+    stub_match(monkeypatch, score=LOW_SCORE)
+    media = video(watched)
+    settle(rule(watched))
+    parked = watched.parent / "unmounted"
+    watched.rename(parked)
+
+    poll(rule(watched))
+
+    assert messages()[-1] == "watch folder is missing — skipped"
+    assert str(media) in state_of(watched)["done"]
+
+    parked.rename(watched)
+    batches = counted_match(monkeypatch, score=LOW_SCORE)
+    poll(rule(watched), 5)
+    assert batches == []                                   # still decided: not looked up again
+
+
+def test_an_empty_mountpoint_is_not_read_as_everything_deleted(watched, monkeypatch):
+    """The volume went away and left its empty mountpoint: same path, another
+    filesystem, no files."""
+    stub_match(monkeypatch, score=LOW_SCORE)
+    media = video(watched)
+    settle(rule(watched))
+    state = state_of(watched)
+    state["device"] += 1                                   # as if it had been another volume
+    media.unlink()
+
+    poll(rule(watched))
+
+    assert "different volume" in messages()[-1]
+    assert str(media) in state["done"]
+
+
+def test_a_folder_emptied_on_the_same_volume_is_simply_empty(watched, monkeypatch):
+    stub_match(monkeypatch, score=LOW_SCORE)
+    media = video(watched)
+    settle(rule(watched))
+    media.unlink()
+
+    poll(rule(watched))
+
+    assert state_of(watched)["done"] == {}
+
+
+def test_storage_failing_during_the_walk_abandons_the_poll_not_the_state(watched, monkeypatch):
+    stub_match(monkeypatch, score=LOW_SCORE)
+    media = video(watched)
+    video(watched / "Season 2", "Show.S02E01.mkv")
+    settle(rule(watched))
+    real_walk = os.walk
+
+    def failing(top, onerror=None, **kwargs):
+        for step in real_walk(top, onerror=onerror, **kwargs):
+            yield step
+            onerror(OSError(errno.EIO, "Input/output error", str(watched / "Season 2")))
+
+    monkeypatch.setattr(main.os, "walk", failing)
+    poll(rule(watched))
+
+    assert "could not be read" in messages()[-1]
+    assert str(media) in state_of(watched)["done"]
+
+
+def test_a_subfolder_that_may_not_be_read_does_not_cost_the_rest(watched, monkeypatch):
+    stub_match(monkeypatch)
+    media = video(watched)
+    real_walk = os.walk
+
+    def one_closed_folder(top, onerror=None, **kwargs):
+        onerror(PermissionError(errno.EACCES, "Permission denied", str(watched / "private")))
+        yield from real_walk(top, onerror=onerror, **kwargs)
+
+    monkeypatch.setattr(main.os, "walk", one_closed_folder)
+    settle(rule(watched))
+
+    assert not media.exists()                              # organized as usual
+
+
+def test_a_provider_that_did_not_answer_is_asked_again_later(watched, monkeypatch):
+    """A lookup that failed has not said "no match". It used to be settled
+    as one, and the file ignored until it changed or the app restarted."""
+    unanswered = {"matched": False, "new_path": None, "score": 0,
+                  "reason": "tmdb error: TMDB did not answer in time"}
+    batches = counted_match(monkeypatch, forced={
+        "decision": decision.UNMATCHED, "reason_codes": [decision.PROVIDER_FAILED]},
+        **unanswered)
+    media = video(watched)
+
+    settle(rule(watched))
+    state = state_of(watched)
+
+    assert len(batches) == 1
+    assert str(media) not in state["done"]
+    assert state["retry"][str(media)]["attempts"] == 1
+    assert messages()[-1] == "1 file(s) could not be looked up — will retry"
+
+    poll(rule(watched), 3)
+    assert len(batches) == 2                               # asked again after the first wait
+
+    organized = watched.parent / "organized"               # the provider is back
+    counted = counted_match(
+        monkeypatch, destination=lambda f: str(organized / f["filename"]))
+    poll(rule(watched), 10)
+    assert len(counted) == 1 and (organized / media.name).is_file()
+
+
+def test_lookups_that_keep_failing_back_off_and_then_stop(watched, monkeypatch):
+    batches = counted_match(monkeypatch, forced={
+        "decision": decision.UNMATCHED, "reason_codes": [decision.SEASON_UNAVAILABLE]},
+        matched=False, new_path=None, score=0, reason="season 3 could not be loaded")
+    media = video(watched)
+
+    poll(rule(watched), 200)
+    state = state_of(watched)
+
+    assert len(batches) == main.WATCH_RETRY_LIMIT + 1
+    assert str(media) in state["done"] and str(media) not in state["retry"]
+    assert any("gave up on Show.S01E01.mkv" in message for message in messages())
+
+
+def test_a_settled_no_match_is_not_retried(watched, monkeypatch):
+    batches = counted_match(monkeypatch, forced={
+        "decision": decision.UNMATCHED, "reason_codes": [decision.NO_CANDIDATE]},
+        matched=False, new_path=None, score=0, reason="No results for 'Show'")
+    media = video(watched)
+
+    poll(rule(watched), 50)
+
+    assert len(batches) == 1
+    assert str(media) in state_of(watched)["done"]
+
+
+def test_a_file_that_changes_during_the_lookup_is_not_acted_on_or_marked_done(watched, monkeypatch):
+    """The match took a while and the download was still being written. What
+    was looked up is not what is there now."""
+    media = video(watched)
+    stub_match(monkeypatch)
+    stubbed = main._match_files_impl
+
+    async def slow_lookup(req, progress=None, **more):
+        media.write_bytes(b"the rest of the download arrived")
+        return await stubbed(req, progress=progress, **more)
+
+    monkeypatch.setattr(main, "_match_files_impl", slow_lookup)
+    settle(rule(watched))
+    state = state_of(watched)
+
+    assert media.exists()
+    assert str(media) not in state["done"] and str(media) not in state["retry"]
+    assert "changed while being looked up" in messages()[-1]
+
+    stub_match(monkeypatch)                                # the file is complete now
+    settle(rule(watched))
+    assert not media.exists()
+
+
+def test_a_new_remembered_choice_has_held_files_looked_at_again(watched, monkeypatch):
+    stub_match(monkeypatch, score=LOW_SCORE)
+    video(watched)
+    settle(rule(watched))
+    batches = counted_match(monkeypatch, score=LOW_SCORE)
+    poll(rule(watched), 5)
+    assert batches == []
+
+    main.save_alias("Show", "series", None, {
+        "media": "series", "datasource": "tmdb", "id": 1, "name": "Show", "year": None})
+    remembered_as = next(iter(main.load_aliases()))
+    asyncio.run(main.delete_alias(remembered_as))          # the choices changed
+    settle(rule(watched))
+
+    assert batches == [["Show.S01E01.mkv"]]
+
+
+def test_a_sidecar_added_later_has_the_file_looked_at_once_more(watched, monkeypatch):
+    """CS-012: an .nfo that names the film is new information about a held
+    file. It is found by a stat, and costs one detection, not one per poll."""
+    stub_match(monkeypatch, score=LOW_SCORE)
+    media = video(watched, "Heat.1995.mkv")
+    settle(rule(watched))
+    batches = counted_match(monkeypatch, score=LOW_SCORE)
+    detections = spy(monkeypatch, "_file_entry")
+
+    media.with_suffix(".nfo").write_text(
+        "<movie><uniqueid type='tmdb'>949</uniqueid></movie>", encoding="utf-8")
+    poll(rule(watched), 12)
+
+    assert batches == [["Heat.1995.mkv"]]
+    assert len(detections) == 1
+
+
+def test_a_type_the_rule_ignores_is_detected_once_and_left_alone(watched, monkeypatch):
+    batches = counted_match(monkeypatch)
+    film = video(watched, "Heat.1995.mkv")
+    detections = spy(monkeypatch, "_file_entry")
+
+    poll(rule(watched, media_types=["music"]), 10)
+
+    assert batches == [] and film.exists()
+    assert len(detections) == 1
+
+
+def test_the_live_scan_still_detects_everything_it_is_asked_for(watched, monkeypatch):
+    """The watch loop's shortcut is the watch loop's: a scan the user runs
+    reads every file, every time."""
+    stub_match(monkeypatch, score=LOW_SCORE)
+    video(watched)
+    settle(rule(watched))
+    detections = spy(monkeypatch, "_file_entry")
+
+    for _ in range(2):
+        found = main._scan_dir_sync(str(watched), True, {"seen": 0, "media": 0})
+        assert found["count"] == 1
+
+    assert len(detections) == 2
+
+
+# ── CS-021: a watch rule remembers what it organized ─────────────────────
+
+KNOWN = {"show": "Show", "show_id": "42", "datasource": "tmdb", "season": 1, "episode": 1,
+         "title": "Pilot"}
+
+
+@pytest.fixture
+def remembering(monkeypatch):
+    from app.core import match_store
+    monkeypatch.setenv(match_store.ENABLE_KEY, "1")
+    return match_store
+
+
+def test_a_file_a_watch_rule_organized_is_remembered_where_it_went(watched, monkeypatch,
+                                                                   remembering):
+    library = watched.parent / "library"
+    stub_match(monkeypatch, metadata=KNOWN,
+               destination=lambda f: str(library / "Show - S01E01 - Pilot.mkv"))
+    video(watched)
+
+    settle(rule(watched))
+
+    assert list(remembering.load()) == [str(library / "Show - S01E01 - Pilot.mkv")]
+
+
+def test_a_move_that_failed_teaches_the_store_nothing(watched, monkeypatch, remembering):
+    blocker = watched.parent / "blocker"
+    blocker.write_bytes(b"not a directory")
+    stub_match(monkeypatch, metadata=KNOWN,
+               destination=lambda f: str(blocker / "x" / f["filename"]))
+    video(watched)
+
+    settle(rule(watched))
+
+    assert remembering.load() == {}
+
+
+def test_a_held_file_is_not_remembered(watched, monkeypatch, remembering):
+    stub_match(monkeypatch, score=LOW_SCORE, metadata=KNOWN)
+    video(watched)
+
+    settle(rule(watched))
+
+    assert remembering.load() == {}
+
+
+def test_after_a_restart_a_copied_file_is_recognised_without_asking_a_provider(
+        watched, monkeypatch, remembering):
+    """A copy leaves the source in the watched folder. The rule's own memory
+    of having done it is gone after a restart; the store's is not."""
+    from app.core.cache import provider_cache
+    real_match = main._match_files_impl
+    library = watched.parent / "library"
+    library.mkdir()
+    stub_match(monkeypatch, metadata=KNOWN,
+               destination=lambda f: str(library / "Show - S01E01 - Pilot.mkv"))
+    media = video(watched, "Show.S01E01.mkv")
+    settle(rule(watched, action="copy", output_dir=str(library)))
+    assert str(media) in remembering.load()
+
+    # Restart: no watch state, nothing cached, and a provider that is down.
+    main._watch_state.clear()
+    provider_cache.clear()
+    asked = []
+
+    class Down:
+        enabled = True
+
+        def __getattr__(self, name):
+            async def refuse(*args, **kwargs):
+                asked.append(name)
+                raise ConnectionError("offline")
+            return refuse
+
+    for provider in ("tmdb", "omdb", "tvmaze"):
+        monkeypatch.setattr(main, provider, Down())
+    matched = []
+
+    async def recorded(req, progress=None, **more):
+        data = await real_match(req, progress=progress, **more)
+        matched.extend(data["results"])
+        return data
+
+    monkeypatch.setattr(main, "_match_files_impl", recorded)
+    settle(rule(watched, action="copy", output_dir=str(library), template="{n} - {s00e00} - {t}"))
+
+    assert asked == []
+    assert [bool(row.get("reused")) for row in matched] == [True]

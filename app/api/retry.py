@@ -17,12 +17,15 @@ aggressive automated retries.
 """
 
 import asyncio
+import functools
+import weakref
+from contextvars import ContextVar
 from typing import Optional
 
 import httpx
 
 DEFAULT_BACKOFF = 2.0   # seconds, for timeouts and 429s without Retry-After
-MAX_RETRY_AFTER = 5.0   # honor Retry-After only up to this cap
+MAX_RETRY_AFTER = 5.0   # the longest Retry-After one lookup will wait out
 
 
 def _retry_delay(exc: Exception) -> Optional[float]:
@@ -32,9 +35,14 @@ def _retry_delay(exc: Exception) -> Optional[float]:
     if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None \
             and exc.response.status_code == 429:
         try:
-            return max(0.0, min(float(exc.response.headers.get("Retry-After")), MAX_RETRY_AFTER))
+            asked = float(exc.response.headers.get("Retry-After"))
         except (TypeError, ValueError):
             return DEFAULT_BACKOFF
+        # A wait longer than this lookup can afford is not shortened and
+        # tried anyway — asking again before the provider said to only earns
+        # the same refusal. The failure stands, and whoever else can answer
+        # carries on without this provider.
+        return max(0.0, asked) if asked <= MAX_RETRY_AFTER else None
     return None
 
 
@@ -116,3 +124,61 @@ def classify(exc: Exception) -> str:
 def is_fatal(exc: Exception) -> bool:
     """True when retrying or rephrasing this request cannot help."""
     return classify(exc) in FATAL_CLASSES
+
+
+# ── How many requests one provider is sent at once ───────────────────────
+# Shared by everything on the event loop — every group of a match, a watch
+# rule and the window matching at the same time — so running title groups
+# side by side cannot multiply into a burst the provider answers with 429s.
+# Conservative on purpose; the benchmark runner is how to tune them.
+
+PROVIDER_CONCURRENCY = {"tmdb": 6, "omdb": 4, "tvmaze": 4, "musicbrainz": 1}
+DEFAULT_PROVIDER_CONCURRENCY = 4
+
+# Per event loop: a semaphore belongs to the loop that first waits on it.
+_slots: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def _slot(provider: str) -> asyncio.Semaphore:
+    per_loop = _slots.setdefault(asyncio.get_running_loop(), {})
+    if provider not in per_loop:
+        per_loop[provider] = asyncio.Semaphore(
+            PROVIDER_CONCURRENCY.get(provider, DEFAULT_PROVIDER_CONCURRENCY))
+    return per_loop[provider]
+
+
+async def within_limit(provider: str, coro_factory):
+    """Await ``coro_factory()`` once `provider` has a free slot."""
+    async with _slot(provider):
+        return await coro_factory()
+
+
+# ── A refused key ends that provider's part in the job ───────────────────
+# A 401 is the same answer for every title in the batch. One group finding
+# it out is enough: the others are told what it was told, without asking.
+
+_refusals: ContextVar[Optional[dict]] = ContextVar("cinesort_refused_providers", default=None)
+
+
+def one_job(function):
+    """Run `function` as one job: a provider that refuses the key during it
+    is not asked again until it returns."""
+    @functools.wraps(function)
+    async def scoped(*args, **kwargs):
+        token = _refusals.set({})
+        try:
+            return await function(*args, **kwargs)
+        finally:
+            _refusals.reset(token)
+    return scoped
+
+
+def refusal(provider: str) -> Optional[Exception]:
+    """The credential failure `provider` already gave this job, if any."""
+    return (_refusals.get() or {}).get(provider)
+
+
+def note_failure(provider: str, exc: Exception) -> None:
+    refused = _refusals.get()
+    if refused is not None and classify(exc) == AUTH:
+        refused.setdefault(provider, exc)

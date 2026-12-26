@@ -474,3 +474,17 @@ def test_the_live_preview_says_when_a_template_names_nothing():
     fine = client.post("/api/preview-template",
                        json={"template": "{n} ({y})", "sample": {}}).json()
     assert fine["empty"] is False
+
+
+# ── CS-004: a range is only written when it runs forwards ────────────────
+
+@pytest.mark.parametrize("episode, episode_end, expected", [
+    (2, 4, "S01E02-E04"),
+    (2, 2, "S01E02"),
+    (2, None, "S01E02"),
+    (5, 3, "S01E05"),          # was "S01E05-E03", which names nothing
+])
+def test_a_range_is_rendered_only_when_it_runs_forwards(episode, episode_end, expected):
+    from app.core.formatter import format_sxe
+
+    assert format_sxe(1, episode, episode_end) == expected

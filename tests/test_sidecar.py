@@ -383,3 +383,252 @@ def test_a_failed_poster_download_leaves_nothing_behind(tmp_path):
     with pytest.raises(httpx.HTTPStatusError):
         asyncio.run(go())
     assert list(tmp_path.iterdir()) == []
+
+
+# ── CS-012: reading the ids back ──────────────────────────────────────────
+#
+# The writers leave a film's ids in <stem>.nfo and a show's in tvshow.nfo, and
+# nothing read them: a library CineSort had already organised was searched by
+# title all over again.
+
+import os                                               # noqa: E402
+
+import app.main as main                                 # noqa: E402
+from app.core import sidecar                            # noqa: E402
+from app.core.sidecar import (                          # noqa: E402
+    MAX_NFO_BYTES, nfo_for, read_nfo_ids, write_episode_nfo, write_movie_nfo,
+    write_tvshow_nfo,
+)
+
+FILM_META = {"title": "Heat", "year": 1995, "tmdbid": 949, "imdbid": "tt0113277"}
+SHOW_META = {"show": "Severance", "show_year": 2022, "tmdbid": 95396, "imdbid": "tt11280740",
+             "season": 1, "episode": 1, "title": "Good News About Hell"}
+
+
+def touch(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"")
+    return path
+
+
+def nfo(path: Path, body: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+def scan(root: Path) -> dict:
+    files = main._scan_dir_sync(str(root), True, {"seen": 0, "media": 0})["files"]
+    return {Path(f["path"]).name: f for f in files}
+
+
+def test_what_the_film_writer_wrote_is_read_back(tmp_path):
+    video = touch(tmp_path / "Heat (1995)" / "Heat (1995).mkv")
+    write_movie_nfo(video, FILM_META)
+
+    assert read_nfo_ids(video.with_suffix(".nfo"), "movie") == {"tmdb": 949, "imdb": "tt0113277"}
+    assert scan(tmp_path)["Heat (1995).mkv"]["provider_ids"] == {"tmdb": 949, "imdb": "tt0113277"}
+    assert scan(tmp_path)["Heat (1995).mkv"]["provider_id_source"] == "nfo"
+
+
+def test_what_the_show_writer_wrote_identifies_every_episode_under_it(tmp_path):
+    show = tmp_path / "Severance (2022)"
+    episodes = [touch(show / "Season 01" / f"Severance - S01E0{n}.mkv") for n in (1, 2, 3)]
+    write_tvshow_nfo(show, SHOW_META)
+    write_episode_nfo(episodes[0], SHOW_META)        # carries no id, by design
+
+    entries = scan(tmp_path)
+
+    assert {entry["provider_ids"]["tmdb"] for entry in entries.values()} == {95396}
+    assert read_nfo_ids(episodes[0].with_suffix(".nfo"), "movie") == {}
+
+
+def test_one_show_nfo_is_read_once_for_all_its_episodes(tmp_path, monkeypatch):
+    show = tmp_path / "Severance (2022)"
+    for n in range(1, 10):
+        touch(show / "Season 01" / f"Severance - S01E0{n}.mkv")
+    write_tvshow_nfo(show, SHOW_META)
+    reads = []
+    real = sidecar.read_nfo_ids
+    monkeypatch.setattr(sidecar, "read_nfo_ids",
+                        lambda path, tag: reads.append(path.name) or real(path, tag))
+
+    entries = scan(tmp_path)
+
+    assert reads == ["tvshow.nfo"]
+    assert len(entries) == 9 and all(e["provider_ids"] for e in entries.values())
+
+
+def test_a_scan_writes_nothing(tmp_path):
+    video = touch(tmp_path / "Heat (1995)" / "Heat (1995).mkv")
+    write_movie_nfo(video, FILM_META)
+    touch(tmp_path / "Other" / "Other.2001.mkv")
+
+    def listing():
+        return sorted((str(p), p.stat().st_mtime_ns, p.stat().st_size)
+                      for p in tmp_path.rglob("*"))
+
+    before = listing()
+    scan(tmp_path)
+
+    assert listing() == before
+
+
+def test_films_sharing_a_folder_are_each_identified_by_their_own_sidecar(tmp_path):
+    first = touch(tmp_path / "Collection" / "Heat (1995).mkv")
+    touch(tmp_path / "Collection" / "Ronin (1998).mkv")
+    write_movie_nfo(first, FILM_META)
+
+    entries = scan(tmp_path)
+
+    assert entries["Heat (1995).mkv"]["provider_ids"]["tmdb"] == 949
+    assert entries["Ronin (1998).mkv"]["provider_ids"] is None
+
+
+def test_a_folder_level_movie_nfo_does_not_speak_for_the_films_in_it(tmp_path):
+    touch(tmp_path / "Collection" / "Heat (1995).mkv")
+    touch(tmp_path / "Collection" / "Ronin (1998).mkv")
+    nfo(tmp_path / "Collection" / "movie.nfo",
+        "<movie><uniqueid type='tmdb'>949</uniqueid></movie>")
+
+    assert all(entry["provider_ids"] is None for entry in scan(tmp_path).values())
+
+
+def test_a_show_nfo_in_a_folder_that_is_not_the_shows_own_is_not_used(tmp_path):
+    """The writer's rule: the folder has to BE the title."""
+    touch(tmp_path / "TV Dump" / "Severance - S01E01.mkv")
+    nfo(tmp_path / "TV Dump" / "tvshow.nfo",
+        "<tvshow><uniqueid type='tmdb'>95396</uniqueid></tvshow>")
+
+    assert scan(tmp_path)["Severance - S01E01.mkv"]["provider_ids"] is None
+
+
+def test_the_sidecar_named_for_a_film_is_the_only_one_consulted(tmp_path):
+    video = tmp_path / "Heat (1995)" / "Heat (1995).mkv"
+
+    assert nfo_for(video, None) == (video.with_suffix(".nfo"), "movie")
+    assert nfo_for(tmp_path / "Severance (2022)" / "Season 01" / "S01E01.mkv", "Severance") == (
+        tmp_path / "Severance (2022)" / "tvshow.nfo", "tvshow")
+    assert nfo_for(tmp_path / "TV Dump" / "S01E01.mkv", "Severance") == (None, None)
+
+
+@pytest.mark.parametrize("body", [
+    "",                                                                  # empty
+    "<movie><uniqueid type='tmdb'>949</uniqueid>",                       # not closed
+    "not xml at all",
+    "<movie><title>Heat</title></movie>",                                # no ids
+    "<movie><uniqueid>949</uniqueid></movie>",                           # untyped
+    "<movie><uniqueid type='tvdb'>949</uniqueid></movie>",               # a kind not handled
+    "<movie><uniqueid type='tmdb'>nine</uniqueid></movie>",              # not an id
+    "<movie><uniqueid type='imdb'>0113277</uniqueid></movie>",
+    "<tvshow><uniqueid type='tmdb'>949</uniqueid></tvshow>",             # the wrong kind of file
+    "<movie><actor><uniqueid type='tmdb'>949</uniqueid></actor></movie>",  # not the film's own
+    "<!DOCTYPE movie [<!ENTITY x 'y'>]><movie><uniqueid type='tmdb'>949</uniqueid></movie>",
+    "<!DOCTYPE movie SYSTEM 'http://example.invalid/x.dtd'>"
+    "<movie><uniqueid type='tmdb'>949</uniqueid></movie>",
+])
+def test_anything_but_a_well_formed_sidecar_with_typed_ids_is_missing_evidence(tmp_path, body):
+    path = nfo(tmp_path / "Heat (1995).nfo", body)
+
+    assert read_nfo_ids(path, "movie") == {}
+
+
+def test_an_oversized_sidecar_is_not_read(tmp_path):
+    padding = "<plot>" + "x" * MAX_NFO_BYTES + "</plot>"
+    path = nfo(tmp_path / "Heat (1995).nfo",
+               f"<movie>{padding}<uniqueid type='tmdb'>949</uniqueid></movie>")
+
+    assert read_nfo_ids(path, "movie") == {}
+
+
+def test_a_link_or_a_directory_is_not_read(tmp_path):
+    real = nfo(tmp_path / "elsewhere.nfo", "<movie><uniqueid type='tmdb'>949</uniqueid></movie>")
+    link = tmp_path / "Heat (1995).nfo"
+    os.symlink(real, link)
+    (tmp_path / "Ronin (1998).nfo").mkdir()
+
+    assert read_nfo_ids(link, "movie") == {}
+    assert read_nfo_ids(tmp_path / "Ronin (1998).nfo", "movie") == {}
+    assert read_nfo_ids(tmp_path / "absent.nfo", "movie") == {}
+
+
+def test_an_id_in_the_name_comes_first_and_a_disagreeing_sidecar_is_a_conflict(tmp_path):
+    video = touch(tmp_path / "Heat (1995) [imdbid-tt0113277].mkv")
+    nfo(video.with_suffix(".nfo"), "<movie><uniqueid type='imdb'>tt0091183</uniqueid></movie>")
+
+    entry = scan(tmp_path)[video.name]
+
+    assert (entry["provider_ids"], entry["provider_id_source"]) == ({"imdb": "tt0113277"}, "filename")
+    assert entry["provider_id_conflict"] == {"imdb": "tt0091183"}
+    assert entry["provider_id_conflict_source"] == "nfo"
+
+
+def test_a_sidecar_that_agrees_with_the_name_is_no_conflict(tmp_path):
+    video = touch(tmp_path / "Heat (1995) [imdbid-tt0113277].mkv")
+    write_movie_nfo(video, FILM_META)
+
+    assert scan(tmp_path)[video.name]["provider_id_conflict"] is None
+
+
+def test_a_path_only_request_is_completed_from_its_sidecar_too(tmp_path):
+    video = touch(tmp_path / "Heat (1995)" / "Heat (1995).mkv")
+    write_movie_nfo(video, FILM_META)
+
+    completed = main._complete_file_entries([{"path": str(video)}])[0]
+
+    assert completed["provider_ids"]["tmdb"] == 949
+
+
+def test_subtitles_and_audio_are_never_given_a_sidecars_ids(tmp_path):
+    video = touch(tmp_path / "Heat (1995)" / "Heat (1995).mkv")
+    touch(video.with_suffix(".srt"))
+    write_movie_nfo(video, FILM_META)
+
+    assert scan(tmp_path)["Heat (1995).srt"]["provider_ids"] is None
+
+
+class OnlyById:
+    """A provider that knows film 949 and counts any attempt to search."""
+
+    enabled = True
+    searches = 0
+
+    async def search_movie(self, query, year=None):
+        type(self).searches += 1
+        return []
+
+    async def get_movie_details(self, movie_id):
+        return {"id": movie_id, "title": "Heat", "release_date": "1995-12-15",
+                "imdb_id": "tt0113277", "belongs_to_collection": None}
+
+
+def match_scanned(tmp_path, monkeypatch, entry):
+    from app.core.cache import provider_cache
+    monkeypatch.setenv("CINESORT_DATA_DIR", str(tmp_path / "data"))
+    OnlyById.searches = 0
+    monkeypatch.setattr(main, "tmdb", OnlyById())
+    monkeypatch.setattr(main.omdb, "enabled", False, raising=False)
+    provider_cache.clear()
+    request = main.MatchRequest(files=[entry], datasource="tmdb")
+    return asyncio.run(main._match_files_impl(request, progress={}))["results"][0]
+
+
+def test_a_sidecars_id_identifies_the_film_without_a_title_search(tmp_path, monkeypatch):
+    video = touch(tmp_path / "Heat (1995)" / "Heat (1995).mkv")
+    write_movie_nfo(video, FILM_META)
+
+    result = match_scanned(tmp_path, monkeypatch, scan(tmp_path)[video.name])
+
+    assert OnlyById.searches == 0
+    assert result["metadata"]["tmdbid"] == 949
+    assert result["pinned"] is False and result["decision"] == "confirmed"
+
+
+def test_a_sidecar_that_contradicts_the_name_holds_the_match_and_says_which(tmp_path, monkeypatch):
+    video = touch(tmp_path / "Heat (1995) [tmdbid-949].mkv")
+    nfo(video.with_suffix(".nfo"), "<movie><uniqueid type='tmdb'>1000</uniqueid></movie>")
+
+    result = match_scanned(tmp_path, monkeypatch, scan(tmp_path)[video.name])
+
+    assert result["reason_codes"] == ["id_conflict"]
+    assert "its .nfo file carries a different id" in result["reason"]

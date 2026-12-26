@@ -74,14 +74,14 @@ def season_episode_match(
     meta_season: int,
     meta_episode: int,
 ) -> float:
-    """Season/episode agreement: 1.0 for an exact pair, 0.5 when only one of
-    the two matches, and -1.0 for a mismatch — a wrong episode number is
-    evidence AGAINST a match, not merely an absence of evidence."""
+    """Season/episode agreement: 1.0 for an exact pair and -1.0 for anything
+    else — a wrong position is evidence AGAINST a match, not merely an
+    absence of evidence. That includes the right episode number in the wrong
+    season: every season has an episode 7, so the number agreeing says
+    nothing, and crediting it is what made S02E07 look like S01E07."""
     if file_season is not None and file_episode is not None:
         if file_season == meta_season and file_episode == meta_episode:
             return 1.0
-        if file_episode == meta_episode:
-            return 0.5
         return -1.0
     if file_episode is not None:
         if file_episode == meta_episode:
@@ -97,6 +97,32 @@ def absolute_episode_match(file_absolute: Optional[int], meta_absolute: int) -> 
             return 0.8  # capped: a partial agreement is not an exact one
         return -0.5
     return 0.0
+
+
+# Release years a year apart are the same release: a festival premiere, a
+# regional date, a provider that lists the other one.
+YEAR_TOLERANCE = 1
+
+
+def _as_year(value) -> Optional[int]:
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def years_conflict(file_year, meta_year) -> bool:
+    """Do two KNOWN years name different releases?
+
+    A year that is missing or unreadable is missing evidence, never a
+    conflict. This is the fact behind `year_match`'s penalty, kept as a fact:
+    a weighted penalty can be outvoted by a perfect title — which is how a
+    1995 file was renamed to the 1986 film of the same name.
+    """
+    file_year, meta_year = _as_year(file_year), _as_year(meta_year)
+    if file_year is None or meta_year is None:
+        return False
+    return abs(file_year - meta_year) > YEAR_TOLERANCE
 
 
 def year_match(file_year: Optional[int], meta_year: Optional[int]) -> float:

@@ -66,9 +66,12 @@ def alias_key(clean_name: str) -> str:
 CONTEXT_KEY_PREFIX = "v2"
 CONTEXT_KEY_SEPARATOR = ":"
 NO_YEAR = "-"
+# Sets a provider id apart from the title it follows ("…:heat#imdb:tt0113277").
+RECORD_SEPARATOR = "#"
 
 
-def context_key(clean_name: str, media_type: str, year: Optional[int]) -> str:
+def context_key(clean_name: str, media_type: str, year: Optional[int],
+                record: Optional[str] = None) -> str:
     """The key a pick is remembered under: title, the media type DETECTED for
     the files the user answered for, and their year.
 
@@ -77,13 +80,19 @@ def context_key(clean_name: str, media_type: str, year: Optional[int]) -> str:
     films were detected as series, and fixed by picking a movie, keeps being
     fixed — while a genuinely different series with the same name does not
     inherit the film. Empty when there is no title to key on.
+
+    `record` is the provider id the files themselves name ("imdb:tt0113277"),
+    when they name one. Such files are a group of their own, so a pick made
+    for them is remembered for them: it must not be applied to files of the
+    same title that name another record, or none.
     """
     title = alias_key(clean_name)
     if not title:
         return ""
     year_part = str(year) if isinstance(year, int) else NO_YEAR
-    return CONTEXT_KEY_SEPARATOR.join(
+    key = CONTEXT_KEY_SEPARATOR.join(
         (CONTEXT_KEY_PREFIX, str(media_type or "unknown"), year_part, title))
+    return f"{key}{RECORD_SEPARATOR}{record}" if record else key
 
 
 def is_context_key(key: str) -> bool:
@@ -181,12 +190,12 @@ def _write_lock():
 
 
 def save_alias(clean_name: str, media_type: str, year: Optional[int],
-               entry: dict) -> Optional[dict]:
+               entry: dict, record: Optional[str] = None) -> Optional[dict]:
     """Remember a pick for files with this title, detected type and year.
     Returns the stored entry, or None when the name or the entry is unusable
     (callers ignore the failure: not remembering a pick is a missed
     convenience, never an error)."""
-    key = context_key(clean_name, media_type, year)
+    key = context_key(clean_name, media_type, year, record)
     cleaned = _clean(entry)
     if not key or not cleaned:
         return None

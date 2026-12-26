@@ -621,3 +621,289 @@ def test_a_name_with_real_title_text_is_stripped_as_before(filename, expected):
     """The guard above must fire only when nothing survives: a title that
     merely CONTAINS a noise word keeps losing it."""
     assert clean_name(filename) == expected
+
+
+# ── CS-010: evidence the cleaning used to throw away ─────────────────────
+#
+# The search name is the SHOW's or the FILM's. Everything else a name says —
+# the episode's own title, a title that is one letter or all digits, the
+# folder that names a file called "movie.mkv", where a year was read — was
+# discarded on the way to it.
+
+from app.core.detector import extract_episode_title   # noqa: E402
+
+LIBRARY = Path("/library")
+
+
+def detected(relative: str):
+    return detect(LIBRARY / relative)
+
+
+@pytest.mark.parametrize("filename, title", [
+    ("The.Office.US.S01E02.Diversity.Day.720p.HDTV.x264-LOL.mkv", "Diversity Day"),
+    ("Show.S01E05.24.Hours.mkv", "24 Hours"),                           # a meaningful number
+    ("Show.S02E03.La.Niña.Perdida.1080p.WEB-DL.mkv", "La Niña Perdida"),  # not English
+    ("Show - S01E02 - Mr. Robot's Day.mkv", "Mr. Robot's Day"),          # real punctuation
+    ("Show.S01E01-E02.Part.One.mkv", "Part One"),                       # after the WHOLE marker
+    ("Show.S01E01E02.Two.Parter.720p.mkv", "Two Parter"),
+    ("Show.2024.05.01.Guest.Name.720p.mkv", "Guest Name"),              # after a date
+    ("Show.S01E03.The.Final.Problem.hdtv.xvid-fov.mkv", "The Final Problem"),
+    ("Show.S01E03.The.Web.WEB.h264-GRP.mkv", "The Web"),
+    ("Show.S01E05.X.mkv", "X"),                                         # short
+    ("Show.S01E05.1984.mkv", "1984"),                                   # numeric
+    ("Show.S01E01.Pilot.en.srt", "Pilot"),                              # not the language tag
+])
+def test_the_episode_title_is_the_text_after_the_marker(filename, title):
+    assert extract_episode_title(filename) == title
+    assert detected(filename).episode_title == title
+
+
+@pytest.mark.parametrize("filename", [
+    "Show.S01E02.720p.HDTV.x264-LOL.mkv",
+    "Show.S01E04.PROPER.REPACK.mkv",
+    "Show.S01E05.2019.BluRay.mkv",              # a release year, not a title
+    "Show.S01E07.Extended.Cut.1080p.mkv",
+    "Show.S01E02.WEB-DL.DD5.1.H.264-GRP.mkv",
+    "show.s01e02.hdtv.xvid.mkv",
+    "Show.S01E04.mkv",
+    "Show.S01E04.-.mkv",
+])
+def test_no_quality_token_becomes_an_episode_title(filename):
+    assert extract_episode_title(filename) is None
+
+
+def test_the_episode_title_is_kept_out_of_the_search_name():
+    result = detected("The.Office.US.S01E02.Diversity.Day.720p.HDTV.x264-LOL.mkv")
+
+    assert result.clean_name == "The Office US"
+    assert result.episode_title == "Diversity Day"
+
+
+def test_a_film_has_no_episode_title():
+    assert detected("Heat.1995.1080p.BluRay.mkv").episode_title is None
+
+
+@pytest.mark.parametrize("relative, name, year, year_source", [
+    ("X.2022.mkv", "X", 2022, "filename"),                              # one letter is a title
+    ("X.2022.1080p.WEB-DL.x264-GRP.mkv", "X", 2022, "filename"),
+    ("1984.mkv", "1984", None, None),                                   # the number IS the title
+    ("1984.1984.mkv", "1984", 1984, "filename"),
+    ("2001.A.Space.Odyssey.1968.mkv", "2001 A Space Odyssey", 1968, "filename"),
+    ("Heat (1995)/movie.mkv", "Heat", 1995, "folder"),                  # a generic stem
+    ("Heat (1995)/1080p/video.mkv", "Heat", 1995, "folder"),            # past a quality folder
+    ("Heat (1995)/Heat.mkv", "Heat", 1995, "folder"),                   # the folder agrees: its year
+    ("Severance (2022)/Season 01/Severance.S01E01.mkv", "Severance", 2022, "folder"),
+    ("Severance (2022)/Season 01/S01E01.mkv", "Severance", 2022, "folder"),
+    ("2012 (2009)/2012.mkv", "2012", 2009, "folder"),
+])
+def test_titles_and_years_are_recovered_with_where_the_year_came_from(
+        relative, name, year, year_source):
+    result = detected(relative)
+
+    assert (result.clean_name, result.year, result.year_source) == (name, year, year_source)
+
+
+def test_a_film_named_movie_with_a_year_is_a_film_named_movie():
+    """Only a stem that is NOTHING but the generic word is generic."""
+    result = detected("Heat (1995)/Movie.2010.mkv")
+
+    assert (result.clean_name, result.year) == ("Movie", 2010)
+
+
+@pytest.mark.parametrize("relative", [
+    "Movies/movie.mkv",                # a library root is not a title
+    "Movies 2023/movie.mkv",
+    "Downloads/1080p/video.mkv",
+])
+def test_library_roots_and_quality_folders_are_never_taken_as_a_title(relative):
+    result = detected(relative)
+
+    assert result.clean_name not in {"Movies", "Downloads", "1080p"}
+    assert result.year is None
+
+
+def test_a_year_is_not_borrowed_from_a_folder_about_something_else():
+    """The folder's title disagrees with the file's: the filename wins, the
+    folder's year is not adopted, and what the folder said is kept to review."""
+    result = detected("Other Film (2001)/Heat.mkv")
+
+    assert (result.clean_name, result.year) == ("Heat", None)
+    assert result.title_candidates == [
+        {"clean_name": "Other Film", "year": 2001, "source": "folder"}]
+
+
+def test_a_filename_year_is_never_replaced_by_a_folders():
+    result = detected("Heat (1986)/Heat.1995.mkv")
+
+    assert (result.year, result.year_source) == (1995, "filename")
+
+
+def test_what_already_worked_is_unchanged():
+    """Audio parsing, subtitle tags, editions and the bare-episode rule."""
+    assert detected("Show/Season 2/03.mkv").episode_info.episode == 3
+    assert detected("Show/1.mkv").clean_name == "Show"
+    assert detected("Blade.Runner.1982.Final.Cut.1080p.mkv").edition
+    assert extract_subtitle_lang_tag(Path("Show.S01E01.Pilot.en.srt")) == ".en"
+    music = detected("Artist/Album (2001)/01 - Song.mp3")
+    assert (music.artist, music.album, music.track, music.title) == ("Artist", "Album", 1, "Song")
+    assert music.episode_title is None and music.title_candidates == []
+
+
+# ── CS-011: the ids a name or its folder carries ──────────────────────────
+
+from app.core.detector import extract_provider_ids      # noqa: E402
+from app.core.formatter import apply_template           # noqa: E402
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("The Matrix (1999) [imdbid-tt0133093]", {"imdb": "tt0133093"}),
+    ("The Matrix (1999) [tmdbid-603]", {"tmdb": 603}),
+    ("The Matrix (1999) {imdb-tt0133093}", {"imdb": "tt0133093"}),
+    ("The Matrix (1999) {tmdb-603}", {"tmdb": 603}),
+    ("The Matrix [IMDBID-TT0133093]", {"imdb": "tt0133093"}),          # any case
+    ("The Matrix {TMDB-603}", {"tmdb": 603}),
+    ("The.Matrix.1999.tt0133093.1080p", {"imdb": "tt0133093"}),         # standing alone
+    ("tt0133093", {"imdb": "tt0133093"}),
+    ("The Matrix [imdbid-tt0133093] [tmdbid-603]", {"imdb": "tt0133093", "tmdb": 603}),
+])
+def test_bounded_id_markers_are_read(text, expected):
+    assert extract_provider_ids(text) == expected
+
+
+@pytest.mark.parametrize("text", [
+    "The Matrix (1999)",                 # a year
+    "Blade Runner 2049 1080p x264",      # numbers and release tags
+    "The Matrix 603",                    # an unqualified number
+    "The Matrix [603]",
+    "The Matrix [tmdbid-]",              # an empty marker, as an empty token renders
+    "The Matrix [imdbid-0133093]",       # not an IMDb id
+    "Mutt12345",                         # tt inside a word
+    "tt12345",                           # too short to be one
+    "attn0133093x",
+])
+def test_nothing_else_is_mistaken_for_an_id(text):
+    assert extract_provider_ids(text) == {}
+
+
+def test_an_id_is_read_from_the_filename_first_and_the_folder_otherwise():
+    in_name = detected("Heat/Heat (1995) [imdbid-tt0113277].mkv")
+    on_folder = detected("Severance (2022) [tmdbid-95396]/Season 01/Severance - S01E01.mkv")
+    nowhere = detected("Heat (1995)/Heat.mkv")
+
+    assert (in_name.provider_ids, in_name.provider_id_source) == ({"imdb": "tt0113277"}, "filename")
+    assert (on_folder.provider_ids, on_folder.provider_id_source) == ({"tmdb": 95396}, "folder")
+    assert (nowhere.provider_ids, nowhere.provider_id_source) == ({}, None)
+
+
+def test_a_folder_that_names_another_record_is_kept_as_a_conflict():
+    result = detected("Heat {imdb-tt0091183}/Heat (1995) [imdbid-tt0113277].mkv")
+
+    assert result.provider_ids == {"imdb": "tt0113277"}
+    assert result.provider_id_conflict == {"imdb": "tt0091183"}
+
+
+def test_ids_of_different_kinds_cannot_contradict_each_other():
+    result = detected("Heat {tmdb-949}/Heat (1995) [imdbid-tt0113277].mkv")
+
+    assert result.provider_id_conflict == {}
+
+
+@pytest.mark.parametrize("relative, name, year", [
+    ("The Matrix (1999) [imdbid-tt0133093].mkv", "The Matrix", 1999),
+    ("The Matrix {tmdb-603}.mkv", "The Matrix", None),
+    ("The.Matrix.1999.tt0133093.1080p.BluRay.mkv", "The Matrix", 1999),
+    ("tt0133093.mkv", "tt0133093", None),              # nothing else to call it
+])
+def test_an_id_marker_is_never_part_of_the_title(relative, name, year):
+    result = detected(relative)
+
+    assert (result.clean_name, result.year) == (name, year)
+
+
+@pytest.mark.parametrize("template, bindings, is_series", [
+    ("{n} ({y}) [imdbid-{imdbid}]", {"n": "The Matrix", "y": 1999, "imdbid": "tt0133093"}, False),
+    ("{n} ({y}) [tmdbid-{tmdbid}]/Season {s}/{n} - {s00e00}",
+     {"n": "Severance", "y": 2022, "tmdbid": 95396, "s": 1, "e": 1}, True),
+])
+def test_a_name_cinesort_formatted_is_read_back_with_its_id(template, bindings, is_series):
+    """Format, then rescan: the hint the template wrote is the id that is found."""
+    rendered = apply_template(template, bindings)
+
+    result = detected(rendered + ".mkv")
+
+    wanted = ({"tmdb": 95396} if is_series else {"imdb": "tt0133093"})
+    assert result.provider_ids == wanted
+    assert result.clean_name == bindings["n"] and result.year == bindings["y"]
+
+
+# ── A library root is not a title, and a short title keeps its place ─────
+#
+# The detector no longer sends "X" or "1984" to the folder. One case was
+# left: a ONE-character numeric title. "Movies/9.2009.mkv" was named
+# "Movies" — the library root, the title of nothing — and under any other
+# folder the file's own title was dropped without a trace.
+
+def detected(path: str):
+    return detect(Path(path))
+
+
+@pytest.mark.parametrize("path, title, year", [
+    ("/lib/Movies/9.2009.mkv", "9", 2009),
+    ("/lib/Films/9.mkv", "9", None),
+    ("/lib/Downloads/7.1995.1080p.BluRay.mkv", "7", 1995),
+    ("/lib/Movies/X.2022.mkv", "X", 2022),
+    ("/lib/Movies/1984.mkv", "1984", None),
+])
+def test_a_library_root_is_never_the_title(path, title, year):
+    result = detected(path)
+
+    assert (result.clean_name, result.year) == (title, year)
+
+
+def test_a_short_title_with_its_own_year_is_not_renamed_after_its_folder():
+    """"9.2009.mkv" is a release name. The folder it sits in says something
+    else, and is kept as what it is: an alternative."""
+    result = detected("/lib/Movies/Collection/9.2009.mkv")
+
+    assert (result.clean_name, result.year, result.year_source) == ("9", 2009, "filename")
+    assert result.title_candidates == [
+        {"clean_name": "Collection", "year": None, "source": "folder"}]
+
+
+def test_a_bare_number_takes_its_folders_title_and_keeps_its_own_beside_it():
+    result = detected("/lib/Movies/Se7en (1995)/7.mkv")
+
+    assert (result.clean_name, result.year, result.year_source) == ("Se7en", 1995, "folder")
+    assert result.title_candidates == [{"clean_name": "7", "year": None, "source": "filename"}]
+
+
+def test_a_folder_that_agrees_with_the_short_title_adds_no_alternative():
+    result = detected("/lib/Movies/9 (2009)/9.mkv")
+
+    assert (result.clean_name, result.year, result.year_source) == ("9", 2009, "folder")
+    assert result.title_candidates == []
+
+
+def test_in_a_season_folder_a_bare_number_is_the_episode_not_a_title():
+    result = detected("/lib/Show Name/Season 1/3.mkv")
+
+    assert result.clean_name == "Show Name"
+    assert (result.episode_info.season, result.episode_info.episode) == (1, 3)
+    assert result.title_candidates == []
+
+
+def test_a_generic_file_name_still_takes_the_title_folder_and_its_year():
+    result = detected("/lib/Movies/Heat (1995)/movie.mkv")
+
+    assert (result.clean_name, result.year, result.year_source) == ("Heat", 1995, "folder")
+
+
+def test_a_folder_year_is_recovered_when_the_file_already_carries_the_title():
+    result = detected("/lib/TV/Lantern Bay (2015)/Lantern.Bay.S01E02.mkv")
+
+    assert (result.clean_name, result.year, result.year_source) == ("Lantern Bay", 2015, "folder")
+
+
+def test_a_file_with_no_title_at_all_under_a_root_keeps_what_it_has():
+    assert detected("/lib/Downloads/-.mkv").clean_name == "-"            # its own stem, not the root
+    assert detected("/lib/Stuff/-.mkv").clean_name == "Stuff"           # an ordinary folder still helps

@@ -674,3 +674,166 @@ def test_the_suite_leaves_the_environment_as_it_found_it():
 
     assert leaked == {}
     assert user_config.env_supplied() == frozenset()
+
+
+# ── the AcoustID key is saved like the other two ─────────────────────────
+#
+# The page has always sent `acoustid_key` and `clear_acoustid`. The request
+# model had neither field, so both were dropped without a word: the key was
+# never written and the save still answered "success".
+
+FAKE_ACOUSTID_KEY = "test-acoustid-key-not-real"
+
+
+@pytest.fixture
+def no_acoustid_key(monkeypatch):
+    monkeypatch.delenv("ACOUSTID_API_KEY", raising=False)
+    yield
+    os.environ.pop("ACOUSTID_API_KEY", None)
+
+
+def test_an_acoustid_key_typed_into_settings_is_saved_and_in_force(client, tmp_path, no_acoustid_key):
+    answer = client.post("/api/settings", json={"acoustid_key": FAKE_ACOUSTID_KEY}).json()
+
+    assert answer["acoustid_key_set"] is True and answer["acoustid_enabled"] is True
+    assert f"ACOUSTID_API_KEY={FAKE_ACOUSTID_KEY}" in (
+        tmp_path / "config" / "keys.env").read_text(encoding="utf-8")
+    settings = client.get("/api/settings").json()
+    assert settings["acoustid_key_set"] is True and settings["acoustid_key_removable"] is True
+
+
+def test_a_blank_acoustid_field_keeps_the_saved_key(client, no_acoustid_key):
+    client.post("/api/settings", json={"acoustid_key": FAKE_ACOUSTID_KEY})
+
+    client.post("/api/settings", json={"acoustid_key": "", "tmdb_language": "de"})
+
+    assert client.get("/api/settings").json()["acoustid_key_set"] is True
+
+
+def test_the_remove_button_removes_the_acoustid_key(client, tmp_path, no_acoustid_key):
+    client.post("/api/settings", json={"acoustid_key": FAKE_ACOUSTID_KEY})
+
+    answer = client.post("/api/settings", json={"clear_acoustid": True}).json()
+
+    assert answer["acoustid_key_set"] is False and answer["acoustid_enabled"] is False
+    assert "ACOUSTID_API_KEY" not in (tmp_path / "config" / "keys.env").read_text(encoding="utf-8")
+
+
+def test_a_malformed_acoustid_key_is_refused_like_the_others(client, no_acoustid_key):
+    response = client.post("/api/settings", json={"acoustid_key": "has spaces in it"})
+
+    assert response.status_code == 422
+    assert client.get("/api/settings").json()["acoustid_key_set"] is False
+
+
+def test_the_saved_key_never_comes_back_in_a_response(client, no_acoustid_key):
+    saved = client.post("/api/settings", json={"acoustid_key": FAKE_ACOUSTID_KEY})
+
+    assert FAKE_ACOUSTID_KEY not in saved.text
+    assert FAKE_ACOUSTID_KEY not in client.get("/api/settings").text
+
+
+# ── CS-015: a settings change and the answers still on their way ─────────
+
+def test_saving_settings_starts_a_new_cache_generation(client):
+    """Whatever was requested with the old key or language is no longer
+    welcome in the cache, whenever it arrives."""
+    before = provider_cache.generation
+    provider_cache.set(("tmdb", "search_tv", "orbit", None), "old answer")
+
+    client.post("/api/settings", json={"tmdb_language": "de"})
+
+    assert provider_cache.generation > before
+    assert provider_cache.get(("tmdb", "search_tv", "orbit", None)) is None
+    provider_cache.set(("tmdb", "search_tv", "orbit", None), "late, from before", before)
+    assert provider_cache.get(("tmdb", "search_tv", "orbit", None)) is None
+
+
+def test_a_ttl_of_zero_turns_the_cache_off(client):
+    client.post("/api/settings", json={"cache_ttl": 0})
+    provider_cache.set(("probe",), "value")
+
+    assert provider_cache.ttl == 0 and provider_cache.get(("probe",)) is None
+
+
+def test_no_cache_key_carries_a_credential(client, monkeypatch):
+    """Keys name the provider, the request and its parameters. The API key
+    travels in the request, never in what the answer is filed under."""
+    import asyncio
+    secret = "a-test-key-that-must-not-appear"
+    monkeypatch.setenv("TMDB_API_KEY", secret)
+
+    class Films:
+        enabled = True
+
+        async def search_movie(self, query, year=None):
+            return []
+
+    monkeypatch.setattr(main, "tmdb", Films())
+    monkeypatch.setattr(main.omdb, "enabled", False, raising=False)
+    provider_cache.clear()
+    film = {"path": "/media/Heat.1995.mkv", "filename": "Heat.1995.mkv",
+            "media_type": "movie", "clean_name": "Heat", "year": 1995}
+    asyncio.run(main._match_files_impl(
+        main.MatchRequest(files=[film], datasource="tmdb"), progress={}))
+
+    keys = [key for tier in provider_cache._tiers.values() for key in tier.entries]
+    assert keys and secret not in repr(keys)
+
+
+# ── CS-021: remembering file matches is a setting, off until chosen ──────
+
+def test_remembering_matches_is_off_by_default_and_can_be_switched_on(client, monkeypatch):
+    from app.core import match_store
+    # setenv, not delenv: monkeypatch restores only what it set, and the app
+    # is about to write this key into the process environment.
+    monkeypatch.setenv(match_store.ENABLE_KEY, "0")
+
+    assert client.get("/api/settings").json()["remember_matches"] is False
+
+    client.post("/api/settings", json={"remember_matches": True})
+    assert match_store.enabled() is True
+    assert client.get("/api/settings").json()["remember_matches"] is True
+
+    client.post("/api/settings", json={"remember_matches": False})
+    assert match_store.enabled() is False
+
+
+def test_saving_other_settings_leaves_the_choice_alone(client, monkeypatch):
+    from app.core import match_store
+    # setenv, not delenv: monkeypatch restores only what it set, and the app
+    # is about to write this key into the process environment.
+    monkeypatch.setenv(match_store.ENABLE_KEY, "0")
+    client.post("/api/settings", json={"remember_matches": True})
+
+    client.post("/api/settings", json={"cache_ttl": 300})
+
+    assert match_store.enabled() is True
+
+
+def test_the_setting_accepts_only_on_or_off_in_the_config_file():
+    from app.core import config, match_store
+
+    assert config._validate_for(match_store.ENABLE_KEY, "1")
+    assert config._validate_for(match_store.ENABLE_KEY, "0")
+    assert not config._validate_for(match_store.ENABLE_KEY, "yes")
+    assert match_store.ENABLE_KEY in config.MANAGED_KEYS
+
+
+def test_clearing_the_response_cache_does_not_forget_file_matches(client, monkeypatch):
+    """Two different memories: provider answers kept for minutes, and what a
+    file was confirmed as. Changing the first one's settings — which empties
+    it — leaves the second alone, and clearing the second leaves the first."""
+    from app.core import match_store
+    monkeypatch.setenv(match_store.ENABLE_KEY, "1")
+    match_store.remember([{"path": "/library/A.mkv",
+                           "fingerprint": {"kind": "file", "size": 1},
+                           "metadata": {"title": "A", "tmdbid": 5, "datasource": "tmdb"}}], "")
+
+    client.post("/api/settings", json={"cache_ttl": 120})
+    assert client.get("/api/match-store").json()["entries"] == 1
+
+    provider_cache.set(("probe",), "value")
+    assert client.post("/api/match-store/clear").json() == {"removed": 1}
+    assert provider_cache.get(("probe",)) == "value"
+    assert client.get("/api/match-store").json()["entries"] == 0

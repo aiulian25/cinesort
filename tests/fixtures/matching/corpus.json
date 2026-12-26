@@ -1,0 +1,668 @@
+{
+  "about": {
+    "purpose": "Known answers for matching, run offline by tests/test_matching_corpus.py (CS-001).",
+    "catalogues": "Synthetic provider data, keyed by provider. 'unavailable' makes every call to that provider fail.",
+    "case": "id; run ('watch' = the watch worker with a recording rename worker, 'match' = scan then match); catalogue; datasource; owner (the roadmap item that must change the answer, absent on a control); rows.",
+    "row": "Keyed by path relative to the case's library. 'expected' is the desired answer, 'baseline' holds only the fields where today's answer differs (plus today's score and identity), 'reason' says why the desired answer is right. Delete a baseline entry in the change that fixes it.",
+    "fields": "automatic (handed to the rename worker, or eligible for it in a 'match' run), matched, prompt (a selection was asked for), provider, id, episodes ([season, episode] pairs the new name claims), score, looked_up_by ('id' or 'title': how the record was first sought), failed_providers. reason_codes (why the row is not confirmed)."
+  },
+  "catalogues": {
+    "orbit": {
+      "tmdb": {
+        "shows": [
+          {
+            "id": 1001,
+            "title": "Orbit",
+            "year": 2000,
+            "imdb_id": "tt9000001",
+            "seasons": {
+              "1": [
+                {
+                  "episode": 1,
+                  "title": "Launch",
+                  "air_date": "2024-05-01"
+                },
+                {
+                  "episode": 2,
+                  "title": "Apogee",
+                  "air_date": "2024-05-01"
+                },
+                {
+                  "episode": 3,
+                  "title": "Drift"
+                },
+                {
+                  "episode": 4,
+                  "title": "Eclipse"
+                },
+                {
+                  "episode": 5,
+                  "title": "Burn"
+                },
+                {
+                  "episode": 6,
+                  "title": "Decay"
+                },
+                {
+                  "episode": 7,
+                  "title": "Reentry"
+                }
+              ],
+              "2": [
+                {
+                  "episode": 1,
+                  "title": "Relay"
+                },
+                {
+                  "episode": 2,
+                  "title": "Tether"
+                },
+                {
+                  "episode": 3,
+                  "title": "Perigee"
+                },
+                {
+                  "episode": 4,
+                  "title": "Splashdown"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "heat": {
+      "tmdb": {
+        "movies": [
+          {
+            "id": 2001,
+            "title": "Heat",
+            "year": 1986,
+            "imdb_id": "tt9000002"
+          }
+        ]
+      }
+    },
+    "north": {
+      "tmdb": {
+        "movies": [
+          {
+            "id": 3001,
+            "title": "North",
+            "year": 2021,
+            "imdb_id": "tt9000003"
+          },
+          {
+            "id": 3002,
+            "title": "North",
+            "year": 2021,
+            "imdb_id": "tt9000004"
+          }
+        ]
+      }
+    },
+    "office": {
+      "tmdb": {
+        "shows": [
+          {
+            "id": 4001,
+            "title": "The Office (US)",
+            "year": 2005,
+            "imdb_id": "tt9000005",
+            "seasons": {
+              "1": [
+                {
+                  "episode": 1,
+                  "title": "Pilot"
+                },
+                {
+                  "episode": 2,
+                  "title": "Diversity Day"
+                },
+                {
+                  "episode": 3,
+                  "title": "Health Care"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "matrix": {
+      "tmdb": {
+        "movies": [
+          {
+            "id": 603,
+            "title": "The Matrix",
+            "year": 1999,
+            "imdb_id": "tt0133093"
+          }
+        ]
+      },
+      "omdb": {
+        "movies": [
+          {
+            "id": 603,
+            "title": "The Matrix",
+            "year": 1999,
+            "imdb_id": "tt0133093"
+          }
+        ]
+      }
+    },
+    "controls": {
+      "tmdb": {
+        "movies": [
+          {
+            "id": 5001,
+            "title": "Glass Harbor",
+            "year": 2014,
+            "imdb_id": "tt9000006"
+          }
+        ],
+        "shows": [
+          {
+            "id": 5002,
+            "title": "Tidewater",
+            "year": 2011,
+            "imdb_id": "tt9000007",
+            "seasons": {
+              "0": [
+                {
+                  "episode": 1,
+                  "title": "Behind the Tide"
+                }
+              ],
+              "1": [
+                {
+                  "episode": 1,
+                  "title": "Low Water"
+                },
+                {
+                  "episode": 2,
+                  "title": "Slack"
+                },
+                {
+                  "episode": 3,
+                  "title": "Flood"
+                }
+              ]
+            }
+          },
+          {
+            "id": 5003,
+            "title": "Harbor Lights",
+            "original_title": "Luces del Puerto",
+            "year": 2018,
+            "imdb_id": "tt9000008",
+            "seasons": {
+              "1": [
+                {
+                  "episode": 1,
+                  "title": "Arrival"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "musicbrainz": {
+        "recordings": [
+          {
+            "artist": "The Lanterns",
+            "title": "Paper Boats",
+            "album": "Low Tide",
+            "track_no": 3,
+            "year": 2012,
+            "score": 100,
+            "album_is_studio": true,
+            "recording_id": "00000000-0000-4000-8000-000000000001"
+          }
+        ]
+      }
+    },
+    "offline": {
+      "tmdb": {
+        "unavailable": true,
+        "shows": [
+          {
+            "id": 1001,
+            "title": "Orbit",
+            "year": 2000,
+            "imdb_id": "tt9000001",
+            "seasons": {
+              "1": [
+                {
+                  "episode": 1,
+                  "title": "Launch",
+                  "air_date": "2024-05-01"
+                },
+                {
+                  "episode": 2,
+                  "title": "Apogee",
+                  "air_date": "2024-05-01"
+                },
+                {
+                  "episode": 3,
+                  "title": "Drift"
+                },
+                {
+                  "episode": 4,
+                  "title": "Eclipse"
+                },
+                {
+                  "episode": 5,
+                  "title": "Burn"
+                },
+                {
+                  "episode": 6,
+                  "title": "Decay"
+                },
+                {
+                  "episode": 7,
+                  "title": "Reentry"
+                }
+              ],
+              "2": [
+                {
+                  "episode": 1,
+                  "title": "Relay"
+                },
+                {
+                  "episode": 2,
+                  "title": "Tether"
+                },
+                {
+                  "episode": 3,
+                  "title": "Perigee"
+                },
+                {
+                  "episode": 4,
+                  "title": "Splashdown"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "tvmaze": {
+        "unavailable": true
+      },
+      "omdb": {
+        "unavailable": true
+      }
+    }
+  },
+  "cases": [
+    {
+      "id": "heat-year-conflict",
+      "run": "watch",
+      "catalogue": "heat",
+      "datasource": "tmdb",
+      "rows": {
+        "Heat.1995.mkv": {
+          "reason": "The file says 1995 and the only film found is from 1986: a year conflict is held, whatever the score.",
+          "expected": {
+            "automatic": false,
+            "matched": true,
+            "id": 2001,
+            "score": 0.727,
+            "reason_codes": [
+              "year_conflict"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "orbit-episode-present",
+      "run": "watch",
+      "catalogue": "orbit",
+      "datasource": "tmdb",
+      "rows": {
+        "Orbit.S02E02.mkv": {
+          "reason": "Season 2 has an episode 2, so the exact position stays automatic (CS-003 must keep it so).",
+          "expected": {
+            "automatic": true,
+            "provider": "tmdb",
+            "id": 1001,
+            "episodes": [
+              [
+                2,
+                2
+              ]
+            ],
+            "score": 1.0
+          }
+        }
+      }
+    },
+    {
+      "id": "orbit-episode-missing-from-season",
+      "run": "watch",
+      "catalogue": "orbit",
+      "datasource": "tmdb",
+      "rows": {
+        "Orbit.S02E07.mkv": {
+          "reason": "Season 2 ends at episode 4. Episode 7 of another season is a different episode, not a near match.",
+          "expected": {
+            "automatic": false,
+            "episodes": [],
+            "matched": false,
+            "reason_codes": [
+              "episode_missing"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "orbit-episode-far-out-of-range",
+      "run": "watch",
+      "catalogue": "orbit",
+      "datasource": "tmdb",
+      "rows": {
+        "Orbit.S02E99.mkv": {
+          "reason": "No season has an episode 99: the row is unmatched for a stated reason, with no stand-in episode suggested.",
+          "expected": {
+            "automatic": false,
+            "matched": false,
+            "episodes": [],
+            "reason_codes": [
+              "episode_missing"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "orbit-air-date-shared-by-two-episodes",
+      "run": "watch",
+      "catalogue": "orbit",
+      "datasource": "tmdb",
+      "rows": {
+        "Orbit.2024.05.01.mkv": {
+          "reason": "Two episodes aired on that date, so the date alone cannot choose: both are kept for review.",
+          "expected": {
+            "automatic": false,
+            "matched": false,
+            "episodes": [],
+            "reason_codes": [
+              "date_ambiguous"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "orbit-air-date-unknown",
+      "run": "watch",
+      "catalogue": "orbit",
+      "datasource": "tmdb",
+      "rows": {
+        "Orbit.2024.06.21.mkv": {
+          "reason": "Nothing aired on or next to that date: the unknown date is held, not mapped to the first episode.",
+          "expected": {
+            "automatic": false,
+            "episodes": [],
+            "matched": false,
+            "reason_codes": [
+              "date_unknown"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "orbit-range-runs-past-the-season",
+      "run": "watch",
+      "catalogue": "orbit",
+      "datasource": "tmdb",
+      "rows": {
+        "Orbit.S02E04-E06.mkv": {
+          "reason": "Episodes 5 and 6 of season 2 do not exist, so the range is incomplete and is held.",
+          "expected": {
+            "automatic": false,
+            "matched": false,
+            "episodes": [],
+            "reason_codes": [
+              "range_incomplete"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "north-two-identical-films",
+      "run": "match",
+      "catalogue": "north",
+      "datasource": "tmdb",
+      "rows": {
+        "North.2021.mkv": {
+          "reason": "Two different films share the title and the year: the user is asked once, and neither wins by list order.",
+          "expected": {
+            "automatic": false,
+            "prompt": true,
+            "matched": false,
+            "reason_codes": [
+              "competing_candidates"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "office-episode-title-in-filename",
+      "run": "match",
+      "catalogue": "office",
+      "datasource": "tmdb",
+      "rows": {
+        "The.Office.US.S01E02.Diversity.Day.720p.HDTV.x264-LOL.mkv": {
+          "reason": "The episode title in the filename agrees with S01E02.",
+          "expected": {
+            "automatic": true,
+            "provider": "tmdb",
+            "id": 4001,
+            "episodes": [
+              [
+                1,
+                2
+              ]
+            ]
+          }
+        },
+        "copy/The.Office.US.S01E02.Health.Care.720p.HDTV.x264-LOL.mkv": {
+          "reason": "The filename's episode title belongs to S01E03, so the number and the title disagree. CS-010 keeps the title; CS-014 uses it to tell the two files apart.",
+          "expected": {
+            "automatic": false,
+            "matched": true,
+            "id": 4001,
+            "episodes": [
+              [
+                1,
+                2
+              ]
+            ],
+            "score": 1.0,
+            "reason_codes": [
+              "title_position_conflict"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "matrix-id-in-generated-name",
+      "run": "match",
+      "catalogue": "matrix",
+      "datasource": "tmdb",
+      "rows": {
+        "The Matrix (1999) [imdbid-tt0133093].mkv": {
+          "reason": "A name CineSort generated carries the film's IMDb id; that id is looked up before any title search.",
+          "expected": {
+            "automatic": true,
+            "id": 603,
+            "looked_up_by": "id",
+            "matched": true,
+            "reason_codes": [],
+            "score": 1.0
+          }
+        }
+      }
+    },
+    {
+      "id": "control-movie",
+      "run": "watch",
+      "catalogue": "controls",
+      "datasource": "tmdb",
+      "rows": {
+        "Glass.Harbor.2014.1080p.BluRay.x264.mkv": {
+          "reason": "One film with this title and year.",
+          "expected": {
+            "automatic": true,
+            "provider": "tmdb",
+            "id": 5001,
+            "score": 1.0
+          }
+        }
+      }
+    },
+    {
+      "id": "control-multi-episode",
+      "run": "watch",
+      "catalogue": "controls",
+      "datasource": "tmdb",
+      "rows": {
+        "Tidewater.S01E01-E02.mkv": {
+          "reason": "Both episodes of the range exist.",
+          "expected": {
+            "automatic": true,
+            "id": 5002,
+            "episodes": [
+              [
+                1,
+                1
+              ],
+              [
+                1,
+                2
+              ]
+            ],
+            "score": 1.0
+          }
+        }
+      }
+    },
+    {
+      "id": "control-special",
+      "run": "watch",
+      "catalogue": "controls",
+      "datasource": "tmdb",
+      "rows": {
+        "Tidewater.S00E01.mkv": {
+          "reason": "The show has a season 0 with this special.",
+          "expected": {
+            "automatic": true,
+            "id": 5002,
+            "episodes": [
+              [
+                0,
+                1
+              ]
+            ],
+            "score": 1.0
+          }
+        }
+      }
+    },
+    {
+      "id": "control-localized-title",
+      "run": "watch",
+      "catalogue": "controls",
+      "datasource": "tmdb",
+      "rows": {
+        "Luces.del.Puerto.S01E01.mkv": {
+          "reason": "The file uses the show's original title; the provider lists it under its English one.",
+          "expected": {
+            "automatic": true,
+            "id": 5003,
+            "episodes": [
+              [
+                1,
+                1
+              ]
+            ],
+            "score": 1.0
+          }
+        }
+      }
+    },
+    {
+      "id": "control-subtitle",
+      "run": "watch",
+      "catalogue": "controls",
+      "datasource": "tmdb",
+      "rows": {
+        "Tidewater.S01E03.mkv": {
+          "reason": "An ordinary episode.",
+          "expected": {
+            "automatic": true,
+            "id": 5002,
+            "episodes": [
+              [
+                1,
+                3
+              ]
+            ],
+            "score": 1.0
+          }
+        },
+        "Tidewater.S01E03.en.srt": {
+          "reason": "The subtitle follows the video it sits beside.",
+          "expected": {
+            "automatic": true,
+            "matched": true,
+            "id": 5002
+          }
+        }
+      }
+    },
+    {
+      "id": "control-music",
+      "run": "watch",
+      "catalogue": "controls",
+      "datasource": "musicbrainz",
+      "rows": {
+        "The Lanterns - Paper Boats.mp3": {
+          "reason": "One studio recording by this artist with this title.",
+          "expected": {
+            "automatic": true,
+            "matched": true,
+            "provider": "musicbrainz",
+            "score": 1.0
+          }
+        }
+      }
+    },
+    {
+      "id": "control-provider-unavailable",
+      "run": "watch",
+      "catalogue": "offline",
+      "datasource": "tmdb",
+      "rows": {
+        "Orbit.S01E03.mkv": {
+          "reason": "Both TV providers are unreachable: the file is left alone and the failure is reported as a failure, not as an empty catalogue.",
+          "expected": {
+            "automatic": false,
+            "matched": false,
+            "failed_providers": [
+              "tmdb",
+              "tvmaze"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

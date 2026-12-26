@@ -329,6 +329,9 @@ button, .seg-btn, svg { user-select: none; }
 .row-item.selected { background: var(--accent-t); }
 .row-item.highlight { background: var(--accent-t); }
 .row-item.row-hidden { display: none; }
+/* Stands in for the rows of a large review that are not mounted, so the
+   scrollbar is as long as the whole list. */
+.row-spacer { flex-shrink: 0; pointer-events: none; }
 .row-item.drag-over {
     background: var(--accent-t);
     box-shadow: inset 0 0 0 2px var(--accent);
@@ -955,3 +958,59 @@ body.desktop .update-banner {
     .scanbar { flex-wrap: wrap; }
     .path-wrap { flex-basis: 100%; }
 }
+
+/* ─── Sign-in screen ──────────────────────────────────────────── */
+/* Opaque and above every modal and toast: nothing of the app may show
+   through to someone who has not signed in. */
+.login-screen {
+    position: fixed; inset: 0; z-index: 1000;
+    display: flex; flex-direction: column;
+    background: var(--canvas); color: var(--txt);
+    overflow-y: auto;
+}
+.login-bar {
+    display: flex; align-items: center; gap: 10px; flex-shrink: 0;
+    padding: 12px 20px;
+    background: var(--surface-1); border-bottom: 1px solid var(--border);
+}
+.login-main {
+    flex: 1;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 32px; padding: 48px 20px 72px;
+    text-align: center;
+}
+.login-logo { width: 128px; height: 128px; }
+.login-heading h1 { font-size: 34px; font-weight: 700; letter-spacing: -.03em; line-height: 1.15; }
+.login-heading p { margin-top: 8px; font-size: 15px; color: var(--txt2); }
+.login-form {
+    width: 100%; max-width: 420px;
+    display: flex; flex-direction: column; gap: 12px;
+    text-align: left;
+}
+.login-form > label:first-child { font-size: 13px; font-weight: 600; }
+.login-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.login-row .glass-input {
+    flex: 1 1 200px; min-width: 0; height: 48px;
+    padding: 0 14px; font-size: 15px;
+    background: var(--surface-1); border-color: var(--border-strong);
+    border-radius: var(--radius-sm);
+}
+.login-row .glass-btn {
+    height: 48px; padding: 0 22px;
+    font-size: 14.5px; border-radius: var(--radius-sm);
+}
+.login-keep { min-height: 44px; font-size: 13.5px; white-space: normal; }
+.login-keep input[type="checkbox"] { width: 18px; height: 18px; }
+.login-keep input:checked::after { left: 5px; top: 1.5px; width: 5px; height: 10px; }
+.login-error { min-height: 20px; font-size: 13px; color: var(--red); }
+.login-help { max-width: 420px; font-size: 12.5px; color: var(--txt3); line-height: 1.6; }
+.login-help code { font-family: var(--mono); color: var(--txt2); }
+.login-footer { flex-shrink: 0; padding: 16px 20px; font-size: 12.5px; color: var(--txt3); text-align: center; }
+
+/* Settings → Access password */
+.access-fields { display: flex; flex-direction: column; gap: 6px; max-width: 320px; }
+.access-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.access-msg { min-height: 16px; margin-top: 8px; font-size: 11px; }
+
+/* Selection dialog: the provider and id under a candidate's name */
+.candidate-identity { font-family: var(--mono); font-size: 10.5px; color: var(--txt3); margin-top: 2px; }

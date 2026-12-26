@@ -25,7 +25,7 @@ from typing import Optional
 
 from app import __version__
 from app import main as backend
-from app.core import plan_io, planner, scope
+from app.core import decision, plan_io, planner, scope
 from app.core.jobs import Busy
 from app.core.renamer import RenameAction
 
@@ -168,8 +168,13 @@ def _print_candidates(data: dict, as_json: bool) -> None:
               + (f"; add --show-source {source}" if source != "tmdb" else "")
               + ")", as_json)
     for candidate in data.get("candidates") or []:
+        # A film prompt can mix providers, and an id only means something to
+        # the provider it came from — so each line says whose it is, in the
+        # words the flag takes.
+        provider = candidate.get("datasource")
         _note(f"  {candidate.get('id')}  {candidate.get('name') or candidate.get('title')}"
-              f"  ({candidate.get('year') or '?'})", as_json)
+              f"  ({candidate.get('year') or '?'})"
+              + (f"  --movie-source {provider}" if provider else ""), as_json)
     if total and total > shown:
         _note(f"  … {total - shown} more not shown; narrow the name or pick one above.",
               as_json)
@@ -190,13 +195,26 @@ def cmd_match(args) -> int:
         return code
 
     for result in data["results"]:
-        if result["matched"]:
-            _out(f"  ✓ {result['filename']}\n      → {result['new_name']}  ({result['score']})")
-        else:
-            _out(f"  ✗ {result['filename']}\n      {result.get('reason')}")
+        _out(_match_line(result))
     for source, error in (data.get("source_errors") or {}).items():
         _note(f"{source}: {error}", False)
     return code
+
+
+def _why_held(result: dict) -> str:
+    return result.get("decision_reason") or result.get("reason") or "held for review"
+
+
+def _match_line(result: dict) -> str:
+    """One file of `cinesort match`. A suggestion that `rename` would leave
+    in place is not printed like a match that it would act on: both used to
+    get the same tick."""
+    if not result["matched"]:
+        return f"  ✗ {result['filename']}\n      {_why_held(result)}"
+    proposed = f"{result['filename']}\n      → {result['new_name']}  ({result['score']})"
+    if result.get("decision", decision.CONFIRMED) == decision.CONFIRMED:
+        return f"  ✓ {proposed}"
+    return f"  ? {proposed}\n      held: {_why_held(result)}"
 
 
 # ── rename ────────────────────────────────────────────────────────────────
@@ -232,6 +250,7 @@ def cmd_rename(args) -> int:
     operations = [
         {"original": r["original"], "new_path": r["new_path"],
          "metadata": r.get("metadata"), "is_subtitle": bool(r.get("is_subtitle")),
+         "confirmed_match": True,
          "confidence": r.get("score"),
          "datasource": (r.get("metadata") or {}).get("datasource") or args.datasource,
          # The template that produced THIS name: --template may be unset, in
@@ -240,9 +259,17 @@ def cmd_rename(args) -> int:
          "template": (r.get("naming") or {}).get("template") or args.template,
          "naming": r.get("naming")}
         for r in data["results"]
-        if r["matched"] and r["new_path"] and r.get("score", 0) >= threshold
+        # The one gate every unattended path shares. --min-confidence moves
+        # the score floor and nothing else: a match held for any other reason
+        # stays held however low the floor is set.
+        if decision.eligible(r, threshold)
     ]
     held = len(data["results"]) - len(operations)
+    acting_on = {op["original"] for op in operations}
+    # Which files are being left where they are, and why — a count alone
+    # sent people to the web page to find out.
+    held_files = [{"original": r["original"], "reason": _why_held(r)}
+                  for r in data["results"] if r["original"] not in acting_on]
 
     # Judged for the action this command will actually run: a RENAME lands
     # beside its source, so the match's own list (computed for a move) can
@@ -259,14 +286,23 @@ def cmd_rename(args) -> int:
         contested = {path for c in conflicts
                      for path in (c.get("files") or [c.get("file")])}
         held += sum(1 for op in operations if op["original"] in contested)
+        held_files += [{"original": path, "reason": conflict["message"]}
+                       for conflict in conflicts
+                       for path in (conflict.get("files") or [conflict.get("file")])
+                       if path in acting_on]
         operations = [op for op in operations if op["original"] not in contested]
+
+    if not args.json:
+        for left in held_files:
+            _out(f"  left in place: {Path(left['original']).name}\n      {left['reason']}")
 
     if not operations:
         _note(f"Nothing to rename ({held} file(s) left in place).", args.json)
         return EXIT_PARTIAL if held else EXIT_OK
 
     _note(f"{len(operations)} file(s) to {action.value}"
-          + (f", {held} left in place (below {threshold} or conflicted)." if held else "."),
+          + (f", {held} left in place (held for review, below {threshold} or conflicted)."
+             if held else "."),
           args.json)
     if not args.json:
         for op in operations:
@@ -299,6 +335,7 @@ def cmd_rename(args) -> int:
         return EXIT_ERROR
     if history_entries:
         backend.history.add_batch(history_entries)
+    backend._remember_renamed(operations, results, action)
 
     sidecar_errors: list = []
     if args.write_sidecars and action != RenameAction.TEST:
@@ -307,7 +344,8 @@ def cmd_rename(args) -> int:
     succeeded = sum(1 for r in results if r["success"])
     payload = {"action": action.value, "batch_id": batch_id, "total": len(results),
                "success": succeeded, "failed": len(results) - succeeded,
-               "held": held, "results": results, "sidecar_errors": sidecar_errors}
+               "held": held, "held_files": held_files, "results": results,
+               "sidecar_errors": sidecar_errors}
 
     if args.json:
         _out(json.dumps(payload, indent=2, default=str))

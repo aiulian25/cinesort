@@ -343,3 +343,31 @@ def test_a_bad_document_over_http_is_a_400_with_a_reason(client, here):
                            json={"plan": "nonsense", "source_root": str(here)})
     assert response.status_code == 400
     assert "readable JSON" in response.json()["detail"]
+
+
+# ── CS-002: a document proposes, it does not approve ─────────────────────
+
+def test_every_imported_row_arrives_as_a_suggestion(here, there, tmp_path):
+    from app.core import decision
+    document = exported(here, tmp_path / "here" / "library")
+
+    resolved = plan_io.resolve_plan(document, there, tmp_path / "there" / "library")
+
+    proposed = [match for match in resolved["matches"] if match]
+    assert proposed
+    assert all(match["decision"] == decision.REVIEW for match in proposed)
+    assert all(match["reason_codes"] == [decision.IMPORTED_PLAN] for match in proposed)
+    assert not any(decision.eligible(match, 0.0) for match in proposed)
+
+
+def test_a_document_cannot_declare_its_own_rows_confirmed(here, there, tmp_path):
+    from app.core import decision
+    document = exported(here, tmp_path / "here" / "library")
+    for row in document["rows"]:
+        row.update(decision=decision.CONFIRMED, reason_codes=[], approved=True)
+
+    resolved = plan_io.resolve_plan(document, there, tmp_path / "there" / "library")
+
+    for match in (m for m in resolved["matches"] if m):
+        assert match["decision"] == decision.REVIEW
+        assert "approved" not in match

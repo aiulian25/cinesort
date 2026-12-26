@@ -282,3 +282,189 @@ def test_a_new_pick_is_stored_beside_a_legacy_entry_not_over_it():
 
     stored = load_aliases()
     assert set(stored) == {"breakingbad", BB_KEY}
+
+
+# ── CS-008: the store is read once per match ──────────────────────────────
+#
+# Every group asked the store for itself, and each ask read and parsed the
+# whole file: 500 titles against 500 saved choices was 500 reads.
+
+@pytest.fixture
+def store_activity(monkeypatch):
+    """How often a match reads the store, and how often anything writes it."""
+    from app.core import aliases
+    activity = {"reads": 0, "writes": 0}
+
+    def reading(real):
+        def read():
+            activity["reads"] += 1
+            return real()
+        return read
+
+    def writing(real):
+        def write(entries):
+            activity["writes"] += 1
+            return real(entries)
+        return write
+
+    monkeypatch.setattr(main, "load_aliases", reading(main.load_aliases))
+    monkeypatch.setattr(aliases, "_write", writing(aliases._write))
+    return activity
+
+
+def many_films(count):
+    return [movie_file(clean_name=f"Unknown Film {n}", path=f"/media/movies/Unknown.Film.{n}.mkv")
+            for n in range(count)]
+
+
+def test_many_misses_against_many_saved_choices_read_the_store_once(store_activity):
+    for n in range(500):
+        remember(f"Remembered {n}", {**MOVIE_ALIAS, "name": f"Remembered {n}"}, "movie")
+    store_activity.update(reads=0, writes=0)
+
+    data = run_match(files=many_films(500), datasource="tmdb")
+
+    assert len(data["results"]) == 500
+    assert store_activity == {"reads": 1, "writes": 0}
+
+
+def test_a_music_only_match_never_reads_the_store(store_activity):
+    track = {"path": "/media/music/Artist - Song.mp3", "filename": "Artist - Song.mp3",
+             "media_type": "music", "clean_name": "Artist - Song", "artist": "Artist",
+             "title": "Song"}
+
+    run_match(files=[track], datasource="musicbrainz")
+
+    assert store_activity["reads"] == 0
+
+
+def test_a_lone_subtitle_still_finds_its_remembered_show(store_activity):
+    """Unpaired subtitles are matched in a second round, from the same snapshot."""
+    remember()
+    store_activity.update(reads=0, writes=0)
+    subtitle = dict(episode_file(path="/media/tv/Breaking.Bad.S01E01.en.srt"))
+
+    result = run_match(files=[subtitle], datasource="tmdb")["results"][0]
+
+    assert result["matched"] is True and result["pinned"] is True
+    assert store_activity == {"reads": 1, "writes": 0}
+
+
+def test_exact_and_legacy_choices_in_one_batch_are_treated_as_they_always_were(store_activity):
+    """One read serves both kinds, and neither is promoted or rewritten."""
+    write_legacy(alias_key("Breaking Bad"), SERIES_ALIAS)
+    remember("Inception", MOVIE_ALIAS, "movie")
+    store_activity.update(reads=0, writes=0)
+    files = [episode_file(),
+             movie_file(clean_name="Inception", path="/media/movies/Inception.mkv")]
+
+    data = run_match(files=files, datasource="tmdb")
+    by_name = {Path(r["original"]).name: r for r in data["results"]}
+
+    assert by_name["Inception.mkv"]["pinned"] is True                   # exact: consent
+    assert by_name["Inception.mkv"]["metadata"]["imdbid"] == "tt1375666"
+    assert by_name["Breaking.Bad.S01E01.mkv"]["matched"] is True
+    assert by_name["Breaking.Bad.S01E01.mkv"]["pinned"] is False        # legacy: used, not consent
+    assert store_activity == {"reads": 1, "writes": 0}
+
+
+class NoShows:
+    """TVmaze, answering nothing — so the fallback search stays offline."""
+
+    async def search_shows(self, query):
+        return []
+
+
+def test_a_choice_made_between_two_matches_is_seen_by_the_second(store_activity, monkeypatch):
+    monkeypatch.setattr(main, "tvmaze", NoShows())
+    first = run_match(files=[episode_file()], datasource="tmdb")["results"][0]
+    remember()                                         # somebody picks, elsewhere
+    second = run_match(files=[episode_file()], datasource="tmdb")["results"][0]
+
+    assert first["matched"] is False
+    assert second["pinned"] is True
+
+
+def test_a_pick_is_written_once_and_joins_the_matchs_own_snapshot(store_activity):
+    run_match(files=[episode_file()], datasource="tmdb",
+              selected_show_id=1396, selected_show_name="Breaking Bad")
+
+    assert store_activity["writes"] == 1
+    assert load_aliases()[BB_KEY]["id"] == 1396
+
+
+# ── CS-011: an id in the name and a remembered choice ────────────────────
+
+class InceptionById(StubTMDb):
+    async def find_by_imdb_id(self, imdb_id):
+        return {"movie_results": [{"id": 27205}]} if imdb_id == "tt1375666" else {}
+
+    async def get_movie_details(self, movie_id):
+        return {"id": movie_id, "title": "Inception", "release_date": "2010-07-16",
+                "imdb_id": "tt1375666", "belongs_to_collection": None}
+
+
+def inception_file(**ids):
+    return dict(movie_file(clean_name="Inception", year=2010,
+                           path="/media/movies/Inception (2010) [imdbid-tt1375666].mkv"),
+                provider_ids=ids)
+
+
+def test_a_remembered_choice_for_another_record_holds_a_file_that_names_its_own(monkeypatch):
+    monkeypatch.setattr(main, "tmdb", InceptionById())
+    remember("Inception", {**MOVIE_ALIAS, "id": "tt9999999", "name": "Something Else"},
+             "movie", 2010)
+
+    result = run_match(files=[inception_file(imdb="tt1375666")], datasource="tmdb")["results"][0]
+
+    assert result["matched"] is True and result["metadata"]["tmdbid"] == 27205
+    assert result["pinned"] is False
+    assert (result["decision"], result["reason_codes"]) == ("review", ["id_conflict"])
+    assert "a remembered choice names 'Something Else' instead" in result["reason"]
+
+
+def test_a_remembered_choice_for_the_same_record_is_still_consent(monkeypatch):
+    monkeypatch.setattr(main, "tmdb", InceptionById())
+    remember("Inception", {"media": "movie", "datasource": "tmdb", "id": 27205,
+                           "name": "Inception", "year": 2010}, "movie", 2010)
+
+    result = run_match(files=[inception_file(imdb="tt1375666")], datasource="tmdb")["results"][0]
+
+    assert result["pinned"] is True
+    assert (result["decision"], result["reason_codes"]) == ("confirmed", [])
+
+
+def test_resolving_by_id_remembers_nothing(monkeypatch):
+    """Only a pick is remembered. An id read from a name is not one."""
+    monkeypatch.setattr(main, "tmdb", InceptionById())
+
+    run_match(files=[inception_file(imdb="tt1375666")], datasource="tmdb")
+
+    assert load_aliases() == {}
+
+
+def test_a_pick_in_an_id_group_is_remembered_for_that_record_only(monkeypatch):
+    monkeypatch.setattr(main, "tmdb", InceptionById())
+
+    run_match(files=[inception_file(imdb="tt1375666")], datasource="tmdb",
+              selected_movie_id="tt1375666", selected_movie_source="omdb")
+
+    assert list(load_aliases()) == [context_key("Inception", "movie", 2010, "imdb:tt1375666")]
+    assert lookup_alias("Inception", "movie", 2010) == (None, False)   # not for the bare title
+
+
+def test_a_pick_that_overrode_the_id_stays_in_force_and_is_not_a_conflict(monkeypatch):
+    """The user looked at a file that names tt1375666 and chose another
+    record for it. The next match must not hold it for disagreeing with its
+    own id — that disagreement is exactly what the pick settled."""
+    monkeypatch.setattr(main, "tmdb", InceptionById())
+    files = [inception_file(imdb="tt1375666")]
+    run_match(files=files, datasource="tmdb",
+              selected_movie_id="tt1375666", selected_movie_source="omdb")
+    provider_cache.clear()
+
+    again = run_match(files=files, datasource="tmdb")["results"][0]
+
+    assert again["pinned"] is True
+    assert again["metadata"]["datasource"] == "omdb"
+    assert (again["decision"], again["reason_codes"]) == ("confirmed", [])

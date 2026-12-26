@@ -7,17 +7,48 @@
     <link rel="icon" type="image/png" href="/CineSort.png">
     <!-- Apply saved theme before first paint to avoid a flash of the wrong theme.
          Only "dark" and "light" ship; a previously-saved "aurora" falls back to dark. -->
-    <script>
-        try {
-            var _p = JSON.parse(localStorage.getItem("cinesort.prefs.v1") || "{}");
-            if (_p && ["dark", "light"].indexOf(_p.theme) !== -1)
-                document.documentElement.setAttribute("data-theme", _p.theme);
-        } catch (e) {}
-    </script>
+    <script src="/static/theme.js"></script>
     <link rel="stylesheet" href="/static/tokens.css">
     <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+    <!-- ═══ Sign-in ═══ shown by app.js when the server asks for the password;
+         it covers the app, which stays inert underneath until then. -->
+    <div class="login-screen hidden" id="login-screen">
+        <header class="login-bar">
+            <div class="logo-tile" aria-hidden="true">
+                <img src="/static/logo_tile.png" alt="" width="26" height="26">
+            </div>
+            <span class="app-name">CineSort</span>
+        </header>
+        <main class="login-main">
+            <img class="login-logo" src="/CineSort.png" alt="CineSort logo" width="128" height="128">
+            <div class="login-heading">
+                <h1>CineSort</h1>
+                <p>Enter the password for this server to continue.</p>
+            </div>
+            <form class="login-form" id="login-form">
+                <label for="login-password">Password</label>
+                <div class="login-row">
+                    <input type="password" id="login-password" class="glass-input"
+                           autocomplete="current-password" spellcheck="false" required>
+                    <button type="submit" class="glass-btn btn-primary" id="login-submit">Unlock</button>
+                </div>
+                <label class="cb-label login-keep">
+                    <input type="checkbox" id="login-keep" checked>
+                    <span>Keep this device signed in</span>
+                </label>
+                <p class="login-error" id="login-error" role="alert"></p>
+            </form>
+            <p class="login-help">
+                First time here? The password was written to CineSort's log when
+                this page first opened — in Docker, <code>docker logs cinesort</code>.
+                You can change it afterwards in Settings.
+            </p>
+        </main>
+        <footer class="login-footer">Media Organizer · running on your own server</footer>
+    </div>
+
     <div class="app">
         <!-- ═══ App bar ═══ -->
         <header class="appbar">

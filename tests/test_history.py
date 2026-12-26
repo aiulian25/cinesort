@@ -803,3 +803,90 @@ def test_the_history_api_serves_the_snapshot(recorded):
     row = next(r for r in body["history"] if r["id"] == "e1")
     assert row["naming"]["bindings"]["vf"] == "1080p"
     assert row["naming"]["action"] == "move"
+
+
+# ── CS-021: undoing a rename forgets what the file was remembered as ─────
+
+def renamed_and_remembered(tmp_path, monkeypatch, store, names):
+    """Really rename files through the worker, record them in history and in
+    the match store, and return (sources, destinations)."""
+    import asyncio
+    from app.core import match_store
+    from app.core.renamer import RenameAction
+
+    monkeypatch.setenv("CINESORT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv(match_store.ENABLE_KEY, "1")
+    monkeypatch.setattr(main, "history", store)
+    incoming, organized = tmp_path / "incoming", tmp_path / "library"
+    incoming.mkdir()
+    operations = []
+    for number, name in enumerate(names, start=1):
+        source = incoming / name
+        source.write_bytes(b"x" * (10 + number))
+        operations.append({
+            "original": str(source), "new_path": str(organized / f"Show - S01E0{number}.mkv"),
+            "confirmed_match": True,
+            "metadata": {"show": "Show", "show_id": "42", "datasource": "tmdb",
+                         "season": 1, "episode": number, "title": f"Episode {number}"}})
+    results, entries = main._rename_sync(operations, RenameAction.MOVE, "batch-9",
+                                         None, None, store.journal, store.library)
+    store.add_batch(entries)
+    main._remember_renamed(operations, results, RenameAction.MOVE)
+    assert match_store.count() == len(names)
+    return [op["original"] for op in operations], [result["destination"] for result in results]
+
+
+def test_undoing_a_batch_forgets_every_file_it_put_back(tmp_path, monkeypatch, store):
+    import asyncio
+    from app.core import match_store
+
+    sources, destinations = renamed_and_remembered(
+        tmp_path, monkeypatch, store, ["a.mkv", "b.mkv"])
+
+    undone = asyncio.run(main.undo_batch("batch-9"))
+
+    assert undone["success"] == 2
+    assert all(Path(source).is_file() for source in sources)
+    assert match_store.load() == {}
+
+
+def test_undoing_one_rename_forgets_that_file_only(tmp_path, monkeypatch, store):
+    import asyncio
+    from app.core import match_store
+
+    _sources, destinations = renamed_and_remembered(
+        tmp_path, monkeypatch, store, ["a.mkv", "b.mkv"])
+    first = next(entry for entry in store.get_recent(10) if entry.destination == destinations[0])
+
+    asyncio.run(main.undo_operation(first.id))
+
+    assert list(match_store.load()) == [destinations[1]]
+
+
+def test_an_undo_that_is_refused_forgets_nothing(tmp_path, monkeypatch, store):
+    import asyncio
+    from app.core import match_store
+
+    _sources, destinations = renamed_and_remembered(tmp_path, monkeypatch, store, ["a.mkv"])
+    Path(destinations[0]).write_bytes(b"replaced by something else since")
+    entry = store.get_recent(10)[0]
+
+    with pytest.raises(main.HTTPException):
+        asyncio.run(main.undo_operation(entry.id))
+
+    assert list(match_store.load()) == destinations
+
+
+def test_a_store_failure_during_undo_does_not_fail_the_undo(tmp_path, monkeypatch, store):
+    import asyncio
+    from app.core import match_store
+
+    sources, _destinations = renamed_and_remembered(tmp_path, monkeypatch, store, ["a.mkv"])
+
+    def broken(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(match_store, "write_private", broken)
+    undone = asyncio.run(main.undo_batch("batch-9"))
+
+    assert undone["success"] == 1 and Path(sources[0]).is_file()

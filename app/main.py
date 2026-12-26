@@ -37,10 +37,10 @@ from app import __version__
 from app.core.detector import (
     detect, MediaType, is_video_file, is_subtitle_file, is_sample_or_extra,
     VIDEO_EXTENSIONS, SUBTITLE_EXTENSIONS, AUDIO_EXTENSIONS,
-    extract_subtitle_lang_tag, normalize_subtitle_tag,
+    extract_subtitle_lang_tag, ids_disagree, normalize_subtitle_tag,
 )
 from app.core.matcher import (
-    cascade_breakdown, name_similarity, normalize, METRIC_LABELS,
+    cascade_breakdown, name_similarity, normalize, years_conflict, METRIC_LABELS,
 )
 from app.core.formatter import (
     apply_template, build_new_path, EmptyName, MAX_NAME_BYTES,
@@ -58,8 +58,11 @@ from app.core import scope
 from app.core import planner
 from app.core.journal import Journal
 from app.core.auth import (
-    TOKEN_HEADER, TOKEN_QUERY, check_request, instance_id, redact_token,
+    SIGN_IN_PATH, SIGN_IN_REQUIRED, TOKEN_HEADER, TOKEN_QUERY, check_request,
+    instance_id, redact_token, sign_in_enabled,
 )
+from app.core import login
+from app.core import decision
 from app.core import config as user_config
 from app.core.config import (load_config, save_config, read_config_status,
                              read_file_keys, config_file, snapshot_environment,
@@ -72,12 +75,15 @@ from app.core import profiles as org_profiles
 from app.core import media_probe
 from app.core import capacity
 from app.core import checksums
+from app.core import corrections
+from app.core import match_store
 from app.core import episode_orders
 from app.core import episode_orders
 from app.core import inventory as library_inventory
 from app.core.aliases import (
     context_key, forget_alias, load_aliases, lookup_alias, save_alias,
 )
+from app.core import sidecar
 from app.core.sidecar import write_sidecars_for
 from app.api.tmdb import TMDbClient
 from app.api.tvmaze import TVMazeClient
@@ -87,7 +93,7 @@ from app.api.fingerprint import AcoustIDClient
 from app.core import fingerprint as audio_fingerprint
 from app.api import retry
 from app.api.retry import with_retry
-from app.core.cache import cached, provider_cache
+from app.core.cache import cached as _cached, job_local, provider_cache
 from datetime import datetime, timedelta
 import csv
 import io
@@ -138,11 +144,27 @@ async def enforce_trust_boundary(request: Request, call_next):
         token_header=request.headers.get(TOKEN_HEADER),
         token_param=request.query_params.get(TOKEN_QUERY),
         client_host=request.client.host if request.client else None,
+        session=_session_token,
     )
     if refusal is not None:
         status_code, detail = refusal
-        return JSONResponse({"detail": detail}, status_code=status_code)
+        # sign_in is what tells the page to show its sign-in screen rather
+        # than an error it cannot act on.
+        return JSONResponse({"detail": detail, "sign_in": refusal == SIGN_IN_REQUIRED},
+                            status_code=status_code)
     return await call_next(request)
+
+
+def _session_token() -> Optional[str]:
+    """The token a signed-in page holds. The password behind it is created
+    here, the first time a client needs to sign in, and shown this once."""
+    generated = login.ensure_password()
+    if generated:
+        print(f"[cinesort] Sign-in password, generated and shown only this once: {generated}\n"
+              f"[cinesort]   Change it in Settings > Access password. Lost it? Delete "
+              f"{login.password_file()} and reload the page for a new one.",
+              file=sys.stderr, flush=True)
+    return login.session_token()
 
 
 # One ceiling for every list a batch carries, and the same number the library
@@ -220,6 +242,50 @@ def _too_large(max_bytes: int) -> dict:
 app.add_middleware(LimitRequestBody, max_bytes=MAX_REQUEST_BYTES)
 
 
+# On every response, not only the page: a stylesheet, a poster or a JSON
+# answer is as open to type-sniffing, framing and cross-site embedding as the
+# document that links to it.
+RESPONSE_HEADERS = {
+    # The filenames in these answers are not content to sniff a type from.
+    "X-Content-Type-Options": "nosniff",
+    # Belt to frame-ancestors' braces, for anything that predates CSP.
+    "X-Frame-Options": "DENY",
+    # A poster URL or a release link must not carry the local path of this
+    # instance to another host.
+    "Referrer-Policy": "no-referrer",
+    # Another site's page cannot pull these answers in as a script or image.
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
+
+
+class SecureResponseHeaders:
+    """Stamp RESPONSE_HEADERS on every answer, refusals included. Added last
+    so it is outermost: what the trust boundary or the size limit sends back
+    passes through it too."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def stamped(message):
+            if message["type"] == "http.response.start":
+                present = {name.lower() for name, _value in message.get("headers", [])}
+                message.setdefault("headers", []).extend(
+                    (name.lower().encode(), value.encode())
+                    for name, value in RESPONSE_HEADERS.items()
+                    if name.lower().encode() not in present)
+            await send(message)
+
+        await self.app(scope, receive, stamped)
+
+
+app.add_middleware(SecureResponseHeaders)
+
+
 class RedactTokenFromAccessLog(logging.Filter):
     """Keep the API token out of every access-log line.
 
@@ -281,6 +347,9 @@ match_progress = {"active": False, "current": 0, "total": 0, "group": "", "files
 # for a long-running show, not to saturate the API. Measured on a 39-season
 # show: 4.38 s serial.
 SEASON_FETCH_CONCURRENCY = 6
+# Title groups matched side by side. What actually bounds the load on a
+# provider is retry.PROVIDER_CONCURRENCY, which every group shares.
+MATCH_GROUP_WORKERS = 4
 
 # Same pattern for the current /api/rename run (GET /api/rename-progress).
 # The Rename button is disabled while a run is in flight, so a single
@@ -306,19 +375,20 @@ scan_progress = {"active": False, "seen": 0, "media": 0, "skipped": 0, "cancel_r
 # form posting anywhere else. Those close the exfiltration and clickjacking
 # routes an injected fragment would otherwise have.
 #
-# What it does NOT stop: 'unsafe-inline' for scripts is still required, because
-# the UI binds behaviour through inline handler attributes (onclick="R.foo(3)")
-# and the theme bootstrap in index.html runs inline. So this is not a backstop
-# for DOM injection — escaping in static/escape.js is. Removing the inline
-# handlers is what would let 'unsafe-inline' go, and that is a rewrite of the
-# view layer rather than part of this fix.
+# Script runs only from this origin's own files: no inline <script>, no
+# on<event> attributes (the page declares handlers in data-on-<event> and
+# app.js dispatches them), so an injected fragment cannot bring script with
+# it. Escaping in static/escape.js is still the first line; this is the second.
+#
+# Styles still allow 'unsafe-inline': the renderer writes style="" attributes
+# throughout. That lets an injected fragment restyle the page, not run code.
 #
 # img-src allows https and data: because posters come from whatever host the
 # metadata provider named; connect-src is self because every fetch the UI makes
 # is to this backend.
 CONTENT_SECURITY_POLICY = "; ".join((
     "default-src 'self'",
-    "script-src 'self' 'unsafe-inline'",
+    "script-src 'self'",
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' https: data:",
     "connect-src 'self'",
@@ -333,13 +403,6 @@ DOCUMENT_HEADERS = {
     # no-cache so the HTML (which references the asset URLs) is always revalidated.
     "Cache-Control": "no-cache",
     "Content-Security-Policy": CONTENT_SECURITY_POLICY,
-    # The filenames in this page are not content to sniff a type from.
-    "X-Content-Type-Options": "nosniff",
-    # Belt to frame-ancestors' braces, for anything that predates CSP.
-    "X-Frame-Options": "DENY",
-    # A poster URL or a release link must not carry the local path of this
-    # instance to another host.
-    "Referrer-Policy": "no-referrer",
 }
 
 
@@ -411,6 +474,12 @@ class MatchRequest(BaseModel):
     # it applies to every file in the request, which is what the CLI's
     # --show-id/--movie-id mean ("these files are this title").
     selected_group: Optional[str] = None
+    # Look every file up again, whatever was remembered for it.
+    fresh: bool = False
+    # Leave out the move-only conflict list. A caller that asks /api/plan for
+    # the action it will really use — as the page always does — would only
+    # throw it away, after the disk had been asked about every destination.
+    skip_conflicts: bool = False
     selected_show_id: Optional[int] = None  # User-selected show ID (bypasses search)
     selected_show_name: Optional[str] = None  # User-selected show name
     # Which provider that id belongs to, when it is not this request's own
@@ -509,6 +578,10 @@ class RenameOperation(BaseModel):
     template: Optional[str] = None
     confidence: Optional[float] = None
     datasource: Optional[str] = None
+    # The destination is what the match produced for this file — not a name
+    # typed by hand, and not a row from an imported plan. Only then is the
+    # identity worth remembering for the file (core/match_store.py).
+    confirmed_match: bool = False
     # What the name was rendered from (_naming_snapshot). Carried so history
     # can reproduce this exact name later; shaped by this app, bounded again
     # on the way in.
@@ -543,14 +616,19 @@ class RenameRequest(BaseModel):
 class SettingsRequest(BaseModel):
     """Keys sent by the Settings modal. Empty string = keep current key
     unchanged (blank = keep); a non-empty value replaces it. Removal is
-    explicit via clear_tmdb/clear_omdb — never via a blank field, so a key can
-    never be wiped by accident. (For the language field, empty = clear back to
-    TMDb's default English.)"""
+    explicit via clear_tmdb/clear_omdb/clear_acoustid — never via a blank
+    field, so a key can never be wiped by accident. (For the language field,
+    empty = clear back to TMDb's default English.)"""
     tmdb_key: str = ""
     omdb_key: str = ""
+    # The page has always sent these two. They were missing here, so the
+    # request model dropped them without a word: the AcoustID key typed into
+    # Settings was never written, and the save still answered "success".
+    acoustid_key: str = ""
     tmdb_language: str = ""
     clear_tmdb: bool = False   # explicit "Remove key" from the Settings UI
     clear_omdb: bool = False
+    clear_acoustid: bool = False
 
     # Runtime tuning. None = leave unchanged, so a Settings save that only
     # touches an API key cannot silently rewrite a threshold.
@@ -562,6 +640,7 @@ class SettingsRequest(BaseModel):
     # is closed. Stored server-side so the Electron shell and the page agree on
     # one value, the same way every other preference works.
     keep_in_tray: Optional[bool] = None
+    remember_matches: Optional[bool] = None
 
     @field_validator("low_confidence", "review_confidence")
     @classmethod
@@ -596,7 +675,7 @@ class SettingsRequest(BaseModel):
                 "The low-confidence threshold must be below the review threshold.")
         return self
 
-    @field_validator("tmdb_key", "omdb_key")
+    @field_validator("tmdb_key", "omdb_key", "acoustid_key")
     @classmethod
     def validate_key(cls, v: str) -> str:
         import re
@@ -650,6 +729,17 @@ def _file_entry(p: Path) -> dict:
         "audio": det.audio,
         "edition": det.edition,
         "part": det.part,
+        # Evidence kept beside the search name (video and subtitles): the
+        # episode's own title, where the year was read, and what a folder
+        # said when it disagreed with the filename.
+        "episode_title": det.episode_title,
+        "year_source": det.year_source,
+        "title_candidates": det.title_candidates or None,
+        # Provider ids read from the name or its title folder, and what the
+        # folder says when it names a different record.
+        "provider_ids": det.provider_ids or None,
+        "provider_id_source": det.provider_id_source,
+        "provider_id_conflict": det.provider_id_conflict or None,
         # Music-only fields (None for video/subtitles). `artist`/`album`/
         # `track`/`title` are the CHOSEN values; the two evidence sources
         # behind them travel with them so the UI can show both and the user
@@ -662,6 +752,54 @@ def _file_entry(p: Path) -> dict:
         "filename_evidence": det.filename_evidence or None,
         "tag_conflicts": det.tag_conflicts or None,
     }
+
+
+# Video entries only: a subtitle is renamed after its video, and audio has
+# tags of its own.
+def _wants_local_ids(entry: dict) -> bool:
+    return (entry.get("media_type") in ("movie", "series")
+            and Path(entry["path"]).suffix.lower() in VIDEO_EXTENSIONS)
+
+
+def _sidecar_of(entry: dict) -> tuple:
+    """(path, root element) of the .nfo that would identify this entry —
+    whether or not it exists yet — or (None, None)."""
+    if not _wants_local_ids(entry):
+        return None, None
+    show_title = entry.get("clean_name") if entry["media_type"] == "series" else None
+    return sidecar.nfo_for(Path(entry["path"]), show_title)
+
+
+def _add_local_ids(entries: list[dict]) -> list[dict]:
+    """Add the ids a sidecar .nfo gives each video entry, in place. Blocking —
+    call in a worker.
+
+    One pass over a scan, so a show's tvshow.nfo is read once however many
+    episodes sit under it. An id in the name or on its folder still comes
+    first; a sidecar that names a DIFFERENT record is recorded as a conflict
+    beside it rather than chosen between. `nfo_identity` is what the sidecar
+    was when it was read (None when there is none), so the watch loop can
+    tell that one has been added or corrected since.
+    """
+    read: dict = {}
+    for entry in entries:
+        nfo_path, root_tag = _sidecar_of(entry)
+        if nfo_path is None:
+            continue
+        if nfo_path not in read:
+            read[nfo_path] = (describe_path(nfo_path),
+                              sidecar.read_nfo_ids(nfo_path, root_tag))
+        entry["nfo_identity"], local_ids = read[nfo_path]
+        if not local_ids:
+            continue
+        named = entry.get("provider_ids")
+        if not named:
+            entry["provider_ids"] = local_ids
+            entry["provider_id_source"] = sidecar.SOURCE_NFO
+        elif ids_disagree(named, local_ids) and not entry.get("provider_id_conflict"):
+            entry["provider_id_conflict"] = local_ids
+            entry["provider_id_conflict_source"] = sidecar.SOURCE_NFO
+    return entries
 
 
 def _complete_file_entries(files: list[dict]) -> list[dict]:
@@ -686,6 +824,9 @@ def _complete_file_entries(files: list[dict]) -> list[dict]:
         # episode number is a decision, not a gap to fill.
         detected.update({key: value for key, value in entry.items()
                          if value is not None})
+        # Only what detection filled in: an entry the caller sent whole says
+        # what it says, sidecar or not.
+        _add_local_ids([detected])
         completed.append(detected)
     return completed
 
@@ -820,6 +961,7 @@ def _scan_dir_sync(path: str, recursive: bool, progress: dict = None,
         if prog.get("cancel_requested"):
             raise ScanCancelled()
         files.append(_file_entry(p))
+    _add_local_ids(files)
     return {"count": len(files), "files": files, "skipped": prog["skipped"]}
 
 
@@ -872,6 +1014,7 @@ def _scan_batch_sync(path_list: list[str], recursive: bool,
             # Post-dedupe count = the rows the user will actually get.
             scan_progress["media"] += 1
             files.append(_file_entry(t))
+    _add_local_ids(files)
     return {"count": len(files), "files": files, "skipped": scan_progress["skipped"]}
 
 
@@ -1333,12 +1476,37 @@ def _thresholds() -> tuple[float, float]:
             _threshold_env("CINESORT_REVIEW_CONFIDENCE", DEFAULT_REVIEW_CONFIDENCE))
 
 
-def _query_variants(name: str, year: Optional[int]) -> list[tuple[str, Optional[int]]]:
-    """Progressively-trimmed search queries, most specific first.
+# How many queries one title may cost, the full title included. Chosen on the
+# development examples in tests/fixtures/matching/ranking_examples.json: four
+# reaches every title there that a shorter query can find (a stray trailing
+# word or two), and a title that needs more than two words removed is a
+# different title.
+MAX_QUERY_VARIANTS = 4
+# Words a query must never be reduced to: every catalogue is full of titles
+# that start with them, so the results say nothing about the file.
+GENERIC_QUERY_WORDS = frozenset({
+    "the", "a", "an", "of", "and", "in", "on", "to",
+    "le", "la", "les", "un", "une", "de", "du", "des",
+    "el", "los", "las", "il", "lo", "der", "die", "das",
+})
+# A trailing word that says WHICH title: a sequel number, a region, a year.
+# Dropping one turns the query into a search for a different work.
+_SEQUEL_OR_REGION_RE = re.compile(
+    r"\d+|[ivx]{1,4}|us|uk|au|nz|part|vol|volume|season", re.IGNORECASE)
 
-    Detection sometimes leaves release-group noise or stray tokens in the
-    cleaned name, so a single exact query can miss. We try the full name (with
-    year), then without the year, then drop trailing tokens one at a time.
+
+def _is_identity_marker(word: str) -> bool:
+    return _SEQUEL_OR_REGION_RE.fullmatch(word) is not None
+
+
+def _query_variants(name: str, year: Optional[int]) -> list[tuple[str, Optional[int]]]:
+    """The queries to try for one title, most specific first.
+
+    The full name with its year, then without, then with trailing words
+    removed one at a time — detection sometimes leaves a release token on the
+    end. Three things stop the trimming: the budget, a word that identifies
+    the work (trimming "Iron Tide 3" finds the first film, which is not a
+    near miss), and reaching nothing but generic words ("The").
     """
     name = (name or "").strip()
     variants: list[tuple[str, Optional[int]]] = []
@@ -1357,7 +1525,12 @@ def _query_variants(name: str, year: Optional[int]) -> list[tuple[str, Optional[
 
     tokens = name.split()
     for cut in range(len(tokens) - 1, 0, -1):
-        add(" ".join(tokens[:cut]), None)
+        if len(variants) >= MAX_QUERY_VARIANTS or _is_identity_marker(tokens[cut]):
+            break
+        kept = tokens[:cut]
+        if all(word.lower() in GENERIC_QUERY_WORDS for word in kept):
+            break
+        add(" ".join(kept), None)
 
     return variants
 
@@ -1387,8 +1560,8 @@ _FAILURE_WORDING = {
     retry.RATE_LIMIT: "{provider} is rate-limiting this app — try again in a "
                       "minute ({detail}).",
     retry.TIMEOUT: "{provider} did not answer in time ({detail}).",
-    retry.UNAVAILABLE: "{provider} is having a problem on their side "
-                       "({detail}).",
+    retry.UNAVAILABLE: "{provider} is having a problem on their side — nothing "
+                       "to change here; try again shortly ({detail}).",
     retry.MALFORMED: "{provider} answered with something this app could not "
                      "read ({detail}).",
     retry.NETWORK: "{provider} could not be reached ({detail}).",
@@ -1417,8 +1590,11 @@ def _provider_failure(provider: str, exc: Exception) -> dict:
 
 async def _cascade_search(search_coro, query: str, year: Optional[int],
                           provider: str = "provider"):
-    """Return `(results, failures)` — the first non-empty result set across the
-    trimmed query variants, plus every failure encountered on the way.
+    """Return `(results, failures)` — the first result set that contains
+    something resembling the title, across the query variants, plus every
+    failure encountered on the way. When no query finds anything that
+    resembles it, the first non-empty set is returned as before: the caller
+    scores it against the original name and it will not score well.
 
     `search_coro(q, y)` is an async callable returning a list. A transient
     failure on one variant (network blip, rate limit) is swallowed so the next
@@ -1432,6 +1608,7 @@ async def _cascade_search(search_coro, query: str, year: Optional[int],
     "no results" row.
     """
     failures: list[dict] = []
+    implausible: list = []
     for q, y in _query_variants(query, year):
         try:
             # One transparent retry for rate limits / timeouts (retry.py) —
@@ -1448,19 +1625,420 @@ async def _cascade_search(search_coro, query: str, year: Optional[int],
             if failure["fatal"]:
                 break
             results = []
-        if results:
+        if not results:
+            continue
+        if any(_resembles(query, result) for result in results):
             return results, failures
-    return [], failures
+        # Something came back and none of it looks like the title: a broader
+        # query may still find it. Kept in case nothing better does.
+        implausible = implausible or results
+    return implausible, failures
 
 
-def _disambiguate_by_year(shows: list, year: Optional[int]) -> list:
-    """If several same-named shows come back but the filename carries a year,
-    prefer the single candidate whose year matches — avoids a needless prompt.
-    Falls back to the full list when 0 or >1 candidates match."""
+def _titles_of(result) -> list:
+    """The titles a search result goes by — display and original — whatever
+    the provider calls them. Empty for a result that has none to compare."""
+    names = (getattr(result, "title", None), getattr(result, "name", None),
+             getattr(result, "original_title", None))
+    return [name for name in names if isinstance(name, str) and name]
+
+
+def _title_support(name: str, result) -> float:
+    """How well a result's title identifies `name`: the matcher's own title
+    identity, against whichever of its titles fits best."""
+    titles = _titles_of(result)
+    if not titles:
+        return 0.0
+    return cascade_breakdown(
+        file_name=name, file_season=None, file_episode=None, file_absolute=None,
+        file_year=None, meta_name=titles[0],
+        meta_original_name=titles[1] if len(titles) > 1 else None)["identity"]
+
+
+def _resembles(name: str, result) -> bool:
+    """Is this result plausibly the title asked for? Always judged against the
+    ORIGINAL name, never the shortened query that happened to find it. A
+    result with no title to compare is given the benefit of the doubt."""
+    if not _titles_of(result):
+        return True
+    return _title_support(name, result) >= _thresholds()[1]
+
+
+# How far ahead of the runner-up the best candidate has to be before it is
+# chosen without asking. Chosen on the development examples: 0.25 lets a
+# title win over ones that merely contain it (gap 0.35 and up) and over the
+# other year of a remake when the file states its year (0.27), and still asks
+# about titles a letter or a plural apart (0.14 to 0.20). Lower, and those are
+# decided by list order; higher, and a stated year stops settling a remake.
+MIN_CHOICE_GAP = 0.25
+
+
+# ── Episode titles as evidence ────────────────────────────────────────────
+#
+# A filename often carries the episode's own title after its number. Within
+# one show it says whether the NUMBER is right; across lookalike shows it
+# says which show the files are from. Both uses need the title to mean
+# something: every show has a "Pilot".
+
+# How alike two episode titles must be to count as the same title.
+TITLE_AGREEMENT = 0.85
+# Distinct positions whose title agrees with ONE candidate only, before that
+# candidate is taken without asking. One could be a coincidence.
+MIN_DISTINCT_AGREEMENTS = 2
+# Lookalike shows whose seasons may be fetched to compare titles.
+MAX_VERIFIED_CANDIDATES = 3
+GENERIC_EPISODE_TITLES = frozenset({
+    "pilot", "episode", "finale", "premiere", "season finale", "series finale",
+    "season premiere", "series premiere", "special", "christmas special", "tba", "tbd",
+    "untitled", "part", "chapter",
+})
+_NUMBERED_TITLE_RE = re.compile(r"(?:episode|part|chapter|ep|#)?\s*#?\d+")
+MIN_DISTINCTIVE_TITLE_LENGTH = 3
+
+AGREES = "agrees"
+POINTS_ELSEWHERE = "elsewhere"
+DIFFERS = "differs"
+NOT_COMPARABLE = "not_comparable"
+
+
+def _is_distinctive_title(title: Optional[str]) -> bool:
+    """Could this episode title tell two episodes, or two shows, apart?"""
+    bare = normalize(title or "")
+    if len(bare) < MIN_DISTINCTIVE_TITLE_LENGTH or bare in GENERIC_EPISODE_TITLES:
+        return False
+    return _NUMBERED_TITLE_RE.fullmatch(bare) is None
+
+
+def _titles_agree(file_title: str, provider_title: Optional[str]) -> bool:
+    return bool(provider_title) and name_similarity(file_title, provider_title) >= TITLE_AGREEMENT
+
+
+def _title_evidence(f: dict, episode: dict, se_index: dict) -> dict:
+    """What a file's own episode title says about the episode it was
+    numbered as: agrees, clearly belongs to ONE other fetched episode, merely
+    differs, or cannot be compared (no title, a generic one, a range, or a
+    provider with no title for the episode — a translation gap is not a
+    disagreement)."""
+    title = f.get("episode_title")
+    if (not _is_distinctive_title(title) or _is_episode_range(f)
+            or not episode.get("title")):
+        return {"agreement": NOT_COMPARABLE}
+    evidence = {"file_title": title, "episode_title": episode["title"]}
+    if _titles_agree(title, episode["title"]):
+        return {**evidence, "agreement": AGREES}
+    named = [position for position, other in se_index.items()
+             if other is not episode and _titles_agree(title, other.get("title"))]
+    if len(named) != 1:
+        return {**evidence, "agreement": DIFFERS}
+    return {**evidence, "agreement": POINTS_ELSEWHERE, "points_to": list(named[0]),
+            "points_to_title": se_index[named[0]]["title"]}
+
+
+def _title_position_note(f: dict, episode: dict, evidence: dict) -> dict:
+    """The hold for a file whose title names another episode. The numbering
+    in the name is NOT replaced — which of the two is wrong is not knowable
+    from here — so the row is held with both named."""
+    if evidence["agreement"] != POINTS_ELSEWHERE:
+        return {}
+    numbered = episode_orders.format_position(episode["season"], episode["episode"])
+    named = episode_orders.format_position(*evidence["points_to"])
+    return {"reason": (f"The file is numbered {numbered} ('{episode['title']}') but its "
+                       f"title '{evidence['file_title']}' is {named}'s."),
+            "reason_codes": [decision.TITLE_POSITION_CONFLICT]}
+
+
+def _titled_positions(group_files: list) -> dict:
+    """position → the distinctive episode title the group's files give it.
+
+    Two encodes of one episode are one piece of evidence, not two; a position
+    whose files disagree about its title is no evidence at all.
+    """
+    claimed: dict = {}
+    disputed: set = set()
+    for f in group_files:
+        title = f.get("episode_title")
+        if (not _is_distinctive_title(title) or _is_episode_range(f)
+                or f.get("season") is None or f.get("episode") is None):
+            continue
+        position = (f["season"], f["episode"])
+        if position in claimed and not _titles_agree(title, claimed[position]):
+            disputed.add(position)
+        claimed.setdefault(position, title)
+    return {position: title for position, title in claimed.items()
+            if position not in disputed}
+
+
+async def _episode_titles(source: str, show_id, seasons: set) -> dict:
+    """position → title for the given seasons of one show. Uses the same
+    cache entries the match itself reads, so the show that is finally chosen
+    costs nothing more."""
+    if source == "tvmaze":
+        try:
+            listed = await cached(("tvmaze", "episodes", show_id),
+                                  lambda: with_retry(lambda: tvmaze.get_episodes(show_id)))
+        except Exception:
+            return {}
+        return {(e.season, e.episode): e.title for e in listed if e.season in seasons}
+    episodes, _failed = await _fetch_seasons(
+        show_id, [{"season_number": number} for number in sorted(seasons)])
+    return {(e["season"], e["episode"]): e["title"] for e in episodes}
+
+
+async def _verified_by_titles(prompt: dict, group_files: list, template: str) -> Optional[dict]:
+    """The candidate of `prompt` that the group's episode titles identify, or
+    None — after noting on every shortlisted candidate how many titles agree
+    and disagree with it, so the question can show its evidence.
+
+    Only the seasons the files name are fetched, for at most
+    MAX_VERIFIED_CANDIDATES shows. A candidate is chosen when at least
+    MIN_DISTINCT_AGREEMENTS positions agree with it and with no other, and no
+    other candidate has any position of its own: files from two shows in one
+    group, or two shows that share their episode titles, stay a question.
+    """
+    claimed = _titled_positions(group_files)
+    needed = _required_seasons(group_files, None, template)
+    if not claimed or not needed:
+        return None
+
+    shortlist = prompt["candidates"][:MAX_VERIFIED_CANDIDATES]
+    agreeing: dict = {}
+    for candidate in shortlist:
+        titles = await _episode_titles(prompt["source"], candidate["id"], needed)
+        agreeing[candidate["id"]] = {position for position, title in claimed.items()
+                                     if _titles_agree(title, titles.get(position))}
+        known = {position for position in claimed if titles.get(position)}
+        candidate["title_agreements"] = len(agreeing[candidate["id"]])
+        candidate["title_disagreements"] = len(known - agreeing[candidate["id"]])
+
+    own: dict = {}
+    for candidate in shortlist:
+        others = set().union(*(positions for other, positions in agreeing.items()
+                               if other != candidate["id"]))
+        own[candidate["id"]] = agreeing[candidate["id"]] - others
+    with_evidence = [candidate for candidate in shortlist if own[candidate["id"]]]
+    if len(with_evidence) != 1 or len(own[with_evidence[0]["id"]]) < MIN_DISTINCT_AGREEMENTS:
+        return None
+
+    chosen = with_evidence[0]
+    return {**chosen, "source": prompt["source"],
+            "agreed": [{"position": episode_orders.format_position(*position),
+                        "title": claimed[position]}
+                       for position in sorted(own[chosen["id"]])],
+            "over": [candidate["name"] for candidate in shortlist if candidate is not chosen]}
+
+
+def _ranked_shows(shows: list, name: str) -> list:
+    """(support, show) for every show, best first, in an order that does not
+    depend on how the provider listed them."""
+    scored = [(_title_support(name, show), show) for show in shows]
+    return sorted(scored, key=lambda pair: (-pair[0], getattr(pair[1], "year", None) or 0,
+                                            str(getattr(pair[1], "id", ""))))
+
+
+def _has_clear_winner(ranked: list) -> bool:
+    """One show, or one that is both supported and well ahead of the next.
+    Two that are level — the same name twice — is never clear."""
+    if len(ranked) < 2:
+        return bool(ranked)
+    best, second = ranked[0][0], ranked[1][0]
+    return best >= _thresholds()[1] and best - second >= MIN_CHOICE_GAP
+
+
+def _runner_up(ranked: list, source: str) -> Optional[dict]:
+    """The second-best candidate, kept beside an automatic choice so the
+    explanation can say what it was chosen over."""
+    if len(ranked) < 2:
+        return None
+    support, show = ranked[1]
+    return {"id": show.id, "name": _titles_of(show)[0] if _titles_of(show) else "",
+            "year": getattr(show, "year", None), "datasource": source,
+            "closeness": round(support, 3)}
+
+
+def _disambiguate_by_year(shows: list, year: Optional[int], name: str) -> list:
+    """If several shows come back but the filename carries a year, prefer the
+    single candidate whose year matches AND whose title is the one asked for —
+    avoids a needless prompt. Falls back to the full list otherwise.
+
+    The title is checked because a broadened query returns shows that merely
+    share a word: taking the only one from the right year made an unrelated
+    show the answer, with no question asked.
+    """
     if not year or len(shows) <= 1:
         return shows
-    matches = [s for s in shows if getattr(s, "year", None) == year]
+    review_floor = _thresholds()[1]
+    matches = [
+        s for s in shows
+        if getattr(s, "year", None) == year
+        and name_similarity(name, getattr(s, "title", None) or getattr(s, "name", "")) >= review_floor
+    ]
     return matches if len(matches) == 1 else shows
+
+
+# Where an episode's position is written in a filename. A year before it
+# belongs to the show's name; one after it is anybody's guess.
+_EPISODE_MARKER = re.compile(r"s\d{1,2}[ ._-]?e\d{1,3}|\b\d{1,2}x\d{2,3}\b", re.IGNORECASE)
+
+
+def _premiere_year(f: dict) -> Optional[int]:
+    """The year a series file gives for its SHOW, or None.
+
+    `year` on a series file is whatever four digits the detector took for a
+    year. Only some of those are the premiere year a provider can be compared
+    with: "Show.2019.S05E01" and a "Show (2005)" folder name the show; in
+    "Show.2024.05.01" and "Show.S05E01.2019" the year is when that EPISODE
+    was broadcast or released, and a show that began in 2015 is no
+    contradiction of it.
+    """
+    year = f.get("year")
+    if not year or f.get("date"):
+        return None
+    filename = f.get("filename") or ""
+    position = filename.find(str(year))
+    if position < 0:
+        return year          # borrowed from the folder, which names the show
+    marker = _EPISODE_MARKER.search(filename)
+    if marker is None:
+        return None
+    return year if position < marker.start() else None
+
+
+def _year_conflict(file_year, record_year, title: str, verb: str) -> Optional[str]:
+    """Both years in one sentence when they name different releases, else None."""
+    if not years_conflict(file_year, record_year):
+        return None
+    return f"The file says {file_year}; '{title}' {verb} {record_year}."
+
+
+def _merged_notes(*notes: dict) -> dict:
+    """Several {"reason", "reason_codes"} notes about one row, as one."""
+    sentences = [note["reason"] for note in notes if note.get("reason")]
+    codes = [code for note in notes for code in note.get("reason_codes", [])]
+    merged: dict = {}
+    if sentences:
+        merged["reason"] = " ".join(sentences)
+    if codes:
+        merged["reason_codes"] = codes
+    return merged
+
+
+async def _tmdb_find(imdb_id: str) -> dict:
+    """TMDb's records for an IMDb id, or {} when it cannot say."""
+    if not tmdb.enabled:
+        return {}
+    try:
+        return await cached(("tmdb", "find", imdb_id),
+                            lambda: with_retry(lambda: tmdb.find_by_imdb_id(imdb_id))) or {}
+    except Exception as exc:
+        print(f"[WARN] TMDb /find failed for {imdb_id!r}: {_sanitize_error(exc)}",
+              file=sys.stderr)
+        return {}
+
+
+async def _omdb_film(imdb_id: str):
+    """OMDb's FILM for an IMDb id, or None. A series is no use from OMDb: it
+    has no episode list."""
+    if not omdb.enabled:
+        return None
+    try:
+        record = await cached(("omdb", "imdb", imdb_id),
+                              lambda: omdb.get_by_imdb_id(imdb_id))
+    except Exception as exc:
+        print(f"[WARN] OMDb lookup failed for {imdb_id!r}: {_sanitize_error(exc)}",
+              file=sys.stderr)
+        return None
+    return record if record is not None and record.media_type == "movie" else None
+
+
+# Which TMDb /find list holds what, and the field that carries the id to
+# fetch: an episode's own IMDb id resolves to the SHOW it belongs to.
+_FIND_RESULTS = (
+    ("movie_results", "movie", "id"),
+    ("tv_results", "series", "id"),
+    ("tv_episode_results", "series", "show_id"),
+)
+
+
+async def _resolve_detected_id(ids: dict, detected_media: str) -> tuple:
+    """(record, "") for an id read from a name, or (None, why not).
+
+    `record` is {"media", "source", "id"} — the provider that can fetch it and
+    that provider's own id. No title is searched for.
+    """
+    if ids.get("tmdb") is not None:
+        if not tmdb.enabled:
+            return None, (f"The TMDb id {ids['tmdb']} in the name cannot be looked up "
+                          f"without a TMDb key.")
+        # A TMDb number is a film's or a show's; only the file says which.
+        return {"media": detected_media, "source": "tmdb", "id": ids["tmdb"]}, ""
+
+    imdb_id = ids["imdb"]
+    found = await _tmdb_find(imdb_id)
+    for results, media, id_field in _FIND_RESULTS:
+        hits = found.get(results) or []
+        if hits and hits[0].get(id_field) is not None:
+            return {"media": media, "source": "tmdb", "id": hits[0][id_field]}, ""
+    film = await _omdb_film(imdb_id)
+    if film is not None:
+        return {"media": "movie", "source": "omdb", "id": film.imdb_id}, ""
+    try:
+        show = await _tvmaze_by_imdb(imdb_id)
+    except ValueError:
+        show = None
+    if show is not None:
+        return {"media": "series", "source": "tvmaze", "id": show.id}, ""
+    return None, f"The id {imdb_id} in the name was not found by any provider available here."
+
+
+def _id_evidence(hint: Optional[dict], why_not: str, remembered: Optional[dict],
+                 remembered_exact: bool, f: dict) -> tuple:
+    """How a detected id enters the match: (choice, exact, notes).
+
+    `choice` has the shape of a remembered choice and is used the same way,
+    never as exact consent. An id that could not be looked up changes nothing
+    but marks the title search's answer as a suggestion. Anything that
+    contradicts the id — the folder's own id, the kind of file, a remembered
+    choice for another record — holds the row with both named.
+    """
+    if hint is None:
+        return remembered, remembered_exact, {
+            "reason": f"{why_not} This is the title search's answer.",
+            "reason_codes": [decision.ID_UNRESOLVED]}
+
+    contradictions = []
+    if f.get("provider_id_conflict"):
+        where = (".nfo file" if f.get("provider_id_conflict_source") == sidecar.SOURCE_NFO
+                 else "folder")
+        contradictions.append(f"its {where} carries a different id")
+    if hint["media"] != f.get("media_type"):
+        named = "a show" if hint["media"] == "series" else "a film"
+        contradictions.append(f"the id is {named}'s and the file does not look like one")
+    same_as_remembered = bool(remembered) and (
+        (str(remembered["id"]), remembered["datasource"]) == (str(hint["id"]), hint["source"]))
+    if remembered and not same_as_remembered:
+        contradictions.append(f"a remembered choice names '{remembered['name']}' instead")
+
+    notes: dict = {}
+    if contradictions:
+        notes = {"reason": "The id in the name is contradicted: "
+                           + "; ".join(contradictions) + ".",
+                 "reason_codes": [decision.ID_CONFLICT]}
+    if same_as_remembered:
+        return remembered, remembered_exact, notes
+    choice = {"media": hint["media"], "datasource": hint["source"], "id": hint["id"],
+              "name": "", "year": None}
+    return choice, False, notes
+
+
+def _conflict_fields(conflict: Optional[str], users_own_pick: bool) -> dict:
+    """What a year conflict adds to a matched row. The sentence is always
+    shown; the hold is not applied to a record the user picked by id, because
+    choosing it IS the answer to the contradiction."""
+    if conflict is None:
+        return {}
+    if users_own_pick:
+        return {"reason": conflict}
+    return {"reason": conflict, "reason_codes": [decision.YEAR_CONFLICT]}
 
 
 # TMDb keeps a film's collection and its IMDb id on the /movie record, not on
@@ -1506,12 +2084,80 @@ async def _tmdb_imdb_id(tv_id: int) -> Optional[str]:
         return None
 
 
+async def _show_imdb_id(tv_id: int, details: dict) -> Optional[str]:
+    """A show's IMDb id, from the details that were just fetched when they
+    carry it, and from the separate endpoint only when they do not.
+
+    The ids are also left in the cache under the key that endpoint uses, so
+    anything that asks for them the old way is answered without a request.
+    """
+    appended = details.get("external_ids")
+    if not isinstance(appended, dict):
+        return await _tmdb_imdb_id(tv_id)
+    provider_cache.set(("tmdb", "external_ids", tv_id), appended)
+    return appended.get("imdb_id") or None
+
+
+def _template_needs_ordinal(template: str) -> bool:
+    """Does this template print the show-wide episode number? Only then is
+    the history before an episode worth fetching for a file that never
+    mentioned it."""
+    return "{absolute" in (template or "")
+
+
+def _claimed_positions(f: dict, active_order: Optional[dict]) -> Optional[list]:
+    """The aired (season, episode) positions a file names outright, or None
+    when only the whole catalogue can place it — a date, an absolute number,
+    or no coordinates at all."""
+    # A range's members, plus always its first position on its own: a range
+    # that runs backwards has no members, and still has to find its first
+    # episode to be told so.
+    members = _range_members(f, active_order) if _is_episode_range(f) else []
+    if active_order is not None:
+        first = episode_orders.remap(active_order, f.get("season"), f.get("episode"),
+                                     f.get("absolute"))
+        # Unmapped positions are held, and need nothing fetched.
+        return [position for position in (first, *members) if position]
+    if f.get("season") is None or f.get("episode") is None:
+        return None
+    return [(f["season"], f["episode"]), *members]
+
+
+def _required_seasons(group_files: list, active_order: Optional[dict],
+                      template: str) -> Optional[set]:
+    """The aired seasons this group needs, or None for all of them.
+
+    Every season of a show used to be fetched to find one episode: 33
+    requests for S27E03 of a 30-season show. A file that names its season
+    needs that season. A template that prints {absolute} also needs every
+    season before it, because the ordinal counts up from season 1.
+    """
+    needed: set = set()
+    for f in group_files:
+        positions = _claimed_positions(f, active_order)
+        if positions is None:
+            return None
+        needed.update(season for season, _episode in positions)
+    if needed and _template_needs_ordinal(template):
+        needed.update(range(1, max(needed) + 1))
+    return needed
+
+
+def _seasons_to_fetch(listed: list, needed: Optional[set]) -> list:
+    """`listed` (the show's own season entries, in its order) cut down to the
+    ones needed. A needed season the show does not list is simply not there
+    to fetch — which is a fact about the show, not a failed request."""
+    if needed is None:
+        return listed
+    return [entry for entry in listed if entry.get("season_number", 0) in needed]
+
+
 def _index_episodes(episodes_data: list[dict]) -> tuple[dict, dict, dict, dict]:
     """Assign absolute episode numbers (cumulative across seasons, skipping
     season-0 specials) and build fast lookup indexes:
       (season, episode) -> episode dict
       absolute          -> episode dict
-      air_date (YYYY-MM-DD) -> episode dict
+      air_date (YYYY-MM-DD) -> every episode that aired that day
     This makes exact matches O(1): SxE, absolute (anime), and air-date (daily
     shows — files like Show.2024.03.05.mkv previously never matched because
     nothing compared the detected date against episode air dates).
@@ -1556,31 +2202,130 @@ def _index_episodes(episodes_data: list[dict]) -> tuple[dict, dict, dict, dict]:
         if e.get("season") is not None and e.get("episode") is not None
     }
     abs_index = {e["absolute"]: e for e in numbered}
-    date_index = {e["air_date"]: e for e in episodes_data if e.get("air_date")}
+    # A LIST per date: two episodes do air on one day (double bills, a whole
+    # season released at once), and one slot per date made whichever the
+    # provider listed last the answer for a file that only carries the date.
+    date_index: dict[str, list] = {}
+    for e in episodes_data:
+        if e.get("air_date"):
+            date_index.setdefault(e["air_date"], []).append(e)
     return se_index, abs_index, date_index, {"through": through, "missing": missing}
 
 
-def _adjacent_date_episode(file_date, date_index: dict):
-    """Episode airing one day before/after `file_date`, or None.
+DATE_TOLERANCE_DAYS = 1
+# The longest run of episodes one file is believed to hold. Past this a
+# "range" is a misread number, not a pack.
+MAX_EPISODE_RANGE = 50
 
-    Daily-show files are stamped with the LOCAL broadcast date, routinely one
-    day off the provider's air date across timezones. The day BEFORE is
-    probed first: the common case is a file dated one day AFTER the listed
-    air date (late-night broadcasts crossing midnight, viewers east of the
-    studio), so when a daily show has episodes on both neighboring days the
-    previous day is the better prior. The detector guarantees YYYY-MM-DD via
-    DATE_PATTERN, but parse defensively anyway."""
-    if not file_date or not date_index:
-        return None
+
+def _episodes_on(file_date, date_index: dict) -> list:
+    """Every episode a file dated `file_date` could be.
+
+    The episodes that aired that day; only when there are none, the ones that
+    aired a day either side. Daily-show files are stamped with the LOCAL
+    broadcast date, routinely one day off the provider's across timezones —
+    but which side is not knowable from the file, so both neighbours are
+    returned and the caller decides what a single answer needs. The detector
+    guarantees YYYY-MM-DD via DATE_PATTERN, but parse defensively anyway.
+    """
+    if not file_date:
+        return []
+    exact = date_index.get(file_date) or []
+    if exact:
+        return list(exact)
     try:
-        d = datetime.strptime(file_date, "%Y-%m-%d")
+        day = datetime.strptime(file_date, "%Y-%m-%d")
     except (TypeError, ValueError):
-        return None
-    for delta in (-1, 1):
-        hit = date_index.get((d + timedelta(days=delta)).strftime("%Y-%m-%d"))
-        if hit is not None:
-            return hit
+        return []
+    neighbours = [(day + timedelta(days=offset)).strftime("%Y-%m-%d")
+                  for offset in (-DATE_TOLERANCE_DAYS, DATE_TOLERANCE_DAYS)]
+    return [episode for neighbour in neighbours for episode in date_index.get(neighbour, [])]
+
+
+def _positions(episodes: list) -> str:
+    """"S01E01 and S01E02", in season order whatever order they arrived in."""
+    ordered = sorted((e["season"], e["episode"]) for e in episodes)
+    return " and ".join(episode_orders.format_position(*position) for position in ordered)
+
+
+def _date_problem(show_name: str, file_date: str, dated: list,
+                  failed_seasons: dict) -> tuple[str, str]:
+    """Why a dated file names no single episode, as (reason code, sentence)."""
+    if len(dated) > 1:
+        return decision.DATE_AMBIGUOUS, (
+            f"{_positions(dated)} of '{show_name}' both fit {file_date} — the "
+            f"date alone cannot choose between them.")
+    if failed_seasons:
+        unloaded = ", ".join(str(number) for number in sorted(failed_seasons))
+        return decision.SEASON_UNAVAILABLE, (
+            f"No episode of '{show_name}' is listed for {file_date}, and season "
+            f"{unloaded} could not be loaded, so its dates are unknown.")
+    return decision.DATE_UNKNOWN, (
+        f"Nothing in '{show_name}' aired on {file_date} or the day either side.")
+
+
+def _is_episode_range(f: dict) -> bool:
+    end = f.get("episode_end")
+    return (end is not None and f.get("season") is not None
+            and f.get("episode") is not None and end != f["episode"])
+
+
+def _range_members(f: dict, active_order: Optional[dict]) -> list:
+    """The aired (season, episode) of every episode the file claims to hold,
+    in the file's order. None where an active order does not list one."""
+    numbers = range(f["episode"], f["episode_end"] + 1)
+    if active_order is None:
+        return [(f["season"], number) for number in numbers]
+    return [episode_orders.remap(active_order, f["season"], number, None)
+            for number in numbers]
+
+
+def _range_problem(f: dict, active_order: Optional[dict], se_index: dict,
+                   show_name: str) -> Optional[tuple[str, str]]:
+    """Why a multi-episode file cannot be named as its range, as (reason code,
+    sentence) — or None once every member is verified.
+
+    Only the first episode used to be looked up, so S02E04-E06 of a season
+    that ends at E04 was named as all three at full confidence.
+    """
+    first, last = f["episode"], f["episode_end"]
+    label = f"{episode_orders.format_position(f['season'], first)}-E{last:02d}"
+    if last < first:
+        return decision.RANGE_INVALID, f"{label} runs backwards."
+    if last - first >= MAX_EPISODE_RANGE:
+        return decision.RANGE_INVALID, (
+            f"{label} would be more than {MAX_EPISODE_RANGE} episodes in one file.")
+
+    members = _range_members(f, active_order)
+    if None in members:
+        return decision.ORDER_UNMAPPED, (
+            f"{label}: the \"{active_order['name']}\" episode order does not "
+            f"list every episode of this range.")
+    missing = [member for member in members if member not in se_index]
+    if missing:
+        absent = ", ".join(episode_orders.format_position(*member) for member in missing)
+        return decision.RANGE_INCOMPLETE, f"{label}: {absent} not in '{show_name}'."
+    unbroken = all(later == (earlier[0], earlier[1] + 1)
+                   for earlier, later in zip(members, members[1:]))
+    if not unbroken:
+        return decision.RANGE_INVALID, (
+            f"{label} maps to {', '.join(episode_orders.format_position(*m) for m in members)}"
+            f", which is not one unbroken run in one season — a file name cannot say that.")
     return None
+
+
+def _missing_episode_reason(show_name: str, season, episode, absolute,
+                            se_index: dict, abs_index: dict) -> str:
+    """Why a position the file names is not in a show that DID answer."""
+    if season is None or episode is None:
+        return (f"Absolute episode {absolute} is not in '{show_name}': its "
+                f"numbering ends at {len(abs_index)}.")
+    position = episode_orders.format_position(season, episode)
+    in_season = [number for (listed, number) in se_index if listed == season]
+    if not in_season:
+        return f"{position} is not in '{show_name}': it has no season {season}."
+    return (f"{position} is not in '{show_name}': season {season} ends at "
+            f"episode {max(in_season)}.")
 
 
 def _short_overview(text) -> str:
@@ -1669,7 +2414,9 @@ def _episode_confidence(f: dict, show_data: dict, episode: dict) -> dict:
         file_season=f.get("season"),
         file_episode=f.get("episode"),
         file_absolute=f.get("absolute"),
-        file_year=f.get("year"),
+        # Only a year that names the SHOW: an episode's broadcast year set
+        # against a premiere year is a comparison of two different things.
+        file_year=_premiere_year(f),
         meta_name=show_data["name"],
         meta_original_name=show_data.get("original_name"),
         meta_season=episode["season"],
@@ -1710,6 +2457,170 @@ def _score_fields(confidence: dict) -> dict:
 
 
 MAX_SELECTION_CANDIDATES = 10
+# Two scores this close are the same score: they come from the same title and
+# year through the same arithmetic.
+SCORE_TIE_TOLERANCE = 1e-9
+
+
+def _distinct_records(candidates: list) -> list:
+    """`candidates` with a record that is listed twice kept once — the same
+    id from the same provider, and nothing looser than that."""
+    seen: set = set()
+    distinct = []
+    for candidate in candidates:
+        record = (candidate["source"], str(candidate["id"]))
+        if record in seen:
+            continue
+        seen.add(record)
+        distinct.append(candidate)
+    return distinct
+
+
+async def _same_film(tmdb_film: dict, omdb_film: dict) -> bool:
+    """Is this TMDb record PROVEN to be this OMDb one?
+
+    An OMDb id is an IMDb id, and TMDb records the IMDb id of each film on its
+    /movie record. That is the only evidence accepted: the same title and year
+    is what made the question worth asking, not an answer to it. A record that
+    cannot be fetched proves nothing, so the two stay apart and are shown.
+    """
+    same_name = (normalize(tmdb_film.get("title") or "") == normalize(omdb_film.get("title") or "")
+                 and tmdb_film.get("year") == omdb_film.get("year"))
+    if not same_name:
+        return False
+    details = await _tmdb_movie_details(tmdb_film["id"])
+    return bool(details.get("imdb_id")) and details["imdb_id"] == omdb_film["id"]
+
+
+async def _is_listed_already(film: dict, kept: list) -> bool:
+    for other in kept:
+        pair = {film["source"]: film, other["source"]: other}
+        if set(pair) == {"tmdb", "omdb"} and await _same_film(pair["tmdb"], pair["omdb"]):
+            return True
+    return False
+
+
+def _film_from_tmdb(result) -> dict:
+    return {
+        "title": result.title,
+        "original_title": result.original_title,
+        "year": result.year,
+        "poster": result.poster_url_small,
+        "overview": _short_overview(result.overview),
+        "id": result.id,
+        "source": "tmdb",
+    }
+
+
+def _film_from_omdb(result) -> dict:
+    return {
+        "title": result.title,
+        "original_title": result.title,   # OMDb doesn't split original_title
+        "year": result.year,
+        "poster": result.poster_url,
+        # OMDb SEARCH results carry no plot (only the tt-ID lookup does) —
+        # empty, no extra API calls.
+        "overview": _short_overview(result.overview),
+        "id": result.imdb_id,
+        "source": "omdb",
+    }
+
+
+async def _film_search(provider: str, search, as_film, name: str, year) -> tuple:
+    """One provider's candidates for a film, and its failures. Its query
+    variants stay sequential and bounded (see _cascade_search): a broader
+    query is only worth asking once the narrower one has answered."""
+    results, failures = await _cascade_search(
+        lambda q, y: cached((provider, "search_movie", q, y), lambda: search(q, y)),
+        name, year, provider=provider)
+    return [as_film(result) for result in results], failures
+
+
+async def _film_searches(name: str, year) -> list:
+    """[(provider, (films, failures))] for every enabled provider, searched
+    concurrently and listed in a fixed order. One provider failing, timing
+    out or being rate-limited is that provider's entry and nobody else's."""
+    wanted = []
+    if tmdb.enabled:
+        wanted.append(("tmdb", tmdb.search_movie, _film_from_tmdb))
+    if omdb.enabled:
+        wanted.append(("omdb", omdb.search_movie, _film_from_omdb))
+    answers = await asyncio.gather(*(
+        _film_search(provider, search, as_film, name, year)
+        for provider, search, as_film in wanted))
+    return [(provider, answer) for (provider, _search, _as_film), answer in zip(wanted, answers)]
+
+
+def _ranked_films(f: dict, candidates: list) -> list:
+    """(score, film) for every candidate, best first, in an order that does
+    not depend on which provider answered first or how it listed them."""
+    scored = [(_movie_confidence(f, candidate)["score"], candidate)
+              for candidate in candidates]
+    return sorted(scored, key=lambda pair: (-pair[0], pair[1].get("year") or 0,
+                                            pair[1]["source"], str(pair[1]["id"])))
+
+
+async def _distinct_films(ranked: list) -> list:
+    """`ranked` with a TMDb/OMDb pair proven to be one film kept once."""
+    films: list = []
+    for score, candidate in ranked:
+        if not await _is_listed_already(candidate, [film for _score, film in films]):
+            films.append((score, candidate))
+    return films
+
+
+async def _contending_films(f: dict, candidates: list) -> list:
+    """(score, film) for the different films too close to the best to choose
+    between, when the best is good enough to act on. One entry, or none,
+    means there is nothing to ask.
+
+    Level at the top is the plain case; within MIN_CHOICE_GAP of it is the
+    same question, because a difference that small is the listing order's or
+    a spelling's, not evidence. The lookup that tells a cross-provider pair
+    apart is spent on these contenders only, never on the whole list.
+    """
+    ranked = _ranked_films(f, candidates)
+    if not ranked or ranked[0][0] < _thresholds()[1]:
+        return []          # a weak guess is already a review row, not a question
+    best = ranked[0][0]
+    close = [(score, film) for score, film in ranked
+             if best - score < MIN_CHOICE_GAP - SCORE_TIE_TOLERANCE]
+    return await _distinct_films(close)
+
+
+def _film_runner_up(f: dict, candidates: list, chosen: dict) -> Optional[dict]:
+    """The best film that was NOT chosen, for the explanation."""
+    others = [(score, film) for score, film in _ranked_films(f, candidates)
+              if (film["source"], str(film["id"])) != (chosen["source"], str(chosen["id"]))
+              and (normalize(film.get("title") or ""), film.get("year"))
+              != (normalize(chosen.get("title") or ""), chosen.get("year"))]
+    if not others:
+        return None
+    score, film = others[0]
+    return {"id": film["id"], "name": film["title"], "year": film.get("year"),
+            "datasource": film["source"], "closeness": round(score, 3)}
+
+
+def _film_prompt(group_name: str, films: list, closeness: Optional[dict] = None) -> dict:
+    """The question for one group of films. Every choice carries its own
+    provider, because the id means nothing without it. `closeness` maps a
+    film's (source, id) to how well it fits, where that is known."""
+    closeness = closeness or {}
+    return {
+        "needs_selection": True,
+        "media": "movie",
+        "group_name": group_name,
+        "total_candidates": len(films),
+        "candidates": [
+            {"id": film["id"], "name": film["title"], "year": film.get("year"),
+             "poster": film.get("poster"),
+             "overview": film.get("overview") or "",
+             "status": "", "genres": [],
+             "datasource": film["source"],
+             "closeness": closeness.get((film["source"], str(film["id"])))}
+            for film in films[:MAX_SELECTION_CANDIDATES]
+        ],
+    }
 
 
 def _record_failures(outcome: dict, failures: list, provider: str) -> None:
@@ -1765,6 +2676,10 @@ async def _find_series(datasource: str, group_name: str, year, outcome: dict):
     Pure extraction of the former per-source search blocks so the caller can
     retry the OTHER source when this one comes up empty (series fallback).
 
+    For TMDb the episode list is NOT downloaded here: `show_data` carries the
+    show's `season_list` and the caller fetches the seasons its files need.
+    TVmaze has one call for the whole list, which is made here as before.
+
     Returns (show_data, episodes_data, failed_seasons, episodes_fetch_error,
     needs_selection). `needs_selection` is the multi-candidate payload for
     the disambiguation dialog — the caller only honors it from the PRIMARY
@@ -1785,20 +2700,22 @@ async def _find_series(datasource: str, group_name: str, year, outcome: dict):
             provider="tvmaze",
         )
         _record_failures(outcome, failures, "tvmaze")
-        shows = _disambiguate_by_year(shows, year)
-        if len(shows) > 1:
+        ranked = _ranked_shows(_disambiguate_by_year(shows, year, group_name), group_name)
+        if not _has_clear_winner(ranked) and ranked:
             return None, [], {}, None, _selection_payload(group_name, "tvmaze", [
                 # status + genres: the fields that actually distinguish
                 # same-named reboots ("Ended · Drama" vs "Running · …").
                 {"id": s.id, "name": s.name, "year": s.year, "poster": s.image_url,
                  "overview": s.summary[:200] if s.summary else "",
-                 "status": s.status, "genres": (s.genres or [])[:3]}
-                for s in shows
+                 "status": s.status, "genres": (s.genres or [])[:3],
+                 "closeness": round(support, 3)}
+                for support, s in ranked
             ])
-        elif shows:
-            show = shows[0]
+        elif ranked:
+            show = ranked[0][1]
             show_data = {"id": show.id, "name": show.name, "year": show.year,
-                         "poster": show.image_url, "imdb_id": show.imdb_id}
+                         "poster": show.image_url, "imdb_id": show.imdb_id,
+                         "runner_up": _runner_up(ranked, "tvmaze")}
             try:
                 eps = await cached(
                     ("tvmaze", "episodes", show.id),
@@ -1820,24 +2737,22 @@ async def _find_series(datasource: str, group_name: str, year, outcome: dict):
             provider="tmdb",
         )
         _record_failures(outcome, failures, "tmdb")
-        shows = _disambiguate_by_year(shows, year)
-        if len(shows) > 1:
+        ranked = _ranked_shows(_disambiguate_by_year(shows, year, group_name), group_name)
+        if not _has_clear_winner(ranked) and ranked:
             return None, [], {}, None, _selection_payload(group_name, "tmdb", [
                 # TMDb search results carry no status/genre names — empty
                 # fields keep one candidate shape without extra API calls.
                 {"id": s.id, "name": s.title, "year": s.year, "poster": s.poster_url_small,
                  "overview": s.overview[:200] if s.overview else "",
-                 "rating": s.vote_average, "status": "", "genres": []}
-                for s in shows
+                 "rating": s.vote_average, "status": "", "genres": [],
+                 "closeness": round(support, 3)}
+                for support, s in ranked
             ])
-        elif shows:
-            show = shows[0]
-            show_data = {"id": show.id, "name": show.title, "year": show.year,
-                         "original_name": show.original_title,
-                         "poster": show.poster_url_small,
-                         "imdb_id": await _tmdb_imdb_id(show.id)}
-            # Fetch all seasons. A failure here used to escape the whole
-            # match: one 500 on /tv/{id} lost every other group's rows too,
+        elif ranked:
+            show = ranked[0][1]
+            # The show's record: its season list and, in the same answer, its
+            # ids elsewhere. A failure here used to escape the whole match:
+            # one 500 on /tv/{id} lost every other group's rows too,
             # including films that had nothing to do with this provider call.
             try:
                 details = await cached(
@@ -1848,9 +2763,15 @@ async def _find_series(datasource: str, group_name: str, year, outcome: dict):
                 _record_failures(outcome, [failure], "tmdb")
                 episodes_fetch_error = failure["message"]
                 details = {}
-            eps, failed = await _fetch_seasons(show.id, details.get("seasons", []))
-            episodes_data.extend(eps)
-            failed_seasons.update(failed)
+            show_data = {"id": show.id, "name": show.title, "year": show.year,
+                         "original_name": show.original_title,
+                         "poster": show.poster_url_small,
+                         "imdb_id": await _show_imdb_id(show.id, details),
+                         "runner_up": _runner_up(ranked, "tmdb"),
+                         # Which seasons exist. The caller fetches the ones
+                         # this group's files need, once it knows the order
+                         # they are numbered in.
+                         "season_list": details.get("seasons", [])}
 
     return show_data, episodes_data, failed_seasons, episodes_fetch_error, None
 
@@ -1928,6 +2849,16 @@ async def get_rename_progress():
 async def get_scan_progress():
     """Live snapshot of the running scan (see scan_progress above)."""
     return jobs.snapshot(scan_progress)
+
+
+def _match_conflicts(results: list, files: list) -> list:
+    """The conflicts a MOVE of these results would meet. Blocking — call in a
+    worker: it asks the disk about every destination."""
+    planned = [{"original": r["original"], "new_path": r["new_path"]}
+               for r in results if r["matched"] and r["new_path"]]
+    return _decorate_conflicts(
+        planner.find_conflicts(planned, RenameAction.MOVE, planner.fresh_occupancy()),
+        {f["path"]: f for f in files})
 
 
 def _decorate_conflicts(conflicts: list, files_by_path: dict) -> list:
@@ -2057,8 +2988,19 @@ def _pair_subtitles(subtitle_files: list, video_files: list, results: list) -> l
     by_folder: dict[tuple, list] = {}
     by_stem: dict[str, list] = {}
     by_episode: dict[tuple, list] = {}
+    # Videos that got NO destination, by the same two keys. A subtitle beside
+    # one of these is held with it: matching it on its own, as an orphan,
+    # could rename the subtitle away from a video that stays where it is.
+    held_by_folder: dict[tuple, list] = {}
+    held_by_stem: dict[str, list] = {}
+    video_paths = {f["path"] for f in video_files}
     vf_by_path = {f["path"]: f for f in video_files}
     for r in results:
+        if r["original"] in video_paths and not (r.get("matched") and r.get("new_path")):
+            original = Path(r["original"])
+            stem = original.stem.lower()
+            held_by_folder.setdefault((str(original.parent), stem), []).append(r)
+            held_by_stem.setdefault(stem, []).append(r)
         if r.get("matched") and r.get("new_path"):
             original = Path(r["original"])
             stem = original.stem.lower()
@@ -2090,8 +3032,26 @@ def _pair_subtitles(subtitle_files: list, video_files: list, results: list) -> l
 
         companion, ambiguity = _subtitle_companion(
             sf, clean_stem, by_folder, by_stem, by_episode)
+        held_video = None
+        if not companion and not ambiguity:
+            held = (held_by_folder.get((str(sub_path.parent), clean_stem.lower()))
+                    or held_by_stem.get(clean_stem.lower()) or [])
+            held_video = held[0] if held else None
 
-        if companion:
+        if held_video:
+            results.append({
+                "original": sf["path"],
+                "filename": sf["filename"],
+                "new_path": None,
+                "new_name": None,
+                "preview": None,
+                "score": 0,
+                "matched": False,
+                "is_subtitle": True,
+                "companion": held_video["original"],
+                "reason": f"Held with its video — {held_video.get('reason') or 'not matched'}",
+            })
+        elif companion:
             # Derive new subtitle path from the companion video's new_path
             companion_new = Path(companion["new_path"])
             # The video's name is already truncated to the filesystem limit by
@@ -2123,6 +3083,8 @@ def _pair_subtitles(subtitle_files: list, video_files: list, results: list) -> l
                 "pinned": companion.get("pinned", False),
                 "metadata": companion.get("metadata"),
                 "is_subtitle": True,
+                # Whose decision this row takes (see _apply_decisions).
+                "companion": companion["original"],
             })
         else:
             # No companion video matched — skip (do not rename). Ambiguity
@@ -2139,6 +3101,7 @@ def _pair_subtitles(subtitle_files: list, video_files: list, results: list) -> l
                     "matched": False,
                     "is_subtitle": True,
                     "reason": ambiguity,
+                    "reason_codes": [decision.COMPETING_CANDIDATES],
                 })
             else:
                 # No companion in this batch. The scanner ran full detection on
@@ -2150,9 +3113,40 @@ def _pair_subtitles(subtitle_files: list, video_files: list, results: list) -> l
     return unpaired
 
 
+def _apply_decisions(results: list) -> None:
+    """Give every result its decision (app/core/decision.py), in place.
+
+    Videos first, from their own evidence; then each paired subtitle takes its
+    video's decision whole, so the two can never be held apart.
+    """
+    review_floor = _thresholds()[1]
+    by_path = {r["original"]: r for r in results}
+    for r in results:
+        r.update(decision.decide(r, review_floor))
+    for r in results:
+        companion = by_path.get(r.get("companion"))
+        if companion is not None:
+            r.update(decision.inherited(companion))
+    # A decision is returned with its reason in words, for every caller: the
+    # page had its own wording for the codes, the CLI and API clients had
+    # the codes and — for a match that was merely weak — nothing else.
+    for r in results:
+        companion = by_path.get(r.get("companion"))
+        held_with_video = companion is not None and companion.get("decision") != decision.CONFIRMED
+        r["decision_reason"] = (
+            f"{decision.SENTENCES[decision.COMPANION_HELD]} "
+            f"{decision.reason_for(companion, review_floor) or ''}".strip()
+            if held_with_video else decision.reason_for(r, review_floor))
+
+
 def _remember_pick(clean_name: str, media_type: str, year: Optional[int],
-                   entry: dict) -> None:
+                   entry: dict, remembered: dict, record: Optional[str] = None) -> None:
     """Remember an explicit pick, and never let failing to fail the match.
+
+    `remembered` is this match's snapshot of the store. It takes the entry
+    only once the store has: the save is still the locked read-modify-write
+    in aliases.save_alias, made against the file and never against the
+    snapshot, so a choice saved elsewhere meanwhile is not written over.
 
     save_alias documents that contract — not remembering a pick is a missed
     convenience — but nothing at the call sites honoured it: a write that
@@ -2161,12 +3155,204 @@ def _remember_pick(clean_name: str, media_type: str, year: Optional[int],
     with a 500, discarding every other file's answer to protect a cache.
     """
     try:
-        save_alias(clean_name, media_type, year, entry)
+        stored = save_alias(clean_name, media_type, year, entry, record)
     except (OSError, Busy) as exc:
         print(f"[WARN] could not remember the pick for {clean_name!r}: "
               f"{_sanitize_error(exc)}", flush=True)
+        return
+    if stored:
+        remembered[context_key(clean_name, media_type, year, record)] = stored
 
 
+# ── What a file was confirmed as, reused — CS-021 ────────────────────────
+
+# Template tokens whose value comes from the provider. A stored match that
+# has none for a token the template uses cannot name the file: it is looked
+# up instead, rather than rendered with a hole in it.
+PROVIDER_TOKENS = ("n", "y", "t", "d", "absolute", "id", "tmdbid", "imdbid")
+TEMPLATE_TOKEN = re.compile(r"\{(\w+)")
+
+
+def _lacks_for_template(template: str, metadata: dict) -> bool:
+    used = set(TEMPLATE_TOKEN.findall(template))
+    bindings = bindings_from_metadata(metadata)
+    return any(token in used and bindings.get(token) in (None, "")
+               for token in PROVIDER_TOKENS)
+
+
+def _contradicts_stored(f: dict, metadata: dict) -> bool:
+    """Does what the file says about itself now disagree with what it was
+    confirmed as? An id in its name, its media type, or its own episode
+    numbers — any of them means the file is asked about again."""
+    is_series = bool(metadata.get("show"))
+    detected = f.get("media_type")
+    if detected in ("movie", "series") and (detected == "series") != is_series:
+        return True
+    named = {kind: str(value) for kind, value in (f.get("provider_ids") or {}).items()}
+    stored = {"tmdb": metadata.get("tmdbid"), "imdb": metadata.get("imdbid")}
+    if ids_disagree(named, {kind: str(value) for kind, value in stored.items() if value}):
+        return True
+    if not is_series or f.get("season") is None or f.get("episode") is None:
+        return False
+    return (f["season"], f["episode"]) != (metadata.get("season"), metadata.get("episode"))
+
+
+def _row_from_store(f: dict, entry: dict, template: Optional[str],
+                    out_base: Optional[Path]) -> Optional[dict]:
+    """The result row for a file named from its stored match, or None when
+    the stored match may not be used for it."""
+    metadata = dict(entry["metadata"])
+    if _contradicts_stored(f, metadata):
+        return None
+    is_series = bool(metadata.get("show"))
+    if is_series:
+        # Renamed under one episode order, asked about under another (or
+        # none): the positions stored are that order's answer, not this one's.
+        active = episode_orders.active_order(metadata["datasource"], metadata["show_id"])
+        if _order_stamp(active) != metadata.get("episode_order"):
+            return None
+    template = template or TEMPLATES["series" if is_series else "movie"]
+    if _lacks_for_template(template, metadata):
+        return None
+    try:
+        new_path, _ = _render_row(f["path"], f, metadata, template, out_base)
+    except (NotRenderable, ValueError):
+        return None
+    return {
+        "original": f["path"], "filename": f["filename"],
+        "new_path": str(new_path), "new_name": new_path.name,
+        "preview": _plan_preview(new_path, is_series),
+        "score": 1.0, "matched": True, "metadata": metadata,
+        # A rename of this very match succeeded: that was the confirmation.
+        "pinned": True,
+        "reused": {"evidence": entry["evidence"], "saved": entry["saved"]},
+    }
+
+
+def _remembered_rows_sync(files: list, template: Optional[str],
+                          out_base: Optional[Path]) -> dict:
+    """path → result row for every file whose stored match still holds.
+    Blocking — call in a worker."""
+    entries = match_store.load()
+    if not entries:
+        return {}
+    language = os.environ.get("TMDB_LANGUAGE", "")
+    # By path, and by name and version for a file reached another way than
+    # it was stored under: another mount point, another container.
+    identities = match_store.by_identity(entries)
+    rows = {}
+    for f in files:
+        real = str(Path(f["path"]).resolve())
+        entry = match_store.find(entries, identities, real, describe_path(Path(real)), language)
+        if entry is None:
+            continue
+        row = _row_from_store(f, entry, template, out_base)
+        if row:
+            rows[f["path"]] = row
+    return rows
+
+
+async def _remembered_rows(req: MatchRequest, files: list, out_base: Optional[Path]) -> dict:
+    overriding = req.fresh or req.selected_show_id or req.selected_movie_id
+    if overriding or not files or not match_store.enabled():
+        return {}
+    return await asyncio.to_thread(_remembered_rows_sync, files, req.template, out_base)
+
+
+def _remember_renamed(operations: list, results: list, action: RenameAction) -> None:
+    """Record what each successfully renamed file was confirmed as. Blocking
+    — call in a worker.
+
+    Never raises: the files have already been renamed, and nothing about
+    remembering that may change what the caller reports.
+    """
+    if not match_store.enabled() or action == RenameAction.TEST:
+        return
+    try:
+        records = []
+        for op, result in zip(operations, results):
+            learnable = (result.get("success") and not result.get("partial")
+                         and op.get("confirmed_match") and not op.get("is_subtitle"))
+            if not learnable:
+                continue
+            # Where the file is now — and, after a copy or a link, where it
+            # still is. A destination that is a link describes its source.
+            for location in {result["destination"], result["original"]}:
+                real = Path(location).resolve()
+                fingerprint = describe_path(real)
+                if fingerprint is None or fingerprint["kind"] != "file" or not scope.permits(real):
+                    continue
+                records.append({"path": str(real), "fingerprint": fingerprint,
+                                "metadata": op.get("metadata")})
+        match_store.remember(records, os.environ.get("TMDB_LANGUAGE", ""))
+    except Exception as exc:
+        print(f"[WARN] could not remember this batch's matches: {_sanitize_error(exc)}",
+              flush=True)
+
+
+def _forget_renamed(paths) -> None:
+    """Drop the stored matches of files an undo has just put back."""
+    if match_store.enabled():
+        match_store.forget_paths(str(Path(path).resolve()) for path in paths if path)
+
+
+async def cached(key, coro_factory, cache=provider_cache):
+    """A provider's answer for `key`: from the cache, or fetched once inside
+    that provider's shared concurrency limit. `key` starts with the provider.
+
+    A provider that has refused the key in this job is not asked again; what
+    the cache already holds is still served.
+    """
+    provider = key[0]
+    refused = retry.refusal(provider)
+    if refused is not None and cache.get(key) is None:
+        raise refused
+    try:
+        return await _cached(key, lambda: retry.within_limit(provider, coro_factory), cache)
+    except Exception as exc:
+        retry.note_failure(provider, exc)
+        raise
+
+
+async def _stop_all(tasks: list) -> None:
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _matched_in_order(pending: list, match_group, prog: dict) -> list:
+    """What `match_group` found for each (key, files) of `pending`, in the
+    order of `pending` — never the order they finished in. None marks a group
+    that was not started because the match was cancelled.
+
+    A bounded number run at once. Progress is written here and nowhere else.
+    """
+    found = [None] * len(pending)
+    upcoming = iter(enumerate(pending))
+
+    async def worker():
+        for index, (key, files) in upcoming:
+            if prog.get("cancel_requested"):
+                return
+            prog["current"] += 1
+            prog["group"] = key[0]
+            prog["files"] = len(files) if isinstance(files, list) else 1
+            found[index] = await match_group(key, files)
+
+    workers = [asyncio.ensure_future(worker())
+               for _ in range(min(MATCH_GROUP_WORKERS, len(pending)))]
+    try:
+        await asyncio.gather(*workers)
+    except BaseException:
+        # One group failing outright, or the whole match being cancelled:
+        # nothing is left running behind the caller's back.
+        await _stop_all(workers)
+        raise
+    return found
+
+
+@job_local
+@retry.one_job
 async def _match_files_impl(req: MatchRequest, progress: dict = None):
     """Groups files by detected series/movie, looks up metadata, and proposes renames."""
     req.files = await _complete_in_chunks(req.files)
@@ -2188,6 +3374,9 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
     # / malformed / network). One run's list, passed to the helpers that make
     # provider calls — a watch rule and the window can be matching at once.
     outcome = {"source_errors": source_errors, "provider_failures": []}
+    # Albums with several editions that fit and nothing to choose by: one
+    # question per album, for the Choose-release dialog.
+    release_choices: list[dict] = []
 
     # Three-way split: subtitles pair with companion videos at the end,
     # music matches per-file against MusicBrainz, everything else is video.
@@ -2210,7 +3399,26 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
     # sometimes carry its year and sometimes not becomes two groups; the
     # second search is a cache hit, and separating too much is the safe error.
     groups: dict[tuple, list[dict]] = {}
+    # A file whose episode a person chose is matched on its own, as what was
+    # chosen: its siblings' group, their answer and the title's remembered
+    # choice are none of its business, nor it of theirs.
+    corrected: list[tuple] = []
+    outdated: set[str] = set()
+    # A file renamed before as a known film or episode, and unchanged since,
+    # is that film or episode: it is named from what was stored and no
+    # provider is asked. A pick or a correction in this request outranks it.
+    remembered_rows = await _remembered_rows(req, video_files, out_base)
     for f in video_files:
+        correction = corrections.clean(f.get("correction"))
+        if correction and not corrections.made_for(correction, f.get("size")):
+            outdated.add(f["path"])
+            correction = None
+        if correction:
+            corrected.append((_group_key(f), f, correction))
+            continue
+        if f["path"] in remembered_rows:
+            results.append(remembered_rows[f["path"]])
+            continue
         groups.setdefault(_group_key(f), []).append(f)
 
     # Real progress (replaces the old debug prints): the UI polls
@@ -2218,7 +3426,7 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
     # Each music file counts as its own group (MusicBrainz is 1 req/s, so
     # per-file progress is exactly what makes long audio batches bearable).
     prog.update(
-        active=True, total=len(groups) + len(music_files), current=0,
+        active=True, total=len(groups) + len(corrected) + len(music_files), current=0,
         group="", files=0, started=time.time(),
     )
 
@@ -2239,7 +3447,48 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                                      for tok in ("{artist}", "{album}", "{track}")))
             else TEMPLATES["music"]
         )
+        # Albums first: one edition for all of an album's files, for one or
+        # two requests. What comes out of that unverified — or was never an
+        # album — is looked up file by file below, as before. A recording
+        # picked in this request is the answer for its file already.
+        matched_as_albums: set[str] = set()
+        albums = [] if req.selected_recording_id else _album_groups(music_files)
+        for album in albums:
+            if prog.get("cancel_requested"):
+                break
+            members = album["files"]
+            try:
+                release, competing = await _album_release(album)
+            except Exception as exc:
+                # The provider is not answering: say so on every row of the
+                # album, rather than asking it once more per track.
+                failure = _provider_failure("musicbrainz", exc)
+                _record_failures(outcome, [failure], "musicbrainz")
+                results.extend({
+                    "original": member["path"], "filename": member["filename"],
+                    "new_path": None, "new_name": None, "preview": None,
+                    "score": 0, "matched": False, "metadata": None,
+                    "reason": f"musicbrainz error: {failure['message']}",
+                    "reason_codes": [decision.PROVIDER_FAILED]} for member in members)
+                matched_as_albums.update(member["path"] for member in members)
+                prog["current"] += len(members)
+                continue
+            if competing:
+                release_choices.append(_edition_choice(album, competing))
+            mapping = _map_files_to_tracks(members, release) if release else []
+            if not release or not _album_is_verified(mapping):
+                continue                    # each file is asked about on its own
+            prog["current"] += len(members)
+            prog["group"] = release.title
+            prog["files"] = len(members)
+            score = 1.0 if album["release_id"] else round(
+                name_similarity(album["album"], release.title), 3)
+            results.extend(_release_rows(mapping, release, template_music, out_base, score))
+            matched_as_albums.update(member["path"] for member in members)
+
         for f in music_files:
+            if f["path"] in matched_as_albums:
+                continue
             # MusicBrainz is throttled to 1 req/s BY DESIGN, so a 500-track
             # batch is >8 minutes — the single most important place to be able
             # to stop.
@@ -2278,7 +3527,11 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                     lambda: mb.search_recording(mb_artist, mb_title),
                 )
             except Exception as exc:
-                source_errors.setdefault("musicbrainz", _sanitize_error(exc))
+                # Classified and worded like every other provider failure: a
+                # bare "HTTPStatusError: Server error '503 …'" on the row read
+                # as something the user had configured wrongly, and
+                # MusicBrainz has nothing to configure.
+                _record_failures(outcome, [_provider_failure("musicbrainz", exc)], "musicbrainz")
                 recs = []
 
             best, best_score, best_ns = None, 0.0, 0.0
@@ -2335,6 +3588,7 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                         "new_path": None, "new_name": None, "preview": None,
                         "score": 0, "matched": False, "metadata": None,
                         "reason": str(exc),
+                        "reason_codes": [decision.NO_DESTINATION],
                     })
                     continue
                 results.append({
@@ -2381,65 +3635,97 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
             else:
                 if "musicbrainz" in source_errors:
                     reason = f"musicbrainz error: {source_errors['musicbrainz']}"
+                    cause = decision.PROVIDER_FAILED
                 else:
                     reason = f"No results for '{f.get('clean_name') or f['filename']}'"
+                    cause = decision.NO_CANDIDATE
                 results.append({
                     "original": f["path"], "filename": f["filename"],
                     "new_path": None, "new_name": None, "preview": None,
                     "score": 0, "matched": False, "metadata": None,
                     "reason": reason,
+                    "reason_codes": [cause],
                 })
 
-    # Two rounds. Round one matches the video groups; the subtitle pairing pass
-    # then runs, and whatever it could not pair becomes round two — matched by
-    # the SAME code below, because a subtitle carries the same detection
-    # payload a video does (the scanner ran detect() on it too). Nothing in the
-    # loop body needs to know which round it is in.
     # Questions for the user, one per ambiguous group. A prompt used to RETURN
     # from here, discarding every other group's answer — so the dialog had to
     # re-send the whole batch, and its pick then landed on all of it.
     selections: list[dict] = []
 
-    def defer_selection(prompt: dict, files: list, token: str) -> None:
-        """Ask about this group, keep going with the others."""
-        selections.append({**prompt, "group_key": token,
-                           "group_files": [f["path"] for f in files]})
-        for f in files:
-            results.append({
-                "original": f["path"], "filename": f["filename"],
-                "new_path": None, "new_name": None, "preview": None,
-                "score": 0, "matched": False, "metadata": None,
-                "needs_selection": True,
-                "reason": "Several titles match — choose the right one",
-            })
+    # The remembered choices, read ONCE for this match and off the event
+    # loop. Every group used to read and parse the whole store for itself:
+    # measured, 500 titles against 500 saved choices cost 500 reads. A
+    # music-only match never asks, so it never reads. The next match reads
+    # again, which is how a choice made or forgotten elsewhere takes effect.
+    remembered: dict = {}
+    if video_files or subtitle_files:
+        remembered = await asyncio.to_thread(load_aliases)
 
-    pending = list(groups.items())
-    subtitle_round_done = False
-    while True:
-        if not pending:
-            if subtitle_round_done:
-                break
-            subtitle_round_done = True
-            # Pairing is local and cheap, so it still runs — it is what gives
-            # already-matched videos their subtitles. Matching the leftovers is
-            # more provider work, which a cancel has just asked us not to do.
-            unpaired = _pair_subtitles(subtitle_files, video_files, results)
-            if prog.get("cancel_requested"):
-                break
-            orphan_groups: dict[tuple, list[dict]] = {}
-            for f in unpaired:
-                orphan_groups.setdefault(_group_key(f), []).append(f)
-            pending = list(orphan_groups.items())
-            prog["total"] += len(pending)
-            continue
+    async def match_corrected(key: tuple, f: dict, correction: dict) -> dict:
+        """The row for a file whose episode was chosen by hand: matched as
+        the chosen position of the chosen show, and stamped with the choice."""
+        run, problem = corrections.as_run(correction)
+        if problem:
+            held = {"original": f["path"], "filename": f["filename"],
+                    "new_path": None, "new_name": None, "preview": None,
+                    "score": 0, "matched": False, "metadata": None,
+                    "reason": problem, "reason_codes": [decision.RANGE_INVALID]}
+            gathered = {"results": [held], "selections": [], "picks": [],
+                        "outcome": {"source_errors": {}, "provider_failures": []}}
+        else:
+            season, first, last = run
+            # What the file is, as the person stated it. Its own numbers,
+            # date and episode title describe the position being replaced, so
+            # they are not offered as evidence about the new one.
+            stated = {**f, "season": season, "episode": first,
+                      "episode_end": last if last != first else None,
+                      "absolute": None, "date": None, "episode_title": None}
+            gathered = await match_group(key, [stated], correction)
+        for row in gathered["results"]:
+            row["corrected"] = {
+                **correction,
+                # The numbering the file itself carries, kept beside the
+                # choice: reverting is going back to exactly this.
+                "detected": _source_label(f.get("season"), f.get("episode"), f.get("absolute")),
+            }
+            if row.get("metadata"):
+                row["metadata"]["corrected_from"] = row["corrected"]["detected"]
+        return gathered
 
-        if prog.get("cancel_requested"):
-            break
+    async def match_group(key: tuple, group_files: list,
+                          correction: Optional[dict] = None) -> dict:
+        """One title group's rows, questions, provider failures and picks.
 
-        (group_name, detected_media, year), group_files = pending.pop(0)
-        prog["current"] += 1
-        prog["group"] = group_name
-        prog["files"] = len(group_files)
+        Nothing shared is written here — the request, the remembered choices
+        and the cache are only read — so groups can be matched side by side
+        and merged afterwards in the order they were given. A failure stays
+        with the group it happened to: another group's missing record or
+        outage is not this one's reason.
+        """
+        group_name, detected_media, year, id_tag = key
+        results: list[dict] = []
+        selections: list[dict] = []
+        source_errors: dict[str, str] = {}
+        outcome = {"source_errors": source_errors, "provider_failures": []}
+        # Picks this request made, for the coordinator to remember: one
+        # owner writes the store.
+        picks: list[tuple] = []
+        gathered = {"results": results, "selections": selections,
+                    "outcome": outcome, "picks": picks}
+
+        def defer_selection(prompt: dict, files: list, token: str) -> None:
+            """Ask about this group, keep going with the others."""
+            selections.append({**prompt, "group_key": token,
+                               "group_files": [f["path"] for f in files]})
+            for f in files:
+                results.append({
+                    "original": f["path"], "filename": f["filename"],
+                    "new_path": None, "new_name": None, "preview": None,
+                    "score": 0, "matched": False, "metadata": None,
+                    "needs_selection": True,
+                    "reason": "Several titles match — choose the right one",
+                    "reason_codes": [decision.COMPETING_CANDIDATES],
+                })
 
         # Cross-talk guard: the MusicBrainz source only matches audio.
         if req.datasource == "musicbrainz":
@@ -2450,12 +3736,12 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                     "score": 0, "matched": False, "metadata": None,
                     "reason": "MusicBrainz matches audio files only",
                 })
-            continue
+            return gathered
 
         media_type = detected_media
         # The identity of this group, as a selection prompt names it and a
         # pick must name it back. It is also the key a pick is remembered under.
-        group_token = context_key(group_name, detected_media, year)
+        group_token = context_key(group_name, detected_media, year, id_tag)
 
         # A pick in this request applies to the group it was made for. The
         # disambiguation dialog used to re-send every file of the Match click
@@ -2467,11 +3753,34 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
         sel_show_id = req.selected_show_id if pick_applies else None
         sel_show_name = req.selected_show_name if pick_applies else None
         sel_show_source = req.selected_show_source if pick_applies else None
+        if correction:
+            # The correction names the show itself. It is a statement about
+            # this file, so it is not remembered for the title (see `picks`).
+            sel_movie_id = sel_movie_source = sel_show_name = None
+            sel_show_id, sel_show_source = correction["show_id"], correction["datasource"]
 
         # A remembered pick for this title, type and year. `alias_exact` is
         # consent for exactly this context; a legacy title-only alias that does
         # not conflict is still used, but not pinned — see lookup_alias.
-        alias, alias_exact = lookup_alias(group_name, detected_media, year)
+        alias, alias_exact = lookup_alias(group_name, detected_media, year, remembered)
+
+        # An id written in the name or on its folder. It is looked up before
+        # any title search — and then used exactly as a remembered,
+        # NON-exact choice is: it names the record, and the episode, year and
+        # score checks still decide whether the file may be renamed. A pick
+        # made in this request outranks it.
+        #
+        # A pick remembered for THIS id group outranks it too: that pick was
+        # the user's answer to these very files, id and all.
+        id_notes: dict = {}
+        chosen_for_this_record = remembered.get(group_token) if id_tag else None
+        if chosen_for_this_record:
+            alias, alias_exact = chosen_for_this_record, True
+        elif id_tag and not (sel_movie_id or sel_show_id):
+            hint, why_not = await _resolve_detected_id(
+                group_files[0]["provider_ids"], detected_media)
+            alias, alias_exact, id_notes = _id_evidence(
+                hint, why_not, alias, alias_exact, group_files[0])
 
         # An explicit id pick outranks detection. Routing on media_type alone
         # discarded the override in the ONE case it exists for: detection got
@@ -2527,6 +3836,27 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                 pick_source = alias["datasource"]
                 show_pinned = alias_exact
 
+            # With no pick and no remembered choice, search now. If the search
+            # ends in a question, the files' own episode titles may answer
+            # it; a show they identify is then fetched like any show named
+            # by id, and is never treated as the user's pick.
+            searched = None
+            show_evidence = None
+            if not pick_show_id:
+                searched = await _find_series(
+                    # The show's own year only: an episode's broadcast year as a
+                    # search filter and tie-breaker finds a different show.
+                    req.datasource, group_name, _premiere_year(group_files[0]), outcome)
+                question = searched[4]
+                verified = (await _verified_by_titles(
+                    question, group_files, req.template or TEMPLATES["series"])
+                    if question else None)
+                if verified:
+                    pick_show_id, pick_show_name = verified["id"], verified["name"]
+                    pick_source = verified["source"]
+                    show_evidence = {"method": "episode_titles", "agreed": verified["agreed"],
+                                     "over": verified["over"]}
+
             if pick_show_id:
                 # Use the pre-selected show. The fetch is contained like the
                 # automatic path's: a provider failure here used to raise out
@@ -2568,28 +3898,23 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                     # flow doing its job.
                     _first_air = show_details.get("first_air_date") or ""
                     _show_year = int(_first_air[:4]) if _first_air[:4].isdigit() else None
-                    show_data = {"id": pick_show_id, "name": show_details.get("name"), "original_name": show_details.get("original_name"), "year": _show_year, "poster": f"https://image.tmdb.org/t/p/w154{show_details.get('poster_path')}" if show_details.get("poster_path") else None, "source": "tmdb", "imdb_id": await _tmdb_imdb_id(pick_show_id)}
-                    eps, failed = await _fetch_seasons(
-                        pick_show_id, show_details.get("seasons") or [])
-                    episodes_data.extend(eps)
-                    failed_seasons.update(failed)
+                    show_data = {"id": pick_show_id, "name": show_details.get("name"), "original_name": show_details.get("original_name"), "year": _show_year, "poster": f"https://image.tmdb.org/t/p/w154{show_details.get('poster_path')}" if show_details.get("poster_path") else None, "source": "tmdb", "imdb_id": await _show_imdb_id(pick_show_id, show_details), "season_list": show_details.get("seasons") or []}
 
                 # Remember the pick — but only a pick this request actually
                 # carried. Re-saving an alias hit would rewrite its timestamp
                 # on every match and, worse, make a wrong alias self-renewing.
-                if sel_show_id and show_data and show_data.get("name"):
-                    _remember_pick(group_name, detected_media, year, {
+                if sel_show_id and show_data and show_data.get("name") and not correction:
+                    picks.append((group_name, detected_media, year, {
                         "media": "series",
                         "datasource": pick_source,
                         "id": show_data["id"],
                         "name": show_data["name"],
                         "year": show_data.get("year"),
-                    })
+                    }, id_tag))
                     # Files a watch rule already held as "ambiguous" are in its
                     # done-set for the life of the process; clear it so the very
                     # next cycle acts on them, which is what "pick it once and
                     # it stays automatic" has to mean.
-                    _watch_state.clear()
             else:
                 # Search the selected source (progressively-trimmed queries,
                 # multi-match check). When it yields NOTHING — zero results or
@@ -2598,11 +3923,10 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                 # it returns anything, including the disambiguation prompt;
                 # the fallback never second-guesses a found show.
                 (show_data, episodes_data, failed_seasons,
-                 episodes_fetch_error, needs_sel) = await _find_series(
-                    req.datasource, group_name, year, outcome)
+                 episodes_fetch_error, needs_sel) = searched
                 if needs_sel:
                     defer_selection(needs_sel, group_files, group_token)
-                    continue
+                    return gathered
 
                 if show_data is None:
                     other = "tvmaze" if req.datasource == "tmdb" else "tmdb"
@@ -2611,7 +3935,7 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                         fallback_tried = other
                         (fb_show, fb_eps, fb_failed,
                          fb_eps_err, fb_sel) = await _find_series(
-                            other, group_name, year, outcome)
+                            other, group_name, _premiere_year(group_files[0]), outcome)
                         # The fallback's own ambiguity IS offered now: the
                         # prompt carries the source its candidate ids belong
                         # to, and the pick comes back with it
@@ -2621,7 +3945,7 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                         # req.datasource and would have fetched the wrong show.
                         if fb_show is None and fb_sel:
                             defer_selection(fb_sel, group_files, group_token)
-                            continue
+                            return gathered
                         if fb_show is not None:
                             fb_show["fallback_source"] = other
                             show_data, episodes_data = fb_show, fb_eps
@@ -2639,6 +3963,28 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                           # is the wrong thing to blame.
                           or pick_source
                           or req.datasource)
+            template = req.template or TEMPLATES["series"]
+            # An alternate order (FEAT-012) applies only where one has been
+            # activated for THIS show, so aired order stays the default. It
+            # rewrites the position before any lookup: the whole point is
+            # that the file's numbering is in a different order, so matching
+            # it against the aired index first is the bug. It is resolved
+            # before any season is fetched for the same reason: the seasons
+            # a file needs are the ones its numbers MAP to.
+            # A corrected file states its AIRED position, so the show's
+            # alternate order does not renumber it a second time.
+            active_order = (episode_orders.active_order(eff_source, show_data["id"])
+                            if show_data and not correction else None)
+
+            # A TMDb show, however it was arrived at — found, fallen back to,
+            # remembered or picked: fetch the seasons this group names, not
+            # the series.
+            if show_data and "season_list" in show_data:
+                wanted = _seasons_to_fetch(
+                    show_data["season_list"],
+                    _required_seasons(group_files, active_order, template))
+                episodes_data, failed_seasons = await _fetch_seasons(show_data["id"], wanted)
+
             if failed_seasons:
                 first_sn = sorted(failed_seasons)[0]
                 source_errors.setdefault(
@@ -2653,15 +3999,7 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
             # Match each file to an episode.
             # Build O(1) lookup indexes once per show and assign absolute numbers
             # so exact SxxExx / absolute matches don't need a full scan+score.
-            template = req.template or TEMPLATES["series"]
             se_index, abs_index, date_index, numbering = _index_episodes(episodes_data)
-            # An alternate order (FEAT-012) applies only where one has been
-            # activated for THIS show, so aired order stays the default. It
-            # rewrites the position before any lookup: the whole point is
-            # that the file's numbering is in a different order, so matching
-            # it against the aired index first is the bug.
-            active_order = (episode_orders.active_order(eff_source, show_data["id"])
-                            if show_data else None)
             for f in group_files:
                 best_ep = None
                 fs, fe = f.get("season"), f.get("episode")
@@ -2681,6 +4019,8 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                         fabs = None
                         order_applied = True
 
+                dated = _episodes_on(f.get("date"), date_index)
+
                 # These only pick the episode. How confident the match is
                 # comes from _episode_confidence below, for every route alike:
                 # an exact S01E01 exists in every show, so finding it says
@@ -2694,28 +4034,39 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                     # truthful season-failure reason below is what the user
                     # sees.
                     pass
-                elif fs is not None and fe is not None and (fs, fe) in se_index:
-                    best_ep = se_index[(fs, fe)]
+                elif fs is not None and fe is not None:
+                    # An explicit pair is a claim about ONE episode, so that
+                    # episode is the only one looked up. Carrying on to the
+                    # routes below is how S02E07 of a show whose second season
+                    # has four episodes became S01E07: "same number, another
+                    # season" is a different episode, not a near miss.
+                    best_ep = se_index.get((fs, fe))
                 elif fabs is not None and fabs in abs_index:
                     best_ep = abs_index[fabs]
-                elif f.get("date") and f["date"] in date_index:
-                    # Air-date hit (daily shows: Show.YYYY.MM.DD.mkv).
-                    best_ep = date_index[f["date"]]
-                elif (adj_ep := _adjacent_date_episode(f.get("date"), date_index)) is not None:
-                    # Tolerant air-date hit (±1 day, timezone skew); the
-                    # matcher's date metric scores it 0.9 so exact dates stay
-                    # preferred.
-                    best_ep = adj_ep
-                elif fabs is not None and numbering["missing"] is not None:
-                    # The file is numbered by absolute ordinal and the ordinals
-                    # are not knowable: a season before this one never arrived,
-                    # so every number after it is shifted. Air dates and
-                    # explicit season/episode pairs above are unaffected and
-                    # were already tried; guessing from the title alone is
-                    # exactly how 01 became S02E01, so hold the file and say
-                    # which season is missing.
+                elif len(dated) == 1:
+                    # Air-date hit (daily shows: Show.YYYY.MM.DD.mkv), exact or
+                    # a day either side — the matcher's date metric scores the
+                    # tolerant one 0.9. Only when ONE episode fits: two on the
+                    # same day, or one on each neighbouring day, is a question,
+                    # and whichever the provider listed last is not an answer.
+                    best_ep = dated[0]
+                elif fabs is not None:
+                    # The file is numbered by absolute ordinal and that ordinal
+                    # is not in the reliable index: either a season before it
+                    # never arrived, so every number after it is shifted, or
+                    # the show simply has fewer episodes. Air dates above are
+                    # unaffected and were already tried; guessing from the
+                    # title alone is exactly how 01 became S02E01, so hold the
+                    # file and say why.
+                    pass
+                elif f.get("date"):
+                    # A date that names no single episode. It is a coordinate
+                    # like any other: scoring every episode for the nearest
+                    # title is how an unknown date became the pilot.
                     pass
                 else:
+                    # No coordinates at all: this is the one input the broad
+                    # search is for.
                     # Within one show the title evidence is the same for every
                     # episode, so the episodes are ranked on all the evidence.
                     best_evidence = 0
@@ -2725,6 +4076,25 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                             best_evidence = evidence
                             best_ep = ep
 
+                # A multi-episode file is named only once EVERY episode it
+                # claims is verified. The end of the range is then the aired
+                # one: under an active order it is not the file's own number.
+                range_problem = None
+                aired_end = None
+                if best_ep and _is_episode_range(f):
+                    range_problem = _range_problem(f, active_order, se_index,
+                                                   show_data["name"])
+                    aired_end = best_ep["episode"] + f["episode_end"] - f["episode"]
+                if range_problem:
+                    best_ep = None
+
+                # The file's own episode title against the episode it was
+                # numbered as. Not under an active order: there the user has
+                # already said what the numbers mean.
+                title_evidence = {"agreement": NOT_COMPARABLE}
+                if best_ep and not order_applied:
+                    title_evidence = _title_evidence(f, best_ep, se_index)
+
                 if best_ep and show_data:
                     confidence = _episode_confidence(f, show_data, best_ep)
                     bindings = {
@@ -2732,8 +4102,8 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                         "y": show_data.get("year", ""),
                         "s": best_ep["season"],
                         "e": best_ep["episode"],
-                        "e_end": f.get("episode_end"),
-                        "t": _range_title(best_ep, f.get("episode_end"), se_index),
+                        "e_end": aired_end,
+                        "t": _range_title(best_ep, aired_end, se_index),
                         "d": best_ep.get("air_date", ""),
                         # The file's own absolute number is how anime releases
                         # are numbered; the provider's is a computed ordinal.
@@ -2775,6 +4145,7 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                             "new_path": None, "new_name": None, "preview": None,
                             "score": 0, "matched": False, "metadata": None,
                             "reason": str(exc),
+                            "reason_codes": [decision.NO_DESTINATION],
                         })
                         continue
                     results.append({
@@ -2798,11 +4169,32 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                         # exists — but the SELECTION reflects a decision, so
                         # the confidence gate must not silently undo it.
                         "pinned": show_pinned or order_applied,
+                        # What this show was chosen over, when it was chosen
+                        # from several.
+                        "runner_up": show_data.get("runner_up"),
+                        # What the file's episode title said about its number,
+                        # and — when the show was chosen from lookalikes by
+                        # those titles — which ones settled it.
+                        "title_evidence": title_evidence,
+                        "show_evidence": show_evidence,
+                        **_merged_notes(_conflict_fields(
+                            _year_conflict(_premiere_year(f), show_data.get("year"),
+                                           show_data["name"], "first aired in"),
+                            show_pinned), id_notes,
+                            _title_position_note(f, best_ep, title_evidence)),
                         "metadata": {
                             "show": show_data.get("name"),
                             "show_year": show_data.get("year"),
                             "season": best_ep["season"],
                             "episode": best_ep["episode"],
+                            # The verified, AIRED last episode of a range. A
+                            # re-plan and history read it from here: the
+                            # file's own number is the source order's.
+                            "episode_end": aired_end,
+                            # The show-wide ordinal, when enough history was
+                            # fetched to know it. A re-plan under an {absolute}
+                            # template reads it from here.
+                            "absolute": best_ep.get("absolute"),
                             "title": best_ep.get("title"),
                             # The joined span title for a multi-episode file,
                             # when it differs from the anchor's. Re-planning
@@ -2823,7 +4215,12 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                             "imdbid": bindings["imdbid"],
                             # Which provider actually supplied this show —
                             # differs from req.datasource after a fallback.
-                            "datasource": show_data.get("fallback_source") or req.datasource,
+                            # The provider that SERVED this show. A show named
+                            # by id on the other provider — a remembered pick,
+                            # a correction — was reported as the request's own
+                            # source, and the next lookup by that id went to
+                            # the wrong provider.
+                            "datasource": eff_source,
                             "fallback": bool(show_data.get("fallback_source")),
                             # Addresses the show for an episode-order map, and
                             # is the only id a TVmaze match has (its tmdbid is
@@ -2833,9 +4230,7 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                             # `metadata` with the rename, so "why is this file
                             # called that?" stays answerable after the map has
                             # been edited or deleted.
-                            "episode_order": ({"name": active_order["name"],
-                                               "version": active_order["version"]}
-                                              if active_order else None),
+                            "episode_order": _order_stamp(active_order),
                         },
                     })
                 else:
@@ -2843,7 +4238,11 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                     # to download" / "episode list failed" / "show found but no
                     # episode fit" / "source errored" / "key missing" /
                     # "genuinely no results".
-                    if unmapped:
+                    cause = decision.NO_CANDIDATE
+                    if range_problem:
+                        cause, reason = range_problem
+                    elif unmapped:
+                        cause = decision.ORDER_UNMAPPED
                         number = f.get("episode") or f.get("absolute") or 0
                         position = (episode_orders.format_position(f["season"], number)
                                     if f.get("season") is not None
@@ -2855,11 +4254,13 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                             f"the order, or switch the show back to aired order."
                         )
                     elif fs is not None and fs in failed_seasons:
+                        cause = decision.SEASON_UNAVAILABLE
                         reason = (
                             f"Season {fs} could not be loaded from "
                             f"{eff_source} ({failed_seasons[fs]})"
                         )
                     elif fabs is not None and numbering["missing"] is not None:
+                        cause = decision.SEASON_UNAVAILABLE
                         gap = numbering["missing"]
                         detail = failed_seasons.get(gap)
                         reason = (
@@ -2870,19 +4271,34 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                               f"Match again once that season loads."
                         )
                     elif show_data and episodes_fetch_error:
+                        cause = decision.PROVIDER_FAILED
                         reason = (
                             f"Episode list could not be loaded from "
                             f"{eff_source} ({episodes_fetch_error})"
                         )
+                    elif show_data and (fabs is not None or (fs is not None and fe is not None)):
+                        # The show answered and the requested position is not
+                        # in it. Said in those terms, so it cannot be read as
+                        # an outage or as "nothing looked similar".
+                        cause = decision.EPISODE_MISSING
+                        reason = _missing_episode_reason(
+                            show_data.get("name", group_name), fs, fe, fabs,
+                            se_index, abs_index)
+                    elif show_data and f.get("date"):
+                        cause, reason = _date_problem(
+                            show_data.get("name", group_name), f["date"], dated,
+                            failed_seasons)
                     elif show_data:
                         reason = f"No episode match in '{show_data.get('name', group_name)}'"
                     elif episodes_fetch_error:
                         # The chosen show could not be fetched at all. Without
                         # this the chain fell through to "no results" or "add a
                         # key", neither of which is what happened.
+                        cause = decision.PROVIDER_FAILED
                         reason = (f"'{pick_show_name or group_name}' could not be "
                                   f"loaded from {eff_source}: {episodes_fetch_error}")
                     elif req.datasource in source_errors:
+                        cause = decision.PROVIDER_FAILED
                         reason = f"{req.datasource} error: {source_errors[req.datasource]}"
                         if fallback_tried:
                             reason += (
@@ -2908,6 +4324,9 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                         "matched": False,
                         "metadata": None,
                         "reason": reason,
+                        # An outage is not a miss, and neither is a position
+                        # the show does not have: each says what to do next.
+                        "reason_codes": [cause],
                     })
 
         elif media_type == "movie":
@@ -2970,65 +4389,30 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
 
                 # Remember an explicit pick only — see the series branch.
                 if sel_movie_id and movie_candidates:
-                    _remember_pick(group_name, detected_media, year, {
+                    picks.append((group_name, detected_media, year, {
                         "media": "movie",
                         "datasource": pick_movie_source,
                         "id": movie_candidates[0]["id"],
                         "name": movie_candidates[0]["title"],
                         "year": movie_candidates[0].get("year"),
-                    })
-                    _watch_state.clear()
+                    }, id_tag))
 
-            if not exact_pick and tmdb.enabled:
-                tmdb_results, errs = await _cascade_search(
-                    lambda q, y: cached(("tmdb", "search_movie", q, y),
-                                        lambda: tmdb.search_movie(q, y)),
-                    group_name, year,
-                )
-                if errs:
-                    source_errors.setdefault("tmdb", errs[0])
-                for r in tmdb_results:
-                    movie_candidates.append({
-                        "title": r.title,
-                        "original_title": r.original_title,
-                        "year": r.year,
-                        "poster": r.poster_url_small,
-                        "overview": _short_overview(r.overview),
-                        "id": r.id,
-                        "source": "tmdb",
-                    })
+            if not exact_pick:
+                # Every enabled provider is asked at the same time: neither
+                # search needs the other's answer, and waiting for TMDb
+                # before starting OMDb was the whole of the difference. What
+                # comes back is merged in a fixed order — TMDb, then OMDb —
+                # whichever finished first.
+                for provider, (found, failures) in await _film_searches(group_name, year):
+                    _record_failures(outcome, failures, provider)
+                    movie_candidates.extend(found)
 
-            if not exact_pick and omdb.enabled:
-                omdb_results, errs = await _cascade_search(
-                    lambda q, y: cached(("omdb", "search_movie", q, y),
-                                        lambda: omdb.search_movie(q, y)), group_name, year,
-                )
-                if errs:
-                    source_errors.setdefault("omdb", errs[0])
-                for r in omdb_results:
-                    movie_candidates.append({
-                        "title": r.title,
-                        "original_title": r.title,   # OMDb doesn't split original_title
-                        "year": r.year,
-                        "poster": r.poster_url,
-                        # OMDb SEARCH results carry no plot (only the tt-ID
-                        # lookup does) — empty, no extra API calls.
-                        "overview": _short_overview(r.overview),
-                        "id": r.imdb_id,
-                        "source": "omdb",
-                    })
-
-            # De-duplicate candidates that appear in both sources (same title+year);
-            # keep the first (TMDB, which carries richer metadata + poster).
-            deduped: list = []
-            seen_keys: set = set()
-            for c in movie_candidates:
-                key = ((c.get("title") or "").strip().lower(), c.get("year"))
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                deduped.append(c)
-            movie_candidates = deduped
+            # Only a record listed twice is a duplicate here. Title and year
+            # are a DISPLAY name: two different films share them often enough
+            # (and two records on one provider can), and collapsing on them
+            # made the first one listed the answer. Whether a TMDb and an OMDb
+            # entry are one film is settled below, for the finalists only.
+            movie_candidates = _distinct_records(movie_candidates)
 
             # ── Remake disambiguation ──────────────────────────────────────
             # A file with NO year whose candidates contain ≥2 same-titled
@@ -3052,23 +4436,24 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                             and len({c.get("year") for c in same}) >= 2
                             and name_similarity(group_name, same[0].get("title") or "")
                                 >= _thresholds()[1]):
-                        remake_prompt = {
-                            "needs_selection": True,
-                            "media": "movie",
-                            "group_name": group_name,
-                            "candidates": [
-                                {"id": c["id"], "name": c["title"], "year": c.get("year"),
-                                 "poster": c.get("poster"),
-                                 "overview": c.get("overview") or "",
-                                 "status": "", "genres": [],
-                                 "datasource": c["source"]}
-                                for c in same[:10]
-                            ],
-                        }
+                        remake_prompt = _film_prompt(group_name, same)
                         break
                 if remake_prompt:
                     defer_selection(remake_prompt, group_files, group_token)
-                    continue
+                    return gathered
+
+            # ── A tie between different films ──────────────────────────────
+            # Asked once for the group, like the prompt above, and for the
+            # same reason: list order is not evidence.
+            if not exact_pick and group_files:
+                contenders = await _contending_films(group_files[0], movie_candidates)
+                if len(contenders) > 1:
+                    fits = {(film["source"], str(film["id"])): round(score, 3)
+                            for score, film in contenders}
+                    defer_selection(
+                        _film_prompt(group_name, [film for _score, film in contenders], fits),
+                        group_files, group_token)
+                    return gathered
 
             template = req.template or TEMPLATES["movie"]
             for f in group_files:
@@ -3141,6 +4526,7 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                             "new_path": None, "new_name": None, "preview": None,
                             "score": 0, "matched": False, "metadata": None,
                             "reason": str(exc),
+                            "reason_codes": [decision.NO_DESTINATION],
                         })
                         continue
                     results.append({
@@ -3158,6 +4544,14 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                         # stays honest, but the UI must not treat a pinned row
                         # as a weak guess and gate it out of the rename batch.
                         "pinned": movie_pinned,
+                        # What this film was chosen over, when it was chosen
+                        # from several.
+                        "runner_up": (None if exact_pick else
+                                      _film_runner_up(f, movie_candidates, best_movie)),
+                        **_merged_notes(_conflict_fields(
+                            _year_conflict(f.get("year"), best_movie.get("year"),
+                                           best_movie["title"], "is from"),
+                            movie_pinned), id_notes),
                         "metadata": {
                             "title": best_movie["title"],
                             "original_title": best_movie.get("original_title") or "",
@@ -3187,6 +4581,7 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                         reason = "No metadata source configured — add an API key in Settings"
                     else:
                         reason = f"No results for '{group_name}'"
+                    provider_failed = bool(src_errs) and not movie_candidates
                     results.append({
                         "original": f["path"],
                         "filename": f["filename"],
@@ -3197,6 +4592,8 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                         "matched": False,
                         "metadata": None,
                         "reason": reason,
+                        "reason_codes": [decision.PROVIDER_FAILED if provider_failed
+                                         else decision.NO_CANDIDATE],
                     })
         else:
             for f in group_files:
@@ -3211,6 +4608,58 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                     "metadata": None,
                     "reason": "Could not detect series/movie from filename",
                 })
+        return gathered
+
+    def absorb(found_groups: list) -> None:
+        """Merge what the groups found, in input order, and remember their
+        picks. The only place results, questions, failures and the store of
+        remembered choices are written for video groups."""
+        made_a_pick = False
+        for found in found_groups:
+            if found is None:
+                continue
+            results.extend(found["results"])
+            selections.extend(found["selections"])
+            outcome["provider_failures"].extend(found["outcome"]["provider_failures"])
+            for provider, message in found["outcome"]["source_errors"].items():
+                source_errors.setdefault(provider, message)
+            for name, media, group_year, entry, record in found["picks"]:
+                _remember_pick(name, media, group_year, entry, remembered, record)
+                made_a_pick = True
+        if made_a_pick:
+            # Files a watch rule already held as "ambiguous" are in its
+            # done-set for the life of the process; clear it so the very next
+            # cycle acts on them, which is what "pick it once and it stays
+            # automatic" has to mean.
+            _watch_state.clear()
+
+    # Two rounds. Round one matches the video groups; the subtitle pairing
+    # pass then runs, and whatever it could not pair becomes round two —
+    # matched by the SAME function, because a subtitle carries the same
+    # detection payload a video does (the scanner ran detect() on it too).
+    async def match_one(key: tuple, work) -> dict:
+        if isinstance(work, tuple):
+            return await match_corrected(key, *work)
+        return await match_group(key, work)
+
+    first_round = await _matched_in_order(
+        list(groups.items())
+        + [(key, (f, correction)) for key, f, correction in corrected],
+        match_one, prog)
+    absorb(first_round)
+    every_group_ran = all(found is not None for found in first_round)
+    if every_group_ran:
+        # Pairing is local and cheap, so it still runs after a cancel — it is
+        # what gives already-matched videos their subtitles. Matching the
+        # leftovers is more provider work, which a cancel has asked us not
+        # to do.
+        unpaired = _pair_subtitles(subtitle_files, video_files, results)
+    if every_group_ran and not prog.get("cancel_requested"):
+        orphan_groups: dict[tuple, list[dict]] = {}
+        for f in unpaired:
+            orphan_groups.setdefault(_group_key(f), []).append(f)
+        prog["total"] += len(orphan_groups)
+        absorb(await _matched_in_order(list(orphan_groups.items()), match_one, prog))
 
     # A cancel leaves files with no result at all. They are reported as
     # unmatched with a truthful reason rather than silently missing from a
@@ -3225,7 +4674,14 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
                 "new_path": None, "new_name": None, "preview": None,
                 "score": 0, "matched": False, "metadata": None,
                 "reason": "Cancelled before matching",
+                "reason_codes": [decision.CANCELLED],
             })
+
+    # A correction made for a file that has since been replaced was not
+    # used: the row says so, and the client drops it.
+    for r in results:
+        if r["original"] in outdated:
+            r["correction_outdated"] = True
 
     # Round two produced ordinary results for files that happen to be
     # subtitles: give them back their language tag (the template rendered a
@@ -3250,21 +4706,23 @@ async def _match_files_impl(req: MatchRequest, progress: dict = None):
         r["preview"] = new_path.name
         r["is_subtitle"] = True
 
+    _apply_decisions(results)
+
     # Detect conflicts. The match does not know the action, so these are
     # judged as a move or copy would see them; the UI re-plans with the chosen
     # action through /api/plan before it renames, and that is the list it acts
     # on.
-    files_by_path = {f["path"]: f for f in req.files}
-    planned = [{"original": r["original"], "new_path": r["new_path"]}
-               for r in results if r["matched"] and r["new_path"]]
-    conflicts = _decorate_conflicts(
-        planner.find_conflicts(planned, RenameAction.MOVE), files_by_path)
+    conflicts = [] if req.skip_conflicts else await asyncio.to_thread(
+        _match_conflicts, results, req.files)
 
     response = {"results": results, "conflicts": conflicts,
+                "conflicts_skipped": req.skip_conflicts,
                 "source_errors": source_errors,
                 # Classified failures for a caller that has to act on them:
                 # a revoked key is not an outage is not an empty result.
                 "provider_failures": outcome["provider_failures"]}
+    if release_choices:
+        response["release_choices"] = release_choices
     if selections:
         # Every question, plus the FIRST one at the top level for clients that
         # read a single prompt there (the CLI, older pages). Either way the
@@ -3399,6 +4857,9 @@ HISTORY_METADATA_KEYS = (
     "show", "title", "original_title", "year", "show_year", "season", "episode",
     "air_date", "overview", "tmdbid", "imdbid", "collection", "datasource",
     "artist", "album", "track",
+    # A range's verified end, and the numbering a person corrected the file
+    # FROM: "why is this called E05 when the file said E03?" is asked later.
+    "episode_end", "corrected_from",
 )
 MAX_HISTORY_TEXT = 500
 MAX_HISTORY_OVERVIEW = 300
@@ -3456,15 +4917,46 @@ def _history_metadata(meta) -> Optional[dict]:
             kept[key] = value[:MAX_HISTORY_OVERVIEW if key == "overview" else MAX_HISTORY_TEXT]
         elif isinstance(value, (int, float, bool)):
             kept[key] = value
+    order = _history_order(meta.get("episode_order"))
+    if order:
+        kept["episode_order"] = order
     return kept or None
 
 
+def _history_order(stamp) -> Optional[dict]:
+    """Which episode order named the file, bounded like every other field.
+
+    The match has always recorded it "so history can answer which order
+    produced this name" — and the filter above, which keeps plain values
+    only, dropped it on the way in.
+    """
+    if not isinstance(stamp, dict) or not isinstance(stamp.get("name"), str):
+        return None
+    kept = {"name": stamp["name"][:episode_orders.MAX_NAME_LENGTH]}
+    if isinstance(stamp.get("version"), int):
+        kept["version"] = stamp["version"]
+    if isinstance(stamp.get("group_id"), str):
+        kept["group_id"] = stamp["group_id"][:episode_orders.MAX_GROUP_ID_LENGTH]
+    return kept
+
+
+def _provider_id_tag(f: dict) -> Optional[str]:
+    """The id a file names, as one comparable word ("tmdb:603"), or None.
+    app/static/app.js providerIdTag builds the same word."""
+    ids = f.get("provider_ids") or {}
+    if ids.get("tmdb") is not None:
+        return f"tmdb:{ids['tmdb']}"
+    return f"imdb:{ids['imdb']}" if ids.get("imdb") else None
+
+
 def _group_key(f: dict) -> tuple:
-    """(title, detected media type, year) — the unit a search, a prompt and a
-    pick apply to."""
+    """(title, detected media type, year, id) — the unit a search, a prompt
+    and a pick apply to. The id is the one a file's name or folder carries:
+    two folders of one title with different ids are two records, and must
+    never share an answer."""
     year = f.get("year")
     return (f.get("clean_name", "unknown"), f.get("media_type", "unknown"),
-            year if isinstance(year, int) else None)
+            year if isinstance(year, int) else None, _provider_id_tag(f))
 
 
 def _validate_plan(operations: list, action: Optional[RenameAction] = None) -> None:
@@ -3854,6 +5346,7 @@ async def _rename_response(action: RenameAction, batch_id: str, results: list,
     # one writer, no thread crossing into the history file.
     if history_entries:
         history.add_batch(history_entries)
+    await asyncio.to_thread(_remember_renamed, operations, results, action)
 
     # Dry runs must leave the library byte-identical — no .nfo, no poster.
     sidecar_errors: list[str] = []
@@ -3895,7 +5388,14 @@ _watch_status: dict = {}       # folder -> {"last_run": iso, "last_result": str}
 #   "done":  {path: fingerprint}  — decided already, for THAT version of the
 #            file. A different file at the same path is a new question.
 #   "retry": {path: {"fingerprint": …, "attempts": n, "skip": polls}} — a
-#            failed operation backs off instead of being forgotten.
+#            failed operation, or a lookup the provider could not answer,
+#            backs off instead of being forgotten.
+#   "nfo":   {path: sidecar path} — where the .nfo that identifies a file
+#            would be, learned when the file was last detected, so a poll can
+#            notice one being added or corrected without detecting again.
+#   "device": the filesystem the folder was on when it last had files in it.
+# Every entry is for a file that was there at the last poll: state is as
+# large as the folder and no larger.
 # Cleared when the rules are saved (lets users retry after a fix) and on
 # restart.
 _watch_state: dict = {}
@@ -3999,21 +5499,125 @@ def _watch_retry(state: dict, path: str, fingerprint: Optional[dict],
     return True
 
 
-def _watch_ready(state: dict, files: list, settle: int) -> list:
-    """The files this poll may act on, and the bookkeeping behind that answer.
+class WatchFolderUnreadable(Exception):
+    """The watched folder could not be listed this cycle. Says why."""
+
+
+def _nested_destination(root: Path, output_dir: str) -> Optional[Path]:
+    """The rule's destination, when it lives inside the folder it watches.
+
+    A rule like that would otherwise re-examine everything it has already
+    organized on every poll.
+    """
+    if not output_dir:
+        return None
+    organized = Path(output_dir).expanduser().resolve()
+    if organized == root or not organized.is_relative_to(root):
+        return None
+    return organized
+
+
+def _watch_version(path: Path, sidecars: dict) -> Optional[tuple]:
+    """(path as walked, the file's real path, its fingerprint), or None when
+    it is gone. The fingerprint is the file's own — and, where its last
+    detection said which .nfo identifies it, that sidecar's as well: a
+    corrected or newly written .nfo makes a held file a new question, exactly
+    as replacing the file would."""
+    real, fingerprint = path, describe_path(path)
+    if fingerprint is not None and fingerprint["kind"] == "symlink":
+        real = path.resolve()
+        fingerprint = describe_path(real)
+    if fingerprint is None:
+        return None
+    sidecar_path = sidecars.get(str(real))
+    identity = describe_path(Path(sidecar_path)) if sidecar_path else None
+    if identity is not None:
+        fingerprint = {**fingerprint, "nfo": identity}
+    return path, str(real), fingerprint
+
+
+def _watch_survey_sync(folder: str, recursive: bool, include_extras: bool,
+                       output_dir: str, state: dict) -> list:
+    """Every media file under a watched folder as (path, real path,
+    fingerprint), in natural order. Blocking — call in a worker.
+
+    Names and file versions only. Nothing is opened, detected or read for
+    tags here: on a quiet folder this is the whole cost of a poll, and it is
+    paid again every poll. The rule's own destination, when nested, is not
+    descended into at all.
+    """
+    base = Path(folder)
+    if not base.is_dir():
+        # Unmounted NAS etc. — the rule survives (load is shape-only), the
+        # cycle just says why nothing happened.
+        raise WatchFolderUnreadable("watch folder is missing")
+    root = base.resolve()
+    organized = _nested_destination(root, output_dir)
+    media_extensions = VIDEO_EXTENSIONS | SUBTITLE_EXTENSIONS | AUDIO_EXTENSIONS
+
+    def unreadable(error: OSError) -> None:
+        if isinstance(error, PermissionError):
+            return          # one closed subfolder does not cost the rest
+        # Anything else is the storage going away under the walk. A partial
+        # list would read as "those files were deleted" and forget them.
+        raise WatchFolderUnreadable(
+            f"watch folder could not be read ({_sanitize_error(error)})") from error
+
+    surveyed = []
+    for directory, subdirectories, names in os.walk(root, onerror=unreadable):
+        here = Path(directory)
+        if not recursive:
+            subdirectories.clear()
+        subdirectories[:] = [name for name in subdirectories if here / name != organized]
+        for name in names:
+            path = here / name
+            if path.suffix.lower() not in media_extensions:
+                continue
+            # A path seen at the last poll passed this filter then, and the
+            # filter only reads the name.
+            known = str(path) in state["seen"]
+            if not (known or include_extras) and is_sample_or_extra(path, root):
+                continue
+            version = _watch_version(path, state["nfo"])
+            if version is None:
+                continue
+            # A link inside the folder can point anywhere — see
+            # _scan_dir_sync. A file that is not a link is where the walk
+            # found it: under the root, which was checked before the walk,
+            # through directories the walk does not follow links into.
+            is_link = version[1] != str(path)
+            if is_link and not (Path(version[1]).is_file() and scope.permits(path)):
+                continue
+            if version[2]["kind"] != "file":
+                continue
+            surveyed.append(version)
+    surveyed.sort(key=lambda version: _natural_key(version[0]))
+
+    # A mountpoint whose volume has gone is an ordinary, empty folder on a
+    # different filesystem. Reading that as "every file was deleted" would
+    # forget what has been organized, and organize it again on remount.
+    device = root.stat().st_dev
+    if not surveyed and state.get("device") not in (None, device):
+        raise WatchFolderUnreadable(
+            "watch folder is empty and on a different volume than before — "
+            "if it is a mount, check it is mounted")
+    if surveyed:
+        state["device"] = device
+    return surveyed
+
+
+def _watch_ready(state: dict, surveyed: list, settle: int) -> list:
+    """The (path, real path) pairs this poll may act on, and the bookkeeping
+    behind that answer.
 
     Readiness is per VERSION of a file: a replacement at a path already
     decided — a re-downloaded release, a file that was below the floor and has
     been fixed — is a new question, and a failed operation waits out its
-    backoff instead of being retried every poll.
+    backoff instead of being retried every poll. Decided here, from the
+    survey alone, so that only a file which IS ready costs a detection.
     """
     previous, current, ready = state["seen"], {}, []
-    for f in files:
-        resolved = Path(f["path"]).resolve()
-        path = str(resolved)
-        fingerprint = describe_path(resolved)
-        if fingerprint is None:
-            continue            # vanished between the walk and now
+    for walked, path, fingerprint in surveyed:
         seen_before = previous.get(path)
         stable = (seen_before["stable"] + 1
                   if seen_before and seen_before["fingerprint"] == fingerprint else 0)
@@ -4028,30 +5632,49 @@ def _watch_ready(state: dict, files: list, settle: int) -> list:
             waiting["skip"] -= 1
             continue
         if stable >= settle:
-            ready.append(f)
+            ready.append((walked, path))
 
     state["seen"] = current
     # Forget what is no longer there, so the state cannot grow without bound
     # across a long-running process.
-    state["done"] = {p: fp for p, fp in state["done"].items() if p in current}
-    state["retry"] = {p: v for p, v in state["retry"].items() if p in current}
+    for kept in ("done", "retry", "nfo"):
+        state[kept] = {p: value for p, value in state[kept].items() if p in current}
     return ready
 
 
-def _watch_output_filter(files: list, folder: str, output_dir: str) -> list:
-    """Drop the rule's own destination subtree from its input.
+def _watch_detect_sync(ready: list) -> tuple:
+    """Detection — names, folders, tags and sidecars — for the files a poll
+    is about to act on: (entries, {real path: where its .nfo would be}).
+    Blocking — call in a worker."""
+    entries = _add_local_ids([_file_entry(walked) for walked, _path in ready])
+    sidecars = {}
+    for (_walked, path), entry in zip(ready, entries):
+        nfo_path, _root_tag = _sidecar_of(entry)
+        if nfo_path is not None:
+            sidecars[path] = str(nfo_path)
+    return entries, sidecars
 
-    A rule whose destination lives inside the folder it watches would other-
-    wise re-examine everything it has already organized on every poll.
-    """
-    if not output_dir:
-        return files
-    root = Path(folder).expanduser().resolve()
-    organized = Path(output_dir).expanduser().resolve()
-    if organized == root or not organized.is_relative_to(root):
-        return files
-    return [f for f in files
-            if not Path(f["path"]).resolve().is_relative_to(organized)]
+
+def _watch_changed_sync(state: dict, originals: list) -> set:
+    """The files among `originals` that are no longer the version this poll
+    looked up. Blocking — call in a worker."""
+    changed = set()
+    for original in originals:
+        version = _watch_version(Path(original), state["nfo"])
+        seen = state["seen"].get(version[1]) if version else None
+        if seen is None or seen["fingerprint"] != version[2]:
+            changed.add(original)
+    return changed
+
+
+# A provider that did not answer has not said "no". These are waited out and
+# asked again, with the same backoff as a failed move, instead of being
+# settled as "nothing matches this file".
+TEMPORARY_MISSES = frozenset({decision.PROVIDER_FAILED, decision.SEASON_UNAVAILABLE})
+
+
+def _is_temporary_miss(result: dict) -> bool:
+    return bool(TEMPORARY_MISSES.intersection(result.get("reason_codes") or ()))
 
 
 async def _watch_one(w: dict) -> None:
@@ -4069,31 +5692,46 @@ async def _watch_one(w: dict) -> None:
         except ValueError as exc:
             _watch_log_add(folder, f"skipped — {exc}")
             return
-    if not Path(folder).is_dir():
-        # Unmounted NAS etc. — the rule survives (load is shape-only), the
-        # cycle just says why nothing happened.
-        _watch_log_add(folder, "watch folder is missing — skipped")
+    st = _watch_state.setdefault(
+        folder, {"seen": {}, "done": {}, "retry": {}, "nfo": {}})
+
+    # Cheap first: which files are there, and which version of each. Only
+    # the ones that are ready — settled, and not already decided — are then
+    # detected, which is where names are parsed and audio tags are read.
+    try:
+        surveyed = await asyncio.to_thread(
+            _watch_survey_sync, folder, w["recursive"], w["include_extras"],
+            (w.get("output_dir") or "").strip(), st)
+    except WatchFolderUnreadable as exc:
+        _watch_log_add(folder, f"{exc} — skipped")
         return
-    st = _watch_state.setdefault(folder, {"seen": {}, "done": {}, "retry": {}})
-
-    scan = await asyncio.to_thread(
-        _scan_dir_sync, folder, w["recursive"], {"seen": 0, "media": 0},
-        w["include_extras"])
-    files = scan["files"]
-    if w["media_types"]:
-        # Filtered before the settle bookkeeping, so a type this rule ignores
-        # never enters its state at all.
-        files = [f for f in files if f.get("media_type") in w["media_types"]]
-    files = _watch_output_filter(files, folder, (w.get("output_dir") or "").strip())
-
-    ready = _watch_ready(st, files, _watch_settle_polls())
+    ready = _watch_ready(st, surveyed, _watch_settle_polls())
     if not ready:
         return
+    detected, sidecars = await asyncio.to_thread(_watch_detect_sync, ready)
+    st["nfo"].update(sidecars)
+    files = []
+    for (_walked, path), entry in zip(ready, detected):
+        if entry.get("nfo_identity") is not None:
+            # Decided against the file AND the sidecar that was just read.
+            st["seen"][path]["fingerprint"] = {
+                **st["seen"][path]["fingerprint"], "nfo": entry["nfo_identity"]}
+        if w["media_types"] and entry.get("media_type") not in w["media_types"]:
+            # A type this rule ignores: settled for this version of the file,
+            # so it is not detected again until it changes.
+            st["done"][path] = st["seen"][path]["fingerprint"]
+            continue
+        files.append(entry)
+    if not files:
+        return
+    ready = files
 
     try:
         req = MatchRequest(
             files=ready, datasource=w["datasource"], template=w["template"],
             output_dir=w.get("output_dir") or None,
+            # The rule judges its own operations, for the action it uses.
+            skip_conflicts=True,
         )
     except Exception as exc:   # e.g. destination vanished since save
         _watch_log_add(folder, f"rule invalid right now: {_sanitize_error(exc)}")
@@ -4116,12 +5754,17 @@ async def _watch_one(w: dict) -> None:
 
     ops, held = [], 0
     best_held = 0.0
+    unanswered = 0
     for r in data.get("results", []):
         rp = str(Path(r["original"]).resolve())
-        if (r.get("matched") and r.get("new_path")
-                and r.get("score", 0) >= threshold):
+        seen_fingerprint = (st["seen"].get(rp) or {}).get("fingerprint")
+        if _is_temporary_miss(r):
+            unanswered += _watch_retry(st, rp, seen_fingerprint, folder,
+                                       r.get("reason") or "lookup failed")
+        elif decision.eligible(r, threshold):
             ops.append({"original": r["original"], "new_path": r["new_path"],
                         "metadata": r.get("metadata"),
+                        "confirmed_match": True,
                         "is_subtitle": bool(r.get("is_subtitle")),
                         # Same audit trail an interactive rename writes — a
                         # watch-folder run is exactly where "why did this move?"
@@ -4132,9 +5775,22 @@ async def _watch_one(w: dict) -> None:
         else:
             # Decided for THIS version of the file: don't re-spam providers for
             # it every cycle, but reconsider it if it is replaced.
-            st["done"][rp] = (st["seen"].get(rp) or {}).get("fingerprint")
+            st["done"][rp] = seen_fingerprint
+            st["retry"].pop(rp, None)
             held += 1
             best_held = max(best_held, r.get("score", 0) or 0)
+    if unanswered:
+        _watch_log_add(folder, f"{unanswered} file(s) could not be looked up — will retry")
+
+    # The lookup took time. A file replaced or still being written meanwhile
+    # is not the file that was looked up: it is left alone, not marked as
+    # decided, and settles again as the new version it is.
+    changed = await asyncio.to_thread(
+        _watch_changed_sync, st, [op["original"] for op in ops])
+    if changed:
+        ops = [op for op in ops if op["original"] not in changed]
+        _watch_log_add(folder, f"{len(changed)} file(s) changed while being looked up "
+                               f"— left for the next poll")
 
     # A file already sitting where this rule would put it is not work — this is
     # what stops a rule from re-organizing its own output when the destination
@@ -4193,6 +5849,7 @@ async def _watch_one(w: dict) -> None:
     except Busy as exc:
         _watch_log_add(folder, f"skipped this cycle: {exc}")
         return
+    await asyncio.to_thread(_remember_renamed, ops, results, action)
     if w.get("write_sidecars"):
         for err in await _write_batch_sidecars(ops, results):
             _watch_log_add(folder, f"sidecar: {err}")
@@ -4442,54 +6099,178 @@ def _track_key(disc, position) -> tuple:
     return (int(disc or 1), int(position or 0))
 
 
+# How far a file's length may be from the track's before it is another
+# recording: encoder padding and lead-out differ by a second or two, a live
+# take or a radio edit by far more.
+TRACK_DURATION_TOLERANCE_MS = 7000
+# Below this, two artist names are different people. Loose on purpose: a
+# file tagged "Radiohead feat. X" is still Radiohead's track.
+TRACK_ARTIST_AGREEMENT = 0.6
+
+BASIS_RECORDING = "recording id"
+BASIS_POSITION = "tagged position"
+BASIS_ORDER = "file order"
+
+
+def _tagged_number(entry: dict, tags: dict) -> Optional[int]:
+    number = tags.get("track") or entry.get("track")
+    return number if isinstance(number, int) and number > 0 else None
+
+
+def _by_position(entry: dict, tags: dict, tracks: list) -> tuple:
+    """(track, why not) from the file's disc and track numbers.
+
+    A disc that is not stated is not assumed to be disc 1: on a release with
+    several discs, "track 2" names one track per disc. The title may still
+    say which — and if it does not, nothing here does.
+    """
+    number = _tagged_number(entry, tags)
+    if number is None:
+        return None, ""
+    disc = tags.get("disc")
+    candidates = [row for row in tracks
+                  if row["position"] == number and (not disc or row["disc"] == disc)]
+    if len(candidates) <= 1:
+        return (candidates[0] if candidates else None), ""
+    title = _file_title(entry, tags)
+    named = [row for row in candidates
+             if title and name_similarity(title, row["title"]) >= TRACK_TITLE_CONFIDENT]
+    if len(named) == 1:
+        return named[0], ""
+    return None, f"no disc number, and track {number} is on {len(candidates)} discs"
+
+
+def _by_recording(tags: dict, entry: dict, tracks: list) -> tuple:
+    """(track, why not) from the recording id in the file's tags.
+
+    The id is an identity; a position is where someone put the file. One
+    recording can sit on a release more than once — on both discs, or as an
+    album and a bonus version — and then only the position can say which.
+    """
+    recording = tags.get("musicbrainz_recording_id")
+    same = [row for row in tracks if recording and row["recording_id"] == recording]
+    if len(same) <= 1:
+        return (same[0] if same else None), ""
+    placed, _why = _by_position(entry, tags, same)
+    if placed is not None:
+        return placed, ""
+    # One of these, and nothing says which. The first is offered — never a
+    # track that is some other recording — and the doubt is stated.
+    return same[0], f"this recording is on the release {len(same)} times"
+
+
+def _file_title(entry: dict, tags: dict) -> str:
+    return (tags.get("title") or entry.get("title") or "").strip()
+
+
+def _artists_differ(first: str, second: str) -> bool:
+    one, other = normalize(first), normalize(second)
+    if not one or not other or one in other or other in one:
+        return False
+    return name_similarity(first, second) < TRACK_ARTIST_AGREEMENT
+
+
+def _track_conflicts(entry: dict, tags: dict, track: dict, basis: str) -> list:
+    """What the file says about itself that this track contradicts. Each is
+    a strong signal: an id, a tagged title, the track's own artist, the
+    length. Anything the file does not state is neutral — a missing length
+    is not evidence either way."""
+    conflicts = []
+    recording = tags.get("musicbrainz_recording_id")
+    if recording and recording != track["recording_id"]:
+        conflicts.append("its recording id is another recording")
+    title = tags.get("title")
+    if (basis != BASIS_RECORDING and title
+            and name_similarity(title, track["title"]) < TRACK_TITLE_MINIMUM):
+        conflicts.append(f"it is tagged \u201c{title}\u201d")
+    # The TRACK's artist, which on a compilation is not the release's.
+    artist = tags.get("artist")
+    if artist and track.get("artist") and _artists_differ(artist, track["artist"]):
+        conflicts.append(f"it is by {artist}, the track by {track['artist']}")
+    length, expected = tags.get("duration_ms"), track.get("length_ms")
+    if length and expected and abs(length - expected) > TRACK_DURATION_TOLERANCE_MS:
+        conflicts.append(f"it runs {round(length / 1000)}s, the track {round(expected / 1000)}s")
+    return conflicts
+
+
+def _placed(entry: dict, tags: dict, tracks: list, order: int) -> dict:
+    """Where one file goes on the release, on what basis, and what is
+    uncertain about it."""
+    track, unresolved = _by_recording(tags, entry, tracks)
+    basis, confident = BASIS_RECORDING, not unresolved
+    if track is None:
+        track, unresolved = _by_position(entry, tags, tracks)
+        basis, confident = BASIS_POSITION, True
+    if track is None:
+        track, score = _best_title_match(entry, tracks)
+        basis = f"title match ({round(score * 100)}%)"
+        confident = score >= TRACK_TITLE_CONFIDENT
+    if track is None and order < len(tracks):
+        track, basis, confident = tracks[order], BASIS_ORDER, False
+    if track is None:
+        return {"track": None, "basis": "", "uncertain": "", "conflicts": []}
+    # What could not be settled on the way here, and the guess that was made
+    # instead. A confident placement has neither.
+    guessed = basis if basis != BASIS_RECORDING else ""
+    doubts = [] if confident else [text for text in (unresolved, guessed) if text]
+    return {"track": track, "basis": basis, "uncertain": " · ".join(doubts),
+            "conflicts": _track_conflicts(entry, tags, track, basis)}
+
+
 def _map_files_to_tracks(files: list[dict], release: MBRelease) -> list[dict]:
-    """Which file is which track, and how sure we are.
+    """Which file is which track, how that was decided, and what about it a
+    person should look at first.
 
-    Three sources of evidence, strongest first:
+    Evidence, strongest first:
 
-      1. the file's own disc/track tags (FEAT-009) — an exact position;
-      2. its title against the track titles — one clear winner only;
-      3. its order within the batch — a guess, and marked as one.
+      1. the recording id in the file's tags — an identity;
+      2. its disc and track tags — a position, taken only when it names one
+         track (an unstated disc is not disc 1);
+      3. its title against the track titles — one clear winner only;
+      4. its order within the batch — a guess, and marked as one.
 
-    Anything that is not (1) or a confident (2) comes back `needs_review`, and
-    so does any track two files both claim. The UI does not auto-apply those:
-    renaming the wrong track of a 27-track box set is not recoverable by
-    looking at the result.
+    A position used to be accepted without looking further, so tags copied
+    from the wrong file renamed it as the wrong track. The chosen track is
+    now checked against everything else the file states — id, tagged title,
+    track artist, length — and a disagreement is reported. Then every track
+    more than one file was placed on is reported on ALL of those files: the
+    first to claim it is no more likely to be right than the last.
+
+    Each row carries `reason_codes` for the common decision field. The UI
+    does not auto-apply any of them: renaming the wrong track of a 27-track
+    box set is not recoverable by looking at the result.
     """
     tracks = _release_tracks(release)
-    by_position = {_track_key(row["disc"], row["position"]): row for row in tracks}
-    taken: dict[tuple, int] = {}
-    mapped: list[dict] = []
-
     ordered = sorted(files, key=lambda f: _natural_key(Path(f.get("path") or "")))
-    for order, entry in enumerate(ordered):
-        tags = entry.get("tags") or {}
-        track_row, reason, confident = None, "", False
+    placed = [_placed(entry, entry.get("tags") or {}, tracks, order)
+              for order, entry in enumerate(ordered)]
 
-        tagged = _track_key(tags.get("disc") or 1, tags.get("track") or entry.get("track") or 0)
-        if tagged[1] and tagged in by_position:
-            track_row, reason, confident = by_position[tagged], "tagged position", True
+    claims: dict[tuple, int] = {}
+    for row in placed:
+        if row["track"]:
+            key = _track_key(row["track"]["disc"], row["track"]["position"])
+            claims[key] = claims.get(key, 0) + 1
 
-        if track_row is None:
-            track_row, score = _best_title_match(entry, tracks)
-            if track_row is not None:
-                confident = score >= TRACK_TITLE_CONFIDENT
-                reason = f"title match ({round(score * 100)}%)"
-
-        if track_row is None and order < len(tracks):
-            track_row, reason, confident = tracks[order], "file order", False
-
-        key = _track_key(track_row["disc"], track_row["position"]) if track_row else None
-        clash = key is not None and key in taken
-        if key is not None:
-            taken.setdefault(key, order)
-
+    mapped = []
+    for entry, row in zip(ordered, placed):
+        track = row["track"]
+        claimants = claims[_track_key(track["disc"], track["position"])] if track else 0
+        codes, reasons = [], []
+        if row["conflicts"]:
+            codes.append(decision.TRACK_CONFLICT)
+            reasons.append("conflict: " + "; ".join(row["conflicts"]))
+        if claimants > 1:
+            codes.append(decision.TRACK_CLAIMED_TWICE)
+            reasons.append(f"{claimants} files claim this track")
+        if row["uncertain"]:
+            reasons.append(row["uncertain"])
         mapped.append({
             "path": entry.get("path"),
             "filename": entry.get("filename") or Path(entry.get("path") or "").name,
-            "track": track_row,
-            "reason": "two files claim this track" if clash else reason,
-            "needs_review": track_row is None or not confident or clash,
+            "track": track,
+            "reason": " · ".join(reasons) or row["basis"],
+            "reason_codes": codes,
+            "needs_review": track is None or bool(reasons),
         })
     return mapped
 
@@ -4543,28 +6324,134 @@ async def get_music_release(release_id: str):
     return {"release": _release_summary(release), "tracks": _release_tracks(release)}
 
 
-@app.post("/api/music/release/apply")
-async def apply_music_release(req: ReleaseApplyRequest):
-    """Name these files from that edition.
+# ── Whole albums, matched together — CS-023 ──────────────────────────────
+# A recording search per file cost a 12-track album 12 throttled requests,
+# and each track took whichever release its own search listed first: one
+# album, several editions. An album is one question, so it is asked once.
 
-    Returns match rows in the same shape /api/match does, so the UI writes
-    them into matchResults unchanged — plus the mapping, so the dialog can
-    show which file became which track and which ones need a look first.
+MIN_ALBUM_FILES = 2             # fewer is a track, not an album
+ALBUM_TITLE_AGREEMENT = 0.85
+MBID_PATTERN = re.compile(r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.IGNORECASE)
+DISC_FOLDER = re.compile(r"^(cd|disc|disk)[ ._-]*\d+$", re.IGNORECASE)
+MAX_OFFERED_EDITIONS = 10
+
+
+def _album_folder(path: str) -> str:
+    """The folder an album lives in: a "CD 2" folder is part of its album."""
+    folder = Path(path).parent
+    return str(folder.parent if DISC_FOLDER.match(folder.name) else folder)
+
+
+def _album_key(f: dict) -> Optional[tuple]:
+    """What makes two files the same album, or None for a file that names
+    none. A release id in the tags is the edition itself. Otherwise folder,
+    album and album artist together: two "Greatest Hits" in two folders, or
+    by two album artists, are two albums."""
+    tags = f.get("tags") or {}
+    release_id = tags.get("musicbrainz_album_id")
+    if isinstance(release_id, str) and MBID_PATTERN.match(release_id):
+        return ("release", release_id.lower())
+    album = tags.get("album") or f.get("album")
+    if not album:
+        return None
+    return ("album", _album_folder(f["path"]), normalize(album),
+            normalize(tags.get("album_artist") or ""))
+
+
+def _album_groups(files: list) -> list:
+    """The albums among these files, as {"release_id", "album", "artist",
+    "files"}. Files that belong to no group of at least MIN_ALBUM_FILES are
+    left for the per-file lookup."""
+    grouped: dict = {}
+    for f in files:
+        key = _album_key(f)
+        if key is not None:
+            grouped.setdefault(key, []).append(f)
+    albums = []
+    for key, members in grouped.items():
+        if len(members) < MIN_ALBUM_FILES:
+            continue
+        tags = [member.get("tags") or {} for member in members]
+        credited = {tag.get("album_artist") for tag in tags if tag.get("album_artist")}
+        performers = {tag.get("artist") or member.get("artist")
+                      for tag, member in zip(tags, members)}
+        # One name everyone agrees on, or none: a compilation has no single
+        # artist to search by.
+        artist = (credited.pop() if len(credited) == 1
+                  else performers.pop() if len(performers) == 1 and not credited else None)
+        albums.append({
+            "release_id": key[1] if key[0] == "release" else None,
+            "album": tags[0].get("album") or members[0].get("album") or "",
+            "artist": artist, "files": members})
+    return albums
+
+
+def _expected_tracks(album: dict) -> int:
+    """How many tracks the edition should have: what the files' own "n of
+    total" tags add up to across discs, else how many files there are."""
+    totals = {}
+    for member in album["files"]:
+        tags = member.get("tags") or {}
+        if tags.get("track_total"):
+            totals[tags.get("disc") or 1] = tags["track_total"]
+    return sum(totals.values()) or len(album["files"])
+
+
+def _is_plausible_edition(release: MBRelease, album: dict) -> bool:
+    if name_similarity(album["album"], release.title) < ALBUM_TITLE_AGREEMENT:
+        return False
+    if album["artist"] and release.artist and _artists_differ(album["artist"], release.artist):
+        return False
+    return release.track_count >= len(album["files"])
+
+
+async def _album_release(album: dict) -> tuple:
+    """(the edition these files are, the editions that compete for it).
+
+    One lookup when the files name the release; otherwise one search and one
+    detail fetch — for the edition whose track count is what the files say,
+    or for the only plausible one. Several plausible editions of different
+    sizes, and nothing to choose by, is a question for a person: none is
+    fetched.
     """
-    try:
-        release = await cached(("musicbrainz", "release", req.release_id),
-                               lambda: mb.get_release(req.release_id))
-    except Exception as exc:
-        raise HTTPException(status_code=502,
-                            detail=f"musicbrainz error: {_sanitize_error(exc)}")
-    if release is None:
-        raise HTTPException(status_code=404, detail=f"No release {req.release_id}")
+    if album["release_id"]:
+        release_id = album["release_id"]
+        return await cached(("musicbrainz", "release", release_id),
+                            lambda: mb.get_release(release_id)), []
+    found = await cached(
+        ("musicbrainz", "releases", album["artist"], album["album"], MAX_RELEASE_RESULTS),
+        lambda: mb.search_releases(album["artist"], album["album"], MAX_RELEASE_RESULTS))
+    plausible = [release for release in found if _is_plausible_edition(release, album)]
+    expected = _expected_tracks(album)
+    sized = [release for release in plausible if release.track_count == expected]
+    chosen = sized[0] if sized else (plausible[0] if len(plausible) == 1 else None)
+    if chosen is None:
+        return None, plausible
+    return await cached(("musicbrainz", "release", chosen.id),
+                        lambda: mb.get_release(chosen.id)), []
 
-    template = (req.template or "").strip() or TEMPLATES["music"]
-    out_base = Path(req.output_dir) if req.output_dir else None
-    mapping = _map_files_to_tracks(req.files, release)
+
+def _album_is_verified(mapping: list) -> bool:
+    """Does every file have a track on this edition that nothing it says
+    about itself contradicts? One that does not means these files are not
+    (all) this edition, and each is better asked about on its own."""
+    return all(row["track"] is not None and decision.TRACK_CONFLICT not in row["reason_codes"]
+               for row in mapping)
+
+
+def _edition_choice(album: dict, competing: list) -> dict:
+    return {"album": album["album"], "artist": album["artist"],
+            "files": [member["path"] for member in album["files"]],
+            "editions": [_release_summary(release)
+                         for release in competing[:MAX_OFFERED_EDITIONS]]}
+
+
+def _release_rows(mapping: list, release: MBRelease, template: str,
+                  out_base: Optional[Path], score: float) -> list:
+    """Match rows, in /api/match's shape, for files mapped onto one edition
+    (see _map_files_to_tracks). Used when a person chooses a release and
+    when a whole album is matched together."""
     disc_total = release.disc_total
-
     results = []
     for row in mapping:
         track = row["track"]
@@ -4588,6 +6475,7 @@ async def apply_music_release(req: ReleaseApplyRequest):
                 "new_path": None, "new_name": None, "preview": None,
                 "score": 0, "matched": False, "metadata": None,
                 "reason": str(exc),
+                "reason_codes": [decision.NO_DESTINATION],
             })
             continue
 
@@ -4599,13 +6487,14 @@ async def apply_music_release(req: ReleaseApplyRequest):
             "preview": (str(new_path.relative_to(original.parent))
                         if out_base is None else str(new_path)),
             "naming": _naming_snapshot(bindings, out_base or original.parent, template),
-            # A chosen edition is an identity the user asserted, not a guess —
-            # except where the FILE could not be placed on it, which is what
-            # needs_review says.
-            "score": 1.0,
+            # How sure the EDITION is: 1.0 when a person chose it or the
+            # files name it by id. Whether each FILE could be placed on it is
+            # a separate matter, which is what needs_review says.
+            "score": score,
             "matched": True,
             "needs_review": row["needs_review"],
             "reason": row["reason"] if row["needs_review"] else None,
+            "reason_codes": row["reason_codes"],
             "metadata": {
                 "artist": bindings["artist"],
                 "albumartist": bindings["albumartist"],
@@ -4623,7 +6512,32 @@ async def apply_music_release(req: ReleaseApplyRequest):
                 "datasource": "musicbrainz",
             },
         })
+    return results
 
+
+@app.post("/api/music/release/apply")
+async def apply_music_release(req: ReleaseApplyRequest):
+    """Name these files from that edition.
+
+    Returns match rows in the same shape /api/match does, so the UI writes
+    them into matchResults unchanged — plus the mapping, so the dialog can
+    show which file became which track and which ones need a look first.
+    """
+    try:
+        release = await cached(("musicbrainz", "release", req.release_id),
+                               lambda: mb.get_release(req.release_id))
+    except Exception as exc:
+        raise HTTPException(status_code=502,
+                            detail=f"musicbrainz error: {_sanitize_error(exc)}")
+    if release is None:
+        raise HTTPException(status_code=404, detail=f"No release {req.release_id}")
+
+    template = (req.template or "").strip() or TEMPLATES["music"]
+    out_base = Path(req.output_dir) if req.output_dir else None
+    mapping = _map_files_to_tracks(req.files, release)
+    results = _release_rows(mapping, release, template, out_base, 1.0)
+
+    _apply_decisions(results)
     return {
         "release": _release_summary(release),
         "mapping": [{k: v for k, v in row.items() if k != "track"} | {
@@ -5450,12 +7364,51 @@ async def get_aliases():
 async def delete_alias(key: str):
     """Forget one remembered pick. `key` is a normalized title, never a path —
     it is only ever used as a dict key, so it cannot address the filesystem."""
+    withdrawn = load_aliases().get(key)
     removed = forget_alias(key)
     # A watch rule may have held this title's files as "ambiguous"; let the
     # next cycle re-evaluate them under the new (absent) answer.
     if removed:
         _watch_state.clear()
+    # The files renamed on the strength of that answer are asked again too.
+    if removed and withdrawn and match_store.enabled():
+        match_store.forget_record(withdrawn["datasource"], withdrawn["id"])
     return {"removed": removed}
+
+
+# ── Remembered file matches: what is kept, and how to drop it — CS-021 ───
+
+class ForgetMatchesRequest(BaseModel):
+    paths: list[str] = PydanticField(min_length=1, max_length=MAX_BATCH_FILES)
+
+
+def _forget_files(paths: list) -> int:
+    """Forget these files wherever their entries are stored. Blocking."""
+    real = [Path(path).expanduser().resolve() for path in paths]
+    identities = [match_store.identity_of(path, describe_path(path)) for path in real]
+    return match_store.forget_paths((str(path) for path in real), identities)
+
+
+@app.get("/api/match-store")
+async def match_store_status():
+    """Whether confirmed matches are remembered, and how many are."""
+    return {"enabled": match_store.enabled(),
+            "entries": await asyncio.to_thread(match_store.count),
+            "max_entries": match_store.MAX_ENTRIES,
+            "max_age_days": match_store.MAX_AGE_DAYS}
+
+
+@app.post("/api/match-store/forget")
+async def forget_matches(req: ForgetMatchesRequest):
+    """Forget what these files were confirmed as. The files are not touched."""
+    return {"removed": await asyncio.to_thread(_forget_files, req.paths)}
+
+
+@app.post("/api/match-store/clear")
+async def clear_matches():
+    """Forget every remembered file match. Settings, titles and the files
+    themselves are untouched."""
+    return {"removed": await asyncio.to_thread(match_store.clear)}
 
 
 # ─── Alternate episode orders — FEAT-012 ──────────────────────────────
@@ -5527,6 +7480,261 @@ async def forget_episode_order(req: EpisodeOrderSelection):
     if removed:
         _watch_state.clear()
     return {"removed": removed, **episode_orders.for_show(req.datasource, req.show_id)}
+
+
+# ── The episodes of one show, for choosing among — CS-020 ────────────────
+
+MAX_LISTED_EPISODES = 5000
+
+
+async def _listed_episodes(datasource: str, show_id: str) -> tuple:
+    """(show name, episodes, seasons that could not be loaded) for a show
+    named by id, through the same cache entries a match reads."""
+    details = await _fetch_picked_show(datasource, show_id)
+    if datasource == "tvmaze":
+        listed = await cached(("tvmaze", "episodes", show_id),
+                              lambda: with_retry(lambda: tvmaze.get_episodes(show_id)))
+        episodes = [{"season": e.season, "episode": e.episode, "title": e.title,
+                     "air_date": e.air_date} for e in listed]
+        return details.name, episodes, []
+    episodes, failed = await _fetch_seasons(show_id, details.get("seasons") or [])
+    return details.get("name") or "", episodes, sorted(failed)
+
+
+@app.get("/api/episodes")
+async def list_episodes(datasource: str = Query(..., max_length=32),
+                        show_id: str = Query(..., min_length=1,
+                                             max_length=corrections.MAX_SHOW_ID_LENGTH)):
+    """Every episode of one show, for the per-file episode picker. Reads
+    only."""
+    if datasource not in corrections.PROVIDERS or (datasource == "tmdb" and not show_id.isdigit()):
+        raise HTTPException(status_code=400, detail="Name a TMDb or TVmaze show by its id.")
+    try:
+        name, episodes, failed = await _listed_episodes(datasource, show_id)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"{datasource.upper()} could not list this show's episodes "
+                   f"({_sanitize_error(exc)}).")
+    listed = sorted(
+        ({"season": e["season"], "episode": e["episode"], "title": e.get("title") or "",
+          "air_date": e.get("air_date") or ""} for e in episodes
+         if isinstance(e.get("season"), int) and isinstance(e.get("episode"), int)),
+        key=lambda e: (e["season"], e["episode"]))
+    return {"show": name, "episodes": listed[:MAX_LISTED_EPISODES],
+            "failed_seasons": failed,
+            "not_shown": max(0, len(listed) - MAX_LISTED_EPISODES)}
+
+
+# ── Orders the provider publishes — CS-019 ───────────────────────────────
+# TMDb keeps DVD, absolute, digital and other orders as "episode groups".
+# They are asked for when someone opens the order dialog, never by a match:
+# aired order, or the order already active, stays in effect until a person
+# chooses otherwise. An imported group is stored as an ordinary order, so
+# everything that reads one — the matcher, the CLI, watch rules, history —
+# is unchanged.
+
+MAX_PROVIDER_ORDERS = 12        # groups previewed for one show
+MAX_PREVIEW_FILES = 5000
+ORDER_PREVIEW_SAMPLES = 8
+ORDER_PREVIEW_GAPS = 20
+ORDER_PREVIEW_NAME_LENGTH = 255
+GROUP_ID_PATTERN = r"^[A-Za-z0-9]{1,64}$"
+NO_PROVIDER_ORDERS = {
+    "tvmaze": "TVmaze does not publish alternate orders. A CSV can still be imported below.",
+}
+
+
+def _order_stamp(active_order: Optional[dict]) -> Optional[dict]:
+    """Which order produced a name: what a result and its history record."""
+    if not active_order:
+        return None
+    stamp = {"name": active_order["name"], "version": active_order["version"]}
+    if active_order.get("group_id"):
+        stamp["group_id"] = active_order["group_id"]
+    return stamp
+
+
+class ProviderOrdersRequest(BaseModel):
+    datasource: str = PydanticField(min_length=1, max_length=32)
+    show_id: str = PydanticField(min_length=1, max_length=64)
+    # The show's files in the review, as the scan described them: what each
+    # order would do is shown against these.
+    files: list[dict] = PydanticField(default_factory=list, max_length=MAX_PREVIEW_FILES)
+
+
+class ProviderOrderSave(BaseModel):
+    datasource: str = PydanticField(min_length=1, max_length=32)
+    show_id: str = PydanticField(min_length=1, max_length=64)
+    group_id: str = PydanticField(pattern=GROUP_ID_PATTERN)
+    activate: bool = True
+
+
+def _provider_orders_unavailable(datasource: str, show_id: str) -> Optional[str]:
+    """Why this show's provider has no orders to offer, or None when it may."""
+    if datasource in NO_PROVIDER_ORDERS:
+        return NO_PROVIDER_ORDERS[datasource]
+    if datasource != "tmdb" or not show_id.isdigit():
+        return "This provider does not publish alternate orders. A CSV can still be imported below."
+    if not tmdb.enabled:
+        return "TMDb needs an API key to list a show's orders. A CSV can still be imported below."
+    return None
+
+
+def _whole_number(value) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _source_label(season: Optional[int], episode: Optional[int], absolute: Optional[int]) -> str:
+    if season is not None and episode is not None:
+        return episode_orders.format_position(season, episode)
+    number = absolute if absolute is not None else episode
+    return f"absolute {number}" if number is not None else "no number"
+
+
+def _order_preview(entries: list, titles: dict, files: list) -> dict:
+    """What an order would do to these files, without changing anything.
+
+    `titles` is aired position → episode title, from the order's own
+    listing. A file's episode title agreeing with the episode the order
+    sends it to is evidence FOR the order; agreeing with the episode it is
+    numbered as today is evidence for leaving it alone.
+    """
+    order = {"entries": entries}
+    covered = changed = agreements = aired_agreements = 0
+    gaps, samples = [], []
+    for f in files:
+        season, episode = _whole_number(f.get("season")), _whole_number(f.get("episode"))
+        absolute = _whole_number(f.get("absolute"))
+        own = (season, episode) if season is not None and episode is not None else None
+        mapped = episode_orders.remap(order, season, episode, absolute)
+        label = _source_label(season, episode, absolute)
+        title = f.get("episode_title") if _is_distinctive_title(f.get("episode_title")) else None
+        if title and own and _titles_agree(title, titles.get(own)):
+            aired_agreements += 1
+        if mapped is None:
+            gaps.append(label)
+            continue
+        covered += 1
+        agrees = bool(title) and _titles_agree(title, titles.get(mapped))
+        agreements += agrees
+        if mapped == own:
+            continue
+        changed += 1
+        samples.append({"filename": str(f.get("filename") or "")[:ORDER_PREVIEW_NAME_LENGTH],
+                        "from": label,
+                        "to": episode_orders.format_position(*mapped),
+                        "title": titles.get(mapped) or "",
+                        "title_agrees": agrees})
+    return {"files": len(files), "covered": covered, "changed": changed,
+            "title_agreements": agreements, "aired_title_agreements": aired_agreements,
+            "gaps": gaps[:ORDER_PREVIEW_GAPS], "gap_count": len(gaps),
+            "samples": samples[:ORDER_PREVIEW_SAMPLES]}
+
+
+async def _provider_order(show_id: str, group: dict, files: list, stored: dict) -> dict:
+    """One provider order as the dialog lists it: what it is, whether this
+    show already has a copy, and its preview — or why it cannot be used."""
+    saved_as = episode_orders.name_of_group(stored, group["id"])
+    listed = {
+        "group_id": group["id"], "name": group["name"], "description": group["description"],
+        "type": group["type"], "type_name": episode_orders.group_type_name(group["type"]),
+        "episode_count": group["episode_count"], "group_count": group["group_count"],
+        "saved_as": saved_as,
+        "saved_version": stored["orders"][saved_as]["version"] if saved_as else None,
+        # Whether this show is renaming by its copy of this order right now.
+        # A refresh must leave that as it is: the order in use is the one the
+        # user chose, and updating another one is not choosing it.
+        "active": bool(saved_as) and stored.get("active") == saved_as,
+    }
+    try:
+        detail = await cached(
+            ("tmdb", "episode_group", group["id"]),
+            lambda: with_retry(lambda: tmdb.get_episode_group(group["id"])))
+        rows, left_out = episode_orders.rows_from_group(detail, show_id)
+        entries = episode_orders.validate_entries(rows)
+    except episode_orders.OrderError as exc:
+        return {**listed, "problem": str(exc)}
+    except Exception as exc:
+        return {**listed, "problem": f"TMDb could not load this order ({_sanitize_error(exc)})."}
+    titles = {(row["season"], row["episode"]): row["title"] for row in rows}
+    return {**listed, "entries": len(entries), "left_out": left_out,
+            "preview": _order_preview(entries, titles, files)}
+
+
+def _suggested_order(groups: list) -> Optional[str]:
+    """The one order several of the files' own episode titles speak for, and
+    more of them than speak for the numbering the files have now. A
+    suggestion only: nothing is applied."""
+    usable = [group for group in groups if "preview" in group]
+    supported = [group for group in usable
+                 if group["preview"]["title_agreements"] >= MIN_DISTINCT_AGREEMENTS
+                 and group["preview"]["title_agreements"]
+                 > group["preview"]["aired_title_agreements"]]
+    if not supported:
+        return None
+    best = max(group["preview"]["title_agreements"] for group in supported)
+    leading = [group for group in supported if group["preview"]["title_agreements"] == best]
+    return leading[0]["group_id"] if len(leading) == 1 else None
+
+
+@app.post("/api/episode-orders/provider")
+async def provider_episode_orders(req: ProviderOrdersRequest):
+    """The orders the provider publishes for a show, each previewed against
+    the files given. Reads only: nothing is stored or activated."""
+    unavailable = _provider_orders_unavailable(req.datasource, req.show_id)
+    if unavailable:
+        return {"available": False, "reason": unavailable, "groups": [], "suggested": None}
+    try:
+        listed = await cached(
+            ("tmdb", "episode_groups", req.show_id),
+            lambda: with_retry(lambda: tmdb.get_episode_groups(int(req.show_id))))
+    except Exception as exc:
+        return {"available": False, "groups": [], "suggested": None,
+                "reason": (f"TMDb could not list this show's orders ({_sanitize_error(exc)}). "
+                           f"A CSV can still be imported below.")}
+    stored = episode_orders.for_show(req.datasource, req.show_id)
+    groups = await asyncio.gather(*(
+        _provider_order(req.show_id, group, req.files, stored)
+        for group in listed[:MAX_PROVIDER_ORDERS]))
+    return {"available": True, "groups": groups, "suggested": _suggested_order(groups),
+            "not_shown": max(0, len(listed) - MAX_PROVIDER_ORDERS)}
+
+
+@app.post("/api/episode-orders/provider/save")
+async def save_provider_episode_order(req: ProviderOrderSave):
+    """Import one provider order for this show, or refresh the copy it
+    already has. Asked of the provider again every time: this is the
+    explicit refresh, so the cache is not consulted."""
+    unavailable = _provider_orders_unavailable(req.datasource, req.show_id)
+    if unavailable:
+        raise HTTPException(status_code=400, detail=unavailable)
+    try:
+        listed = await retry.within_limit("tmdb", lambda: with_retry(
+            lambda: tmdb.get_episode_groups(int(req.show_id))))
+        # Ownership: the group must be one this show lists. A group id from
+        # anywhere else is another show's order, whatever it contains.
+        group = next((group for group in listed if group["id"] == req.group_id), None)
+        if group is None:
+            raise HTTPException(status_code=404,
+                                detail="TMDb does not list that order for this show.")
+        detail = await retry.within_limit("tmdb", lambda: with_retry(
+            lambda: tmdb.get_episode_group(req.group_id)))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"TMDb could not provide this order ({_sanitize_error(exc)}).")
+    try:
+        rows, left_out = episode_orders.rows_from_group(detail, req.show_id)
+        saved = episode_orders.save_provider_order(
+            req.datasource, req.show_id, group, rows, req.activate)
+    except episode_orders.OrderError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    # A watch rule may have renamed this show under the previous answer.
+    _watch_state.clear()
+    return {**saved, "left_out": left_out}
 
 
 class WatchPauseRequest(BaseModel):
@@ -5858,6 +8066,61 @@ async def health():
     return {"status": "ok", "instance": instance_id()}
 
 
+SIGN_IN_NOT_IN_USE = 404
+WRONG_PASSWORD = 403
+WEAK_PASSWORD = 400
+TOO_MANY_ATTEMPTS = 429
+# Far above login.MAX_LENGTH, so the policy is what answers a long password,
+# and far below anything worth hashing.
+MAX_PASSWORD_FIELD = 1024
+
+
+class SignInRequest(BaseModel):
+    password: str = PydanticField(max_length=MAX_PASSWORD_FIELD)
+
+
+class PasswordChangeRequest(BaseModel):
+    current: str = PydanticField(max_length=MAX_PASSWORD_FIELD)
+    new: str = PydanticField(max_length=MAX_PASSWORD_FIELD)
+
+
+def _require_sign_in_enabled() -> None:
+    if not sign_in_enabled():
+        raise HTTPException(status_code=SIGN_IN_NOT_IN_USE,
+                            detail="This CineSort does not use a password: access is "
+                                   "managed by its token or by the proxy in front of it.")
+
+
+# Plain `def`, both of them: scrypt takes ~0.1 s of CPU, which belongs on a
+# worker thread and not on the event loop.
+@app.post(SIGN_IN_PATH)
+def sign_in(req: SignInRequest):
+    """Exchange the password for the session token."""
+    _require_sign_in_enabled()
+    try:
+        return {"token": login.sign_in(req.password)}
+    except login.TooManyAttempts as refusal:
+        raise HTTPException(status_code=TOO_MANY_ATTEMPTS, detail=str(refusal))
+    except login.WrongPassword as refusal:
+        raise HTTPException(status_code=WRONG_PASSWORD, detail=str(refusal))
+
+
+@app.post("/api/password")
+def change_password(req: PasswordChangeRequest):
+    """Replace the password. Answers with the new session token, so the device
+    that made the change stays signed in while every other one is signed out."""
+    _require_sign_in_enabled()
+    try:
+        return {"token": login.change_password(req.current, req.new)}
+    except login.TooManyAttempts as refusal:
+        raise HTTPException(status_code=TOO_MANY_ATTEMPTS, detail=str(refusal))
+    except login.WrongPassword:
+        raise HTTPException(status_code=WRONG_PASSWORD,
+                            detail="The current password is not right.")
+    except login.WeakPassword as refusal:
+        raise HTTPException(status_code=WEAK_PASSWORD, detail=str(refusal))
+
+
 @app.get("/api/version")
 async def get_version(force: bool = Query(False)):
     """Running version + available update (or null). Never raises; never
@@ -6033,8 +8296,37 @@ def _with_subtitle_tag(source: Path, new_path: Path) -> Path:
     return new_path.with_name(stem + tag + new_path.suffix)
 
 
+def _plan_scope_check():
+    """scope.require, for the rows of ONE plan.
+
+    With the path policy off, require() resolves the path and then allows
+    it: eight lstat calls a row, to decide nothing. With it on, the files of
+    one folder share that folder's real location, so it is resolved once and
+    a file that is not itself a link is that location plus its name. A link,
+    a relative path, or anything this cannot vouch for goes to require()
+    exactly as before — which is also what raises the refusal.
+    """
+    if not scope.enforced():
+        return lambda _path, _action: None
+    roots = scope.resolved_roots()
+    real_folders: dict = {}
+
+    def check(path, action: str) -> None:
+        source = Path(path)
+        if source.is_absolute() and not source.is_symlink():
+            folder = source.parent
+            if folder not in real_folders:
+                real_folders[folder] = folder.resolve()
+            if scope.within_roots(real_folders[folder] / source.name, roots):
+                return
+        scope.require(path, action)
+
+    return check
+
+
 def _render_row(original: str, scanned: Optional[dict], metadata: Optional[dict],
-                template: str, out_base: Optional[Path]) -> tuple:
+                template: str, out_base: Optional[Path],
+                check_scope=scope.require) -> tuple:
     """This file's destination under `metadata`, from stored values only.
 
     No provider is contacted, so a remap, a template edit or a Destination
@@ -6056,7 +8348,7 @@ def _render_row(original: str, scanned: Optional[dict], metadata: Optional[dict]
 
     # Checked on the resolved path, but planned from the path as given — the
     # live match builds beside a symlinked file, not beside its target.
-    scope.require(original, "Planning")
+    check_scope(original, "Planning")
     source = Path(original)
 
     bindings = bindings_from_metadata(meta)
@@ -6066,10 +8358,17 @@ def _render_row(original: str, scanned: Optional[dict], metadata: Optional[dict]
     part = scanned.get("part")
     bindings["partN"] = f" - Part {part}" if part else ""
     if is_series:
-        # The file's own range end and absolute number, as the live match
-        # binds them — the title supplies season and episode.
-        bindings["e_end"] = scanned.get("episode_end")
+        # The range end the match verified. A match stored before it was
+        # recorded falls back to the file's own number, as it always did.
+        bindings["e_end"] = (meta["episode_end"] if "episode_end" in meta
+                             else scanned.get("episode_end"))
         bindings["absolute"] = scanned.get("absolute") or meta.get("absolute") or ""
+        if _template_needs_ordinal(template) and not bindings["absolute"]:
+            # Only the seasons a file named were fetched, so the show-wide
+            # number was never worked out. Rendering it as nothing would
+            # produce a name that looks deliberate.
+            raise NotRenderable("This template uses {absolute}, which this match did "
+                                "not look up. Run Match again for this file.")
 
     try:
         new_path = build_new_path(source, template, bindings,
@@ -6127,6 +8426,10 @@ def _plan_operations(req: "PlanRequest", action: RenameAction,
     on the event loop, a 50,000-row plan held every other request for its
     whole duration.
     """
+    # What this plan learns about the disk, it learns once — and keeps only
+    # until it returns. The next plan, and the rename itself, ask again.
+    check_scope = _plan_scope_check()
+    occupied = planner.fresh_occupancy()
     rendered = []
     for row in req.rows:
         entry = {"original": row.original, "error": None}
@@ -6135,7 +8438,7 @@ def _plan_operations(req: "PlanRequest", action: RenameAction,
                 new_path, is_series = Path(row.path), False
             else:
                 new_path, is_series = _render_row(row.original, row.file, row.metadata,
-                                                  req.template, out_base)
+                                                  req.template, out_base, check_scope)
         except (NotRenderable, ValueError) as exc:
             # A row the plan cannot speak for is excluded from it, visibly,
             # rather than carried along with a path from an older template.
@@ -6156,8 +8459,7 @@ def _plan_operations(req: "PlanRequest", action: RenameAction,
             if row.unique:
                 try:
                     effective = planner.unique_destination(
-                        Path(row.original), effective, action, taken,
-                        planner.occupied_on_disk)
+                        Path(row.original), effective, action, taken, occupied)
                 except ValueError as exc:
                     entry["error"] = str(exc)
                     rendered[index] = (row, entry, None, is_series)
@@ -6178,8 +8480,8 @@ def _plan_operations(req: "PlanRequest", action: RenameAction,
         rows_out.append(entry)
 
     files_by_path = {row.original: row.file for row in req.rows}
-    conflicts = _decorate_conflicts(planner.find_conflicts(selected_ops, action),
-                                    files_by_path)
+    conflicts = _decorate_conflicts(
+        planner.find_conflicts(selected_ops, action, occupied), files_by_path)
     return rows_out, selected_ops, conflicts, files_by_path
 
 
@@ -6390,21 +8692,30 @@ async def get_history(limit: int = 50):
     ]}
 
 
+MAX_UNDO_LOOKUP = 100_000      # every row the history file can hold
+
+
 @app.post("/api/undo/{operation_id}")
 async def undo_operation(operation_id: str):
     """Undo a specific rename operation."""
+    undone = [e for e in history.get_recent(MAX_UNDO_LOOKUP) if e.id == operation_id]
     success, message = history.undo(operation_id)
     if not success:
         raise HTTPException(status_code=400, detail=message)
+    # The rename this file's stored match was learned from no longer stands.
+    _forget_renamed(path for e in undone for path in (e.original, e.destination))
     return {"success": True, "message": message}
 
 
 @app.post("/api/undo-batch/{batch_id}")
 async def undo_batch(batch_id: str):
     """Undo every undoable entry of a rename batch (reverse order)."""
+    by_id = {e.id: e for e in history.get_recent(MAX_UNDO_LOOKUP)}
     results = history.undo_batch(batch_id)
     if not results:
         raise HTTPException(status_code=404, detail="Batch not found or nothing to undo")
+    undone = [by_id[r["id"]] for r in results if r["success"] and r["id"] in by_id]
+    _forget_renamed(path for e in undone for path in (e.original, e.destination))
     return {
         "total": len(results),
         "success": sum(1 for r in results if r["success"]),
@@ -6463,6 +8774,12 @@ async def get_settings():
         "cache_ttl": provider_cache.ttl,
         # Desktop only; the page hides the control when not in Electron.
         "keep_in_tray": os.environ.get("CINESORT_TRAY", "0") == "1",
+        # Off by default: it keeps file paths (core/match_store.py).
+        "remember_matches": match_store.enabled(),
+        # Whether there is a password to change: the page shows its Access
+        # password card only then.
+        "sign_in_enabled": sign_in_enabled() and login.has_password(),
+        "password_min_length": login.MIN_LENGTH,
         # Which of these come from the ENVIRONMENT rather than keys.env. An
         # env var wins on every restart (config.load_config never overwrites
         # one), so a Settings edit to such a knob would not survive — the UI
@@ -6543,6 +8860,11 @@ async def post_settings(req: SettingsRequest):
     elif req.omdb_key != "":
         updates["OMDB_API_KEY"] = req.omdb_key
 
+    if req.clear_acoustid:
+        updates["ACOUSTID_API_KEY"] = ""
+    elif req.acoustid_key != "":
+        updates["ACOUSTID_API_KEY"] = req.acoustid_key
+
     # Language: unlike the keys (empty = keep, they're write-only password
     # fields), the language field is visible and prefilled — empty means
     # "clear back to TMDb's default English". save_config removes the entry
@@ -6563,6 +8885,8 @@ async def post_settings(req: SettingsRequest):
             updates[key] = str(value)
     if req.keep_in_tray is not None:
         updates["CINESORT_TRAY"] = "1" if req.keep_in_tray else "0"
+    if req.remember_matches is not None:
+        updates[match_store.ENABLE_KEY] = "1" if req.remember_matches else "0"
 
     not_applied: dict[str, str] = {}
     if updates:
@@ -6670,6 +8994,9 @@ async def shutdown():
     should get it.
     """
     jobs.stop_admission()
+    # Anything still on its way from a provider is for a process that is
+    # leaving: nothing it brings back may be stored.
+    provider_cache.clear()
     if _watch_task:
         _watch_task.cancel()
         try:

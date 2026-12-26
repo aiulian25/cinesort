@@ -415,3 +415,680 @@ def test_an_unmapped_season_episode_file_is_held_in_a_real_match():
 
     assert result["matched"] is False
     assert "Absolute only" in result["reason"]
+
+
+# ── CS-003: the order is resolved first, then the position must exist ────
+
+def explicit_file(season, episode):
+    name = f"Test Show.S{season:02d}E{episode:02d}.mkv"
+    return {"path": f"/media/tv/{name}", "filename": name, "media_type": "series",
+            "clean_name": "Test Show", "season": season, "episode": episode,
+            "absolute": None, "year": None}
+
+
+def test_a_position_the_order_does_not_list_carries_its_own_reason_code():
+    episode_orders.save_order(SOURCE, SHOW_ID, "Absolute only",
+                              [{"from": "12", "season": 2, "episode": 1}], activate=True)
+
+    result = run_match(files=[explicit_file(1, 12)], datasource=SOURCE,
+                       selected_show_id=SHOW_ID)["results"][0]
+
+    assert result["matched"] is False
+    assert result["reason_codes"] == ["order_unmapped"]
+
+
+def test_an_order_that_points_at_an_episode_the_show_lacks_is_not_guessed_around():
+    """The map says S01E02 is aired S02E09. There is no S02E09, and the aired
+    S01E02 the file's own numbers would find is exactly what the map overrode."""
+    episode_orders.save_order(SOURCE, SHOW_ID, "Broken order",
+                              [{"from": "S01E02", "season": 2, "episode": 9}], activate=True)
+
+    result = run_match(files=[explicit_file(1, 2)], datasource=SOURCE,
+                       selected_show_id=SHOW_ID)["results"][0]
+
+    assert result["matched"] is False
+    assert result["reason_codes"] == ["episode_missing"]
+    assert result["reason"] == "S02E09 is not in 'Test Show': season 2 ends at episode 3."
+
+
+# ── CS-004: a range is checked, and named, in the order that is in force ──
+
+def range_file(season, first, last):
+    name = f"Test Show.S{season:02d}E{first:02d}-E{last:02d}.mkv"
+    return {**explicit_file(season, first), "path": f"/media/tv/{name}", "filename": name,
+            "episode_end": last}
+
+
+def match_range(entries, first, last):
+    episode_orders.save_order(SOURCE, SHOW_ID, "Range order", entries, activate=True)
+    return run_match(files=[range_file(1, first, last)], datasource=SOURCE,
+                     selected_show_id=SHOW_ID,
+                     template="{n} - {s00e00} - {t}")["results"][0]
+
+
+def test_a_mapped_range_is_named_with_its_aired_positions_not_the_files_own():
+    """The file says S01E05-E06; the order says those are aired S02E01-E02.
+    The range end used to stay the file's own 6, giving S02E01-E06."""
+    result = match_range([{"from": "S01E05", "season": 2, "episode": 1},
+                          {"from": "S01E06", "season": 2, "episode": 2}], 5, 6)
+
+    assert result["new_name"] == "Test Show - S02E01-E02 - Four & Five.mkv"
+    assert (result["metadata"]["episode"], result["metadata"]["episode_end"]) == (1, 2)
+
+
+def test_a_mapped_range_that_crosses_seasons_is_held():
+    result = match_range([{"from": "S01E05", "season": 1, "episode": 3},
+                          {"from": "S01E06", "season": 2, "episode": 1}], 5, 6)
+
+    assert result["matched"] is False
+    assert result["reason_codes"] == ["range_invalid"]
+    assert "S01E03, S02E01" in result["reason"]
+
+
+def test_a_mapped_range_that_skips_or_repeats_an_aired_episode_is_held():
+    skipped = match_range([{"from": "S01E05", "season": 2, "episode": 1},
+                           {"from": "S01E06", "season": 2, "episode": 3}], 5, 6)
+
+    assert skipped["reason_codes"] == ["range_invalid"]
+
+
+def test_a_range_with_a_member_the_order_does_not_list_is_held():
+    result = match_range([{"from": "S01E05", "season": 2, "episode": 1}], 5, 6)
+
+    assert result["matched"] is False
+    assert result["reason_codes"] == ["order_unmapped"]
+
+
+def test_a_mapped_range_pointing_at_an_episode_the_show_lacks_is_held():
+    result = match_range([{"from": "S01E05", "season": 2, "episode": 3},
+                          {"from": "S01E06", "season": 2, "episode": 4}], 5, 6)
+
+    assert result["reason_codes"] == ["range_incomplete"]
+    assert "S02E04 not in 'Test Show'" in result["reason"]
+
+
+# ── CS-009: the order is resolved before any season is fetched ───────────
+
+@pytest.fixture
+def seasons_fetched(monkeypatch):
+    """The seasons asked of the provider during a match."""
+    asked = []
+    real = main.tmdb.get_tv_season
+
+    async def recording(tv_id, season):
+        asked.append(season)
+        return await real(tv_id, season)
+
+    monkeypatch.setattr(main.tmdb, "get_tv_season", recording, raising=False)
+    return asked
+
+
+def test_a_mapped_file_fetches_the_season_it_maps_to_not_the_one_it_says(seasons_fetched):
+    """The file says S01E05; the order says that is aired S02E01."""
+    episode_orders.save_order(SOURCE, SHOW_ID, "Mapped",
+                              [{"from": "S01E05", "season": 2, "episode": 1}], activate=True)
+
+    result = run_match(files=[explicit_file(1, 5)], datasource=SOURCE,
+                       selected_show_id=SHOW_ID)["results"][0]
+
+    assert seasons_fetched == [2]
+    assert (result["metadata"]["season"], result["metadata"]["episode"]) == (2, 1)
+
+
+def test_a_mapped_range_fetches_only_its_target_season(seasons_fetched):
+    result = match_range([{"from": "S01E05", "season": 2, "episode": 1},
+                          {"from": "S01E06", "season": 2, "episode": 2}], 5, 6)
+
+    assert sorted(set(seasons_fetched)) == [2]
+    assert result["matched"] is True
+
+
+def test_a_file_the_order_does_not_list_fetches_nothing(seasons_fetched):
+    episode_orders.save_order(SOURCE, SHOW_ID, "Sparse",
+                              [{"from": "S01E05", "season": 2, "episode": 1}], activate=True)
+
+    result = run_match(files=[explicit_file(1, 9)], datasource=SOURCE,
+                       selected_show_id=SHOW_ID)["results"][0]
+
+    assert seasons_fetched == []
+    assert result["reason_codes"] == ["order_unmapped"]
+
+
+def test_without_an_order_the_files_own_season_is_the_one_fetched(seasons_fetched):
+    run_match(files=[explicit_file(2, 3)], datasource=SOURCE, selected_show_id=SHOW_ID)
+
+    assert seasons_fetched == [2]
+
+
+# ── CS-014: a selected order is not second-guessed by an episode title ────
+
+def test_under_an_active_order_a_title_is_not_set_against_the_mapped_episode():
+    """The order says S01E05 is aired S02E01 ("Four"). The file's title names
+    aired S02E02 ("Five"): with a map in force that is the map's business."""
+    episode_orders.save_order(SOURCE, SHOW_ID, "Mapped",
+                              [{"from": "S01E05", "season": 2, "episode": 1}], activate=True)
+    file = dict(explicit_file(1, 5), episode_title="Five")
+
+    result = run_match(files=[file], datasource=SOURCE, selected_show_id=SHOW_ID)["results"][0]
+
+    assert result["matched"] is True and result["metadata"]["episode"] == 1
+    assert result["title_evidence"] == {"agreement": "not_comparable"}
+    assert "title_position_conflict" not in result["reason_codes"]
+
+
+def test_without_an_order_the_same_title_holds_the_file():
+    file = dict(explicit_file(2, 1), episode_title="Five")
+
+    result = run_match(files=[file], datasource=SOURCE, selected_show_id=SHOW_ID)["results"][0]
+
+    assert result["reason_codes"] == ["title_position_conflict"]
+    assert result["title_evidence"]["points_to"] == [2, 2]
+
+
+# ── CS-019: orders the provider publishes ────────────────────────────────
+#
+# TMDb lists DVD, absolute and digital orders as "episode groups". Using one
+# meant rebuilding it by hand as a CSV. They are now listed on demand,
+# previewed against the show's files, and imported as an ordinary order.
+
+DVD_GROUP = "5acf93e60e0a26346d0000ce"
+ABSOLUTE_GROUP = "5acf93efc3a368739a0000a9"
+ARC_GROUP = "5b11ba820e0a265847002c6e"
+EPISODE_IDS = {(0, 1): 900, (1, 1): 101, (1, 2): 102, (1, 3): 103,
+               (2, 1): 201, (2, 2): 202, (2, 3): 203}
+TITLES = {(0, 1): "A Special", (1, 1): "The First Morning", (1, 2): "Second Wind",
+          (1, 3): "Third Degree", (2, 1): "Four Corners", (2, 2): "Fifth Column",
+          (2, 3): "Sixth Sense"}
+
+
+def listed(position, order, show_id=int(SHOW_ID)):
+    """One episode as an episode group lists it: its AIRED numbers, and its
+    zero-based place in the group."""
+    season, episode = position
+    return {"id": EPISODE_IDS[position], "name": TITLES[position], "show_id": show_id,
+            "season_number": season, "episode_number": episode, "order": order}
+
+
+def group(order, *positions, name="Disc"):
+    return {"id": f"g{order}", "name": f"{name} {order}", "order": order,
+            "episodes": [listed(position, index) for index, position in enumerate(positions)]}
+
+
+def dvd_detail():
+    """The DVD put S01E02 first and moved the season-two opener onto disc
+    one. Group 0 is the specials."""
+    return {"id": DVD_GROUP, "name": "DVD Order", "type": 3, "groups": [
+        group(2, (1, 3), (2, 2), (2, 3)),                   # listed out of order on purpose
+        group(0, (0, 1), name="Specials"),
+        group(1, (1, 2), (1, 1), (2, 1)),
+    ]}
+
+
+def absolute_detail():
+    return {"id": ABSOLUTE_GROUP, "name": "Absolute Order", "type": 2, "groups": [
+        group(0, (0, 1), name="Specials"),
+        group(1, (1, 1), (1, 2), (1, 3)),
+        group(2, (2, 1), (2, 2), (2, 3)),
+    ]}
+
+
+SUMMARIES = [
+    {"id": DVD_GROUP, "name": "DVD Order", "description": "As released on disc.",
+     "type": 3, "episode_count": 7, "group_count": 3},
+    {"id": ABSOLUTE_GROUP, "name": "Absolute Order", "description": "",
+     "type": 2, "episode_count": 7, "group_count": 3},
+]
+
+
+class GroupedTMDb:
+    """StubTMDb plus episode groups, counting how often each is asked for."""
+
+    def __init__(self, details=None, summaries=None, fail_list=None, fail_detail=()):
+        self.details = details if details is not None else {
+            DVD_GROUP: dvd_detail(), ABSOLUTE_GROUP: absolute_detail()}
+        self.summaries = SUMMARIES if summaries is None else summaries
+        self.fail_list, self.fail_detail = fail_list, set(fail_detail)
+        self.calls = []
+        self._aired = StubTMDb()
+        self.enabled = True
+
+    def __getattr__(self, name):
+        return getattr(self._aired, name)
+
+    async def get_episode_groups(self, tv_id):
+        self.calls.append(("list", tv_id))
+        if self.fail_list:
+            raise self.fail_list
+        return self.summaries
+
+    async def get_episode_group(self, group_id):
+        self.calls.append(("detail", group_id))
+        if group_id in self.fail_detail:
+            raise RuntimeError("group unavailable")
+        return self.details[group_id]
+
+
+@pytest.fixture
+def grouped(monkeypatch):
+    stub = GroupedTMDb()
+    monkeypatch.setattr(main, "tmdb", stub)
+    return stub
+
+
+def disc_file(season, episode, title=None):
+    name = f"Test.Show.S{season:02d}E{episode:02d}.mkv"
+    return {"path": f"/media/tv/{name}", "filename": name, "media_type": "series",
+            "clean_name": "Test Show", "season": season, "episode": episode,
+            "absolute": None, "year": None, "episode_title": title}
+
+
+def offered(files=(), datasource=SOURCE, show_id=SHOW_ID):
+    return asyncio.run(main.provider_episode_orders(main.ProviderOrdersRequest(
+        datasource=datasource, show_id=show_id, files=list(files))))
+
+
+def imported(group_id=DVD_GROUP, activate=True, datasource=SOURCE):
+    return asyncio.run(main.save_provider_episode_order(main.ProviderOrderSave(
+        datasource=datasource, show_id=SHOW_ID, group_id=group_id, activate=activate)))
+
+
+def mapping(rows):
+    return {(row["from_season"], row["from_episode"]): (row["season"], row["episode"])
+            for row in rows}
+
+
+# conversion: the documented ordering fields, and their offsets
+
+def test_a_dvd_group_maps_group_order_and_episode_order_to_the_aired_position():
+    """`order` on a group is the disc season; `order` on an episode starts at
+    ZERO, so the first episode of a disc is episode 1, not 0."""
+    rows, left_out = episode_orders.rows_from_group(dvd_detail(), SHOW_ID)
+
+    assert mapping(rows) == {
+        (0, 1): (0, 1),
+        (1, 1): (1, 2), (1, 2): (1, 1), (1, 3): (2, 1),
+        (2, 1): (1, 3), (2, 2): (2, 2), (2, 3): (2, 3)}
+    assert left_out == 0
+    assert episode_orders.validate_entries(rows)             # and it is a valid order
+
+
+def test_an_absolute_group_is_counted_straight_through_and_keeps_its_specials_apart():
+    rows, _ = episode_orders.rows_from_group(absolute_detail(), SHOW_ID)
+
+    assert mapping(rows) == {
+        (0, 1): (0, 1),
+        (None, 1): (1, 1), (None, 2): (1, 2), (None, 3): (1, 3),
+        (None, 4): (2, 1), (None, 5): (2, 2), (None, 6): (2, 3)}
+
+
+def test_an_absolute_group_with_one_group_is_counted_whatever_its_order_says():
+    detail = {"type": 2, "groups": [group(0, (1, 1), (1, 2), (2, 1))]}
+
+    rows, _ = episode_orders.rows_from_group(detail, SHOW_ID)
+
+    assert mapping(rows) == {(None, 1): (1, 1), (None, 2): (1, 2), (None, 3): (2, 1)}
+
+
+def test_provider_episode_ids_are_carried_into_the_stored_entries(grouped):
+    imported()
+    stored = episode_orders.for_show(SOURCE, SHOW_ID)["orders"]["DVD Order"]
+
+    first_of_disc_one = next(entry for entry in stored["entries"]
+                             if (entry["from_season"], entry["from_episode"]) == (1, 1))
+    assert first_of_disc_one["episode_id"] == EPISODE_IDS[(1, 2)]
+
+
+def test_an_episode_without_an_aired_number_is_left_out_and_counted():
+    detail = dvd_detail()
+    detail["groups"][0]["episodes"].append(
+        {"id": 999, "name": "Unaired pilot", "show_id": int(SHOW_ID),
+         "season_number": 1, "episode_number": 0, "order": 3})
+
+    rows, left_out = episode_orders.rows_from_group(detail, SHOW_ID)
+
+    assert left_out == 1 and len(rows) == 7
+
+
+def test_a_group_listing_another_shows_episode_is_refused():
+    detail = dvd_detail()
+    detail["groups"][0]["episodes"][0]["show_id"] = 4242
+
+    with pytest.raises(episode_orders.OrderError) as error:
+        episode_orders.rows_from_group(detail, SHOW_ID)
+    assert "another show" in str(error.value)
+
+
+def test_a_group_naming_one_aired_episode_twice_cannot_be_used(grouped):
+    """Story arcs repeat episodes. Two source positions for one aired episode
+    is two files with one name."""
+    clash = dvd_detail()
+    clash["groups"][0]["episodes"].append(listed((1, 2), 3))
+    grouped.details[DVD_GROUP] = clash
+
+    shown = offered()["groups"][0]
+    assert "preview" not in shown and "already the target" in shown["problem"]
+
+    with pytest.raises(main.HTTPException) as refused:
+        imported()
+    assert refused.value.status_code == 400
+    assert episode_orders.for_show(SOURCE, SHOW_ID)["orders"] == {}
+
+
+# listing and preview
+
+def test_the_orders_are_listed_with_what_each_would_do_to_these_files(grouped):
+    files = [disc_file(1, 1, "Second Wind"), disc_file(1, 2, "The First Morning"),
+             disc_file(1, 3), disc_file(3, 1)]
+
+    data = offered(files)
+    dvd = data["groups"][0]
+
+    assert data["available"] is True
+    assert (dvd["name"], dvd["type_name"], dvd["entries"]) == ("DVD Order", "DVD", 7)
+    preview = dvd["preview"]
+    assert (preview["files"], preview["covered"], preview["changed"]) == (4, 3, 3)
+    assert (preview["gap_count"], preview["gaps"]) == (1, ["S03E01"])
+    assert (preview["title_agreements"], preview["aired_title_agreements"]) == (2, 0)
+    assert preview["samples"][0] == {
+        "filename": "Test.Show.S01E01.mkv", "from": "S01E01", "to": "S01E02",
+        "title": "Second Wind", "title_agrees": True}
+
+
+def test_the_order_the_files_titles_speak_for_is_suggested_and_nothing_is_applied(grouped):
+    files = [disc_file(1, 1, "Second Wind"), disc_file(1, 2, "The First Morning")]
+
+    data = offered(files)
+
+    assert data["suggested"] == DVD_GROUP
+    assert episode_orders.for_show(SOURCE, SHOW_ID) == {"active": None, "orders": {}}
+
+
+def test_no_order_is_suggested_when_the_titles_fit_the_numbering_the_files_have(grouped):
+    files = [disc_file(1, 1, "The First Morning"), disc_file(1, 2, "Second Wind")]
+
+    assert offered(files)["suggested"] is None
+
+
+def test_one_title_is_not_enough_to_suggest_an_order(grouped):
+    assert offered([disc_file(1, 1, "Second Wind"), disc_file(1, 3)])["suggested"] is None
+
+
+def test_an_absolute_order_previews_bare_numbered_files(grouped):
+    preview = offered([anime_file(5), anime_file(9)])["groups"][1]["preview"]
+
+    assert (preview["covered"], preview["gaps"]) == (1, ["absolute 9"])
+    assert preview["samples"][0]["to"] == "S02E02"
+
+
+def test_a_group_that_cannot_be_loaded_says_so_and_the_others_still_list(grouped):
+    grouped.fail_detail.add(DVD_GROUP)
+
+    dvd, absolute = offered([disc_file(1, 1)])["groups"]
+
+    assert "could not load" in dvd["problem"] and "preview" not in dvd
+    assert "preview" in absolute
+
+
+def test_when_the_list_cannot_be_fetched_the_manual_workflow_is_what_is_offered(grouped):
+    grouped.fail_list = RuntimeError("503 from the provider")
+
+    data = offered([disc_file(1, 1)])
+
+    assert data["available"] is False and data["groups"] == []
+    assert "CSV can still be imported" in data["reason"]
+
+
+@pytest.mark.parametrize("datasource, enabled, expected", [
+    ("tvmaze", True, "TVmaze does not publish"),
+    ("tmdb", False, "needs an API key"),
+])
+def test_a_provider_with_no_orders_to_offer_asks_nothing(grouped, datasource, enabled, expected):
+    grouped.enabled = enabled
+
+    data = offered([disc_file(1, 1)], datasource=datasource)
+
+    assert data["available"] is False and expected in data["reason"]
+    assert grouped.calls == []
+
+
+def test_listing_shows_which_orders_this_show_already_has(grouped):
+    imported(activate=False)
+
+    dvd, absolute = offered()["groups"]
+
+    assert (dvd["saved_as"], dvd["saved_version"]) == ("DVD Order", 1)
+    assert (absolute["saved_as"], absolute["saved_version"]) == (None, None)
+
+
+# importing, refreshing, deactivating
+
+def test_importing_records_where_the_order_came_from(grouped):
+    saved = imported()
+    show = episode_orders.for_show(SOURCE, SHOW_ID)
+    order = show["orders"]["DVD Order"]
+
+    assert (saved["name"], saved["version"], saved["unchanged"]) == ("DVD Order", 1, False)
+    assert show["active"] == "DVD Order"
+    assert (order["group_id"], order["group_type"]) == (DVD_GROUP, 3)
+    assert order["provenance"] == f"TMDb episode group {DVD_GROUP} (DVD)"
+
+
+def test_an_order_from_another_show_cannot_be_imported(grouped):
+    """Ownership is what the show itself lists, not what the caller sends."""
+    grouped.details[ARC_GROUP] = dvd_detail()
+
+    with pytest.raises(main.HTTPException) as refused:
+        imported(ARC_GROUP)
+
+    assert refused.value.status_code == 404
+    assert ("detail", ARC_GROUP) not in grouped.calls
+
+
+def test_a_refresh_that_finds_nothing_new_keeps_the_version(grouped):
+    imported()
+
+    again = imported()
+
+    assert (again["version"], again["unchanged"]) == (1, True)
+
+
+def test_a_refresh_after_the_provider_changed_is_a_new_version(grouped):
+    imported()
+    changed = dvd_detail()
+    changed["groups"][2]["episodes"] = [listed((1, 1), 0), listed((1, 2), 1), listed((2, 1), 2)]
+    grouped.details[DVD_GROUP] = changed
+
+    again = imported()
+    stored = episode_orders.for_show(SOURCE, SHOW_ID)["orders"]
+
+    assert (again["version"], again["unchanged"]) == (2, False)
+    assert list(stored) == ["DVD Order"]                      # refreshed in place
+
+
+def test_the_refresh_asks_the_provider_and_not_the_cache(grouped, monkeypatch):
+    offered()
+    grouped.calls.clear()
+
+    def no_cache(key, factory):
+        raise AssertionError(f"an import read the cache for {key}")
+
+    monkeypatch.setattr(main, "cached", no_cache)
+    imported()
+
+    assert grouped.calls == [("list", int(SHOW_ID)), ("detail", DVD_GROUP)]
+
+
+def test_a_hand_made_order_of_the_same_name_is_not_replaced(grouped):
+    by_hand = [{"from": "4", "season": 1, "episode": 1}]
+    episode_orders.save_order(SOURCE, SHOW_ID, "DVD Order", by_hand, "imported from CSV")
+
+    saved = imported()
+    orders = episode_orders.for_show(SOURCE, SHOW_ID)["orders"]
+
+    assert saved["name"] == "DVD Order (TMDb)"
+    assert orders["DVD Order"]["provenance"] == "imported from CSV"
+    assert len(orders["DVD Order"]["entries"]) == 1 and "group_id" not in orders["DVD Order"]
+    assert orders["DVD Order (TMDb)"]["group_id"] == DVD_GROUP
+
+
+def test_a_provider_order_can_be_switched_off_again(grouped):
+    imported()
+
+    asyncio.run(main.activate_episode_order(main.EpisodeOrderSelection(
+        datasource=SOURCE, show_id=SHOW_ID, name=None)))
+
+    assert episode_orders.active_order(SOURCE, SHOW_ID) is None
+    assert "DVD Order" in episode_orders.for_show(SOURCE, SHOW_ID)["orders"]   # kept, not deleted
+
+
+def test_a_provider_failure_while_importing_is_reported_and_stores_nothing(grouped):
+    grouped.fail_detail.add(DVD_GROUP)
+
+    with pytest.raises(main.HTTPException) as failed:
+        imported()
+
+    assert failed.value.status_code == 502
+    assert episode_orders.for_show(SOURCE, SHOW_ID)["orders"] == {}
+
+
+# what an imported order does afterwards
+
+def test_the_stored_order_survives_a_restart_with_its_origin(grouped):
+    imported()
+
+    reread = json.loads(episode_orders.orders_file().read_text(encoding="utf-8"))
+    order = episode_orders.load()[f"{SOURCE}:{SHOW_ID}"]["orders"]["DVD Order"]
+
+    assert reread[f"{SOURCE}:{SHOW_ID}"]["active"] == "DVD Order"
+    assert (order["group_id"], order["group_type"], order["version"]) == (DVD_GROUP, 3, 1)
+    assert all("episode_id" in entry for entry in order["entries"])
+
+
+def test_a_match_run_by_a_watch_rule_or_the_cli_uses_the_imported_order(grouped):
+    """Both call the matcher directly, with no dialog and no session: the
+    order they get is the one on disk."""
+    imported()
+
+    result = asyncio.run(main._match_files_impl(main.MatchRequest(
+        files=[disc_file(1, 1)], datasource=SOURCE, selected_show_id=SHOW_ID),
+        progress={}))["results"][0]
+
+    assert (result["metadata"]["season"], result["metadata"]["episode"]) == (1, 2)
+    assert result["metadata"]["episode_order"] == {
+        "name": "DVD Order", "version": 1, "group_id": DVD_GROUP}
+
+
+def test_a_file_the_imported_order_does_not_mention_is_held(grouped):
+    partial = dvd_detail()
+    partial["groups"] = [partial["groups"][2]]                # disc one only
+    grouped.details[DVD_GROUP] = partial
+    imported()
+
+    held = run_match(files=[disc_file(2, 1)], datasource=SOURCE,
+                     selected_show_id=SHOW_ID)["results"][0]
+
+    assert held["matched"] is False and "DVD Order" in held["reason"]
+
+
+def test_a_special_is_renamed_through_season_zero_of_the_order(grouped, monkeypatch):
+    monkeypatch.setitem(AIRED, 0, [StubEpisode(0, 1, "A Special")])
+    monkeypatch.setattr(StubTMDb, "get_tv_details", lambda self, tv_id: _with_specials())
+    imported()
+
+    result = run_match(files=[disc_file(0, 1)], datasource=SOURCE,
+                       selected_show_id=SHOW_ID)["results"][0]
+
+    assert (result["metadata"]["season"], result["metadata"]["episode"]) == (0, 1)
+
+
+async def _with_specials():
+    return {"name": "Test Show", "first_air_date": "2010-01-01", "poster_path": "/p.jpg",
+            "seasons": [{"season_number": 0}, {"season_number": 1}, {"season_number": 2}]}
+
+
+def test_history_keeps_which_order_and_version_named_the_file(grouped):
+    """The match has always stamped it; the history filter dropped it."""
+    imported()
+    result = run_match(files=[disc_file(1, 1)], datasource=SOURCE,
+                       selected_show_id=SHOW_ID)["results"][0]
+
+    kept = main._history_metadata(result["metadata"])
+
+    assert kept["episode_order"] == {"name": "DVD Order", "version": 1, "group_id": DVD_GROUP}
+    assert (kept["season"], kept["episode"]) == (1, 2)
+
+
+def test_a_history_order_stamp_is_bounded_and_ignores_junk():
+    long_name = "x" * 500
+
+    assert main._history_order({"name": long_name, "version": "9"}) == {"name": "x" * 60}
+    assert main._history_order("DVD") is None
+    assert main._history_metadata({"show": "X", "episode_order": None}) == {"show": "X"}
+
+
+# ── The order in use is the one the user chose ───────────────────────────
+
+def by_hand(activate=True):
+    return episode_orders.save_order(SOURCE, SHOW_ID, "My order",
+                                     [{"from": "S01E01", "season": 1, "episode": 3}],
+                                     "entered by hand", activate)
+
+
+def test_the_listing_says_which_imported_order_is_in_use(grouped):
+    imported(DVD_GROUP, activate=True)
+    imported(ABSOLUTE_GROUP, activate=False)
+
+    dvd, absolute = offered()["groups"]
+
+    assert (dvd["saved_as"], dvd["active"]) == ("DVD Order", True)
+    assert (absolute["saved_as"], absolute["active"]) == ("Absolute Order", False)
+
+
+def test_an_order_that_was_never_imported_is_not_in_use(grouped):
+    assert [group["active"] for group in offered()["groups"]] == [False, False]
+
+
+def test_refreshing_an_imported_order_leaves_a_hand_made_order_in_use(grouped):
+    """The user's own order is active. Updating the TMDb copy beside it —
+    which is what Refresh sends — must not take over."""
+    imported(DVD_GROUP, activate=False)
+    by_hand(activate=True)
+    changed = dvd_detail()
+    changed["groups"][2]["episodes"] = [listed((1, 1), 0), listed((1, 2), 1), listed((2, 1), 2)]
+    grouped.details[DVD_GROUP] = changed
+
+    refreshed = imported(DVD_GROUP, activate=False)
+    show = episode_orders.for_show(SOURCE, SHOW_ID)
+
+    assert (refreshed["version"], refreshed["unchanged"]) == (2, False)
+    assert show["active"] == "My order"
+    result = run_match(files=[disc_file(1, 1)], datasource=SOURCE,
+                       selected_show_id=SHOW_ID)["results"][0]
+    assert result["metadata"]["episode"] == 3                 # by the user's order, still
+    assert result["metadata"]["episode_order"]["name"] == "My order"
+
+
+def test_listing_and_previewing_never_change_the_order_in_use(grouped):
+    by_hand(activate=True)
+
+    data = offered([disc_file(1, 1, "Second Wind"), disc_file(1, 2, "The First Morning")])
+
+    assert data["suggested"] == DVD_GROUP                     # the titles speak for another order
+    assert episode_orders.for_show(SOURCE, SHOW_ID)["active"] == "My order"
+    assert list(episode_orders.for_show(SOURCE, SHOW_ID)["orders"]) == ["My order"]
+
+
+def test_a_per_file_choice_outranks_even_the_order_in_use(grouped, monkeypatch):
+    by_hand(activate=True)
+    file = {**disc_file(1, 1), "size": 5,
+            "correction": {"datasource": SOURCE, "show_id": SHOW_ID,
+                           "positions": [[2, 2]], "size": 5}}
+
+    sibling = {**disc_file(1, 1), "path": "/media/tv/second copy/Test.Show.S01E01.mkv"}
+    result = run_match(files=[file, sibling], datasource=SOURCE,
+                       selected_show_id=SHOW_ID)["results"]
+    chosen = next(row for row in result if row.get("corrected"))
+    other = next(row for row in result if not row.get("corrected"))
+
+    assert (chosen["metadata"]["season"], chosen["metadata"]["episode"]) == (2, 2)
+    assert other["metadata"]["episode"] == 3                  # its sibling still follows the order

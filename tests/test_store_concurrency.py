@@ -21,7 +21,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import app.main as main                              # noqa: E402
-from app.core import aliases, episode_orders, prefs, profiles   # noqa: E402
+from app.core import aliases, episode_orders, match_store, prefs, profiles   # noqa: E402
 from app.core.jobs import Busy                       # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
@@ -37,6 +37,10 @@ WRITERS = {
                "[{'from': '1', 'season': 1, 'episode': 1}])"),
     "profiles": "profiles.save_profile({'name': f'p{i}', 'template': '{n}', 'action': 'move'})",
     "prefs": "prefs.save_prefs({'template': f't{i}'})",
+    # CS-021: what a renamed file was confirmed as.
+    "matches": ("match_store.remember([{'path': f'/library/{i}.mkv', "
+                "'fingerprint': {'kind': 'file', 'size': i}, "
+                "'metadata': {'title': f'T{i}', 'tmdbid': i, 'datasource': 'tmdb'}}], '')"),
 }
 
 
@@ -44,7 +48,7 @@ def _race(store: str, data_dir: Path) -> list[str]:
     """Start WORKERS processes writing at once; return what they printed."""
     script = (
         "import sys\n"
-        "from app.core import aliases, episode_orders, prefs, profiles\n"
+        "from app.core import aliases, episode_orders, match_store, prefs, profiles\n"
         f"first = int(sys.argv[1]) * {WRITES_PER_WORKER}\n"
         f"for i in range(first, first + {WRITES_PER_WORKER}):\n"
         f"    {WRITERS[store]}\n"
@@ -70,6 +74,7 @@ EXPECTED = WORKERS * WRITES_PER_WORKER
     ("aliases", lambda: len(aliases.load_aliases())),
     ("orders", lambda: len(episode_orders.load())),
     ("profiles", lambda: len(profiles.load_profiles())),
+    ("matches", lambda: len(match_store.load())),
 ])
 def test_no_write_is_lost_between_processes(data_dir, store, count):
     output = _race(store, data_dir)
@@ -98,5 +103,59 @@ def test_failing_to_remember_a_pick_never_fails_the_match(monkeypatch, failure):
 
     monkeypatch.setattr(main, "save_alias", refuse)
 
+    snapshot = {}
     main._remember_pick("Show", "series", None,
-                        {"media": "series", "datasource": "tmdb", "id": 1, "name": "Show"})
+                        {"media": "series", "datasource": "tmdb", "id": 1, "name": "Show"},
+                        snapshot)
+
+    # ...and a pick the store never took is not in the match's snapshot either.
+    assert snapshot == {}
+
+
+# ── CS-008: a match reads the store once; a save still goes through the lock ─
+
+def test_a_pick_saved_from_a_snapshot_does_not_write_over_a_choice_made_meanwhile(
+        data_dir, monkeypatch):
+    """The match holds a snapshot taken when it started. Another process then
+    remembers a different title. The pick this match makes has to be added to
+    what is in the FILE — the snapshot is for lookups, never the basis of a
+    write."""
+    from app.core import aliases
+
+    entry = {"media": "series", "datasource": "tmdb", "id": 1, "name": "Mine", "year": None}
+    snapshot = aliases.load_aliases()                     # empty, as the match saw it
+    aliases.save_alias("Theirs", "series", None, {**entry, "id": 2, "name": "Theirs"})
+
+    main._remember_pick("Mine", "series", None, entry, snapshot)
+
+    stored = aliases.load_aliases()
+    assert {saved["name"] for saved in stored.values()} == {"Mine", "Theirs"}
+    assert [saved["name"] for saved in snapshot.values()] == ["Mine"]
+
+
+# ── CS-021: two processes remembering and forgetting file matches ────────
+
+def test_a_writer_and_a_clearer_never_leave_a_broken_store(data_dir):
+    """One process remembers while another clears. Whatever survives, the
+    file is always one that loads."""
+    script = (
+        "import sys\n"
+        "from app.core import match_store\n"
+        "for i in range(30):\n"
+        "    if sys.argv[1] == 'writer':\n"
+        "        match_store.remember([{'path': f'/library/{i}.mkv', "
+        "'fingerprint': {'kind': 'file', 'size': i}, "
+        "'metadata': {'title': 'T', 'tmdbid': i + 1, 'datasource': 'tmdb'}}], '')\n"
+        "    else:\n"
+        "        match_store.clear()\n"
+    )
+    environment = {**os.environ, "CINESORT_DATA_DIR": str(data_dir), "PYTHONPATH": str(REPO)}
+    running = [subprocess.Popen([sys.executable, "-c", script, role], cwd=REPO, env=environment,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+               for role in ("writer", "clearer", "writer")]
+    output = [process.communicate(timeout=120)[0] for process in running]
+
+    assert all(not text.strip() for text in output), output
+    stored = __import__("json").loads(match_store.store_file().read_text(encoding="utf-8"))
+    assert stored["schema"] == match_store.SCHEMA_VERSION
+    assert len(match_store.load()) == len(stored["entries"]) <= 60

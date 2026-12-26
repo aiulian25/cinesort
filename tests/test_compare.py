@@ -259,3 +259,127 @@ def test_a_kind_that_is_not_tv_or_movie_is_refused(client):
     response = client.post("/api/compare",
                            json={"kind": "music", "candidates": [{"id": 1, "source": "tmdb"}]})
     assert response.status_code == 422
+
+
+# ── CS-006: a comparison is of two RECORDS, each from its own provider ────
+
+def test_two_same_named_films_from_two_providers_are_each_fetched_from_their_own(client, monkeypatch):
+    """The pair a tie offers: same title, same year, different providers."""
+    asked = []
+
+    class TMDb:
+        enabled = True
+
+        async def get_movie_details(self, movie_id):
+            asked.append(("tmdb", movie_id))
+            return {"id": movie_id, "title": "North", "release_date": "2021-03-01",
+                    "imdb_id": "tt0000301", "genres": [], "overview": "The TMDb one."}
+
+    class OMDb:
+        enabled = True
+
+        async def get_by_imdb_id(self, imdb_id):
+            asked.append(("omdb", imdb_id))
+            from app.api.omdb import OMDbResult
+            return OMDbResult(imdb_id=imdb_id, title="North", year=2021, overview="The OMDb one.")
+
+    monkeypatch.setattr(main, "tmdb", TMDb())
+    monkeypatch.setattr(main, "omdb", OMDb())
+
+    records = compare(client, "movie", {"id": 3001, "source": "tmdb"},
+                      {"id": "tt0000999", "source": "omdb"})
+
+    assert sorted(asked) == [("omdb", "tt0000999"), ("tmdb", 3001)]
+    assert [(record["source"], str(record["id"])) for record in records] == [
+        ("tmdb", "3001"), ("omdb", "tt0000999")]
+    assert [record["overview"] for record in records] == ["The TMDb one.", "The OMDb one."]
+
+
+# ── CS-013: the two best candidates of a question can be compared ────────
+
+def test_the_two_closest_candidates_of_a_question_are_what_the_comparison_fetches(client, monkeypatch):
+    """A near tie becomes a question whose candidates arrive ranked; the
+    comparison is asked about the first two exactly as they were offered."""
+    import asyncio
+    from app.api.tmdb import TMDbResult
+    from app.core.cache import provider_cache
+
+    class Films:
+        enabled = True
+
+        async def search_movie(self, query, year=None):
+            return [TMDbResult(id=202, title="The Long Nights", year=2015, media_type="movie"),
+                    TMDbResult(id=201, title="The Long Night", year=2007, media_type="movie")]
+
+        async def get_movie_details(self, movie_id):
+            titles = {201: "The Long Night", 202: "The Long Nights"}
+            return {"id": movie_id, "title": titles[movie_id], "release_date": "2007-01-01",
+                    "imdb_id": None, "genres": [], "overview": ""}
+
+    monkeypatch.setattr(main, "tmdb", Films())
+    monkeypatch.setattr(main.omdb, "enabled", False, raising=False)
+    provider_cache.clear()
+    file = {"path": "/media/The.Long.Night.mkv", "filename": "The.Long.Night.mkv",
+            "media_type": "movie", "clean_name": "The Long Night", "year": None}
+    answer = asyncio.run(main._match_files_impl(
+        main.MatchRequest(files=[file], datasource="tmdb"), progress={}))
+    offered = answer["selections"][0]["candidates"]
+
+    records = compare(client, "movie", *[{"id": c["id"], "source": c["datasource"]}
+                                         for c in offered[:2]])
+
+    assert [c["id"] for c in offered] == [201, 202]                 # ranked, not as listed
+    assert [record["title"] for record in records] == ["The Long Night", "The Long Nights"]
+
+
+# ── CS-016: a question built from two simultaneous searches ──────────────
+
+def test_candidates_from_two_providers_arrive_in_one_order_and_compare_from_their_own(client, monkeypatch):
+    """TMDb and OMDb each return a different film of one title and year, and
+    are searched at the same time. The question lists them in a fixed order
+    whichever answered first, and each is compared from its own provider."""
+    import asyncio
+    from app.api.omdb import OMDbResult
+    from app.api.tmdb import TMDbResult
+    from app.core.cache import provider_cache
+
+    asked = []
+
+    class TMDb:
+        enabled = True
+
+        async def search_movie(self, query, year=None):
+            await asyncio.sleep(0.01)                       # answers second
+            return [TMDbResult(id=949, title="Heat", year=1995, media_type="movie")]
+
+        async def get_movie_details(self, movie_id):
+            asked.append(("tmdb", movie_id))
+            return {"id": movie_id, "title": "Heat", "release_date": "1995-12-15",
+                    "imdb_id": "tt0113277", "genres": [], "overview": "TMDb's."}
+
+    class OMDb:
+        enabled = True
+
+        async def search_movie(self, query, year=None):
+            return [OMDbResult(imdb_id="tt0000999", title="Heat", year=1995)]
+
+        async def get_by_imdb_id(self, imdb_id):
+            asked.append(("omdb", imdb_id))
+            return OMDbResult(imdb_id=imdb_id, title="Heat", year=1995, overview="OMDb's.")
+
+    monkeypatch.setattr(main, "tmdb", TMDb())
+    monkeypatch.setattr(main, "omdb", OMDb())
+    provider_cache.clear()
+    film = {"path": "/media/Heat.1995.mkv", "filename": "Heat.1995.mkv",
+            "media_type": "movie", "clean_name": "Heat", "year": 1995}
+    answer = asyncio.run(main._match_files_impl(
+        main.MatchRequest(files=[film], datasource="tmdb"), progress={}))
+    offered = [(c["datasource"], c["id"]) for c in answer["selections"][0]["candidates"]]
+    asked.clear()
+
+    records = compare(client, "movie", *[{"id": identifier, "source": source}
+                                         for source, identifier in offered])
+
+    assert offered == [("omdb", "tt0000999"), ("tmdb", 949)]
+    assert sorted(asked) == [("omdb", "tt0000999"), ("tmdb", 949)]
+    assert [record["overview"] for record in records] == ["OMDb's.", "TMDb's."]

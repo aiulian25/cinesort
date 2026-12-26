@@ -34,6 +34,7 @@ from pathlib import Path, PurePosixPath
 from typing import Optional
 
 from app import __version__
+from app.core import decision
 
 PLAN_FORMAT = "cinesort-plan"
 PLAN_VERSION = 1
@@ -260,6 +261,12 @@ def resolve_plan(document: dict, source_root: Path,
             # Never carried over from a document: consent to replace a file,
             # and any claim that a row is fine. Both are decided here.
             match.pop("replace_existing", None)
+            # A document proposes; it cannot approve. Every imported row is a
+            # suggestion until someone here chooses it, whatever score the
+            # document gave it.
+            match["decision"] = decision.REVIEW
+            match["reason_codes"] = [decision.IMPORTED_PLAN]
+            match["decision_reason"] = decision.SENTENCES[decision.IMPORTED_PLAN]
             if state != "ok":
                 match["stale"] = True
                 match["plan_error"] = reason

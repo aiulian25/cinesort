@@ -670,3 +670,151 @@ def test_a_link_planted_while_folders_are_created_is_refused(library, monkeypatc
     assert result.success is False
     assert "changed while it was being created" in result.error
     assert not (outside / "sub" / "ep.mkv").exists()
+
+
+# ── CS-012: a sidecar outside the allowed roots is not read ───────────────
+
+def show_layout(tmp_path):
+    """An allowed season folder, with the show's tvshow.nfo one level above it."""
+    show = tmp_path / "Severance (2022)"
+    season = show / "Season 01"
+    season.mkdir(parents=True)
+    episode = season / "Severance - S01E01.mkv"
+    episode.write_bytes(b"")
+    (show / "tvshow.nfo").write_text(
+        "<tvshow><uniqueid type='tmdb'>95396</uniqueid></tvshow>", encoding="utf-8")
+    return season, episode
+
+
+def scanned_ids(folder):
+    import app.main as main
+    files = main._scan_dir_sync(str(folder), True, {"seen": 0, "media": 0})["files"]
+    return [entry["provider_ids"] for entry in files]
+
+
+def test_a_show_nfo_above_the_allowed_root_is_not_read(tmp_path, monkeypatch):
+    season, _ = show_layout(tmp_path)
+    monkeypatch.setenv("CINESORT_BROWSE_ROOTS", str(season))
+    enable(monkeypatch)
+
+    assert scanned_ids(season) == [None]
+
+
+def test_the_same_nfo_is_read_when_its_folder_is_allowed(tmp_path, monkeypatch):
+    season, _ = show_layout(tmp_path)
+    monkeypatch.setenv("CINESORT_BROWSE_ROOTS", str(tmp_path))
+    enable(monkeypatch)
+
+    assert scanned_ids(season) == [{"tmdb": 95396}]
+
+
+def test_without_scoping_the_show_folder_is_read_as_the_writer_wrote_it(tmp_path, monkeypatch):
+    season, _ = show_layout(tmp_path)
+    disable(monkeypatch)
+
+    assert scanned_ids(season) == [{"tmdb": 95396}]
+
+
+# ── CS-018: the watch loop's own walk keeps every rule the scan has ──────
+
+def survey(folder, recursive=True, include_extras=False, output_dir=""):
+    state = {"seen": {}, "done": {}, "retry": {}, "nfo": {}}
+    found = main._watch_survey_sync(str(folder), recursive, include_extras, output_dir, state)
+    return [Path(walked).relative_to(Path(folder).resolve()).as_posix()
+            for walked, _real, _fingerprint in found]
+
+
+def media_tree(root):
+    for relative in ("Show/Show.S01E01.mkv", "Show/Show.S01E02.mkv",
+                     "Show/Extras/Making.Of.mkv", "Show/notes.txt",
+                     "Heat.1995.mkv", "Heat.1995.sample.mkv"):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+    return root
+
+
+def test_the_watch_walk_finds_what_the_scan_finds(tmp_path):
+    root = media_tree(tmp_path / "watched")
+
+    scanned = [Path(entry["path"]).relative_to(root).as_posix() for entry in
+               main._scan_dir_sync(str(root), True, {"seen": 0, "media": 0})["files"]]
+
+    assert survey(root) == scanned == [
+        "Heat.1995.mkv", "Show/Show.S01E01.mkv", "Show/Show.S01E02.mkv"]
+
+
+def test_the_watch_walk_keeps_the_extras_and_subfolder_options(tmp_path):
+    root = media_tree(tmp_path / "watched")
+
+    assert survey(root, recursive=False) == ["Heat.1995.mkv"]
+    assert "Show/Extras/Making.Of.mkv" in survey(root, include_extras=True)
+    assert "Heat.1995.sample.mkv" in survey(root, include_extras=True)
+
+
+def test_a_destination_inside_the_watched_folder_is_not_even_entered(tmp_path, monkeypatch):
+    """It used to be walked, detected and then filtered out, every poll."""
+    root = media_tree(tmp_path / "watched")
+    organized = root / "Organized"
+    for number in range(50):
+        path = organized / "Show" / f"Show - S01E{number:02d}.mkv"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+    looked_at = []
+    real = main.describe_path
+    monkeypatch.setattr(main, "describe_path",
+                        lambda path: looked_at.append(str(path)) or real(path))
+
+    found = survey(root, output_dir=str(organized))
+
+    assert found == ["Heat.1995.mkv", "Show/Show.S01E01.mkv", "Show/Show.S01E02.mkv"]
+    assert not any("Organized" in path for path in looked_at)
+
+
+def test_a_destination_elsewhere_or_the_folder_itself_prunes_nothing(tmp_path):
+    root = media_tree(tmp_path / "watched")
+
+    assert len(survey(root, output_dir=str(tmp_path / "library"))) == 3
+    assert len(survey(root, output_dir=str(root))) == 3
+
+
+def test_the_watch_walk_does_not_follow_a_linked_folder(tmp_path):
+    root = media_tree(tmp_path / "watched")
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere).mkdir()
+    (elsewhere / "Other.S01E01.mkv").write_bytes(b"x")
+    (root / "Linked").symlink_to(elsewhere, target_is_directory=True)
+
+    assert not any(path.startswith("Linked/") for path in survey(root))
+
+
+def test_a_linked_file_is_watched_as_the_file_it_points_at(tmp_path):
+    root = media_tree(tmp_path / "watched")
+    target = tmp_path / "elsewhere" / "Ronin.1998.mkv"
+    target.parent.mkdir()
+    target.write_bytes(b"x")
+    (root / "Ronin.1998.mkv").symlink_to(target)
+    (root / "Broken.2001.mkv").symlink_to(tmp_path / "nowhere.mkv")
+    state = {"seen": {}, "done": {}, "retry": {}, "nfo": {}}
+
+    found = {Path(walked).name: real for walked, real, _fingerprint in
+             main._watch_survey_sync(str(root), True, False, "", state)}
+
+    assert found["Ronin.1998.mkv"] == str(target.resolve())
+    assert "Broken.2001.mkv" not in found
+
+
+def test_a_link_out_of_the_roots_is_left_out_of_a_watch_too(tmp_path, monkeypatch):
+    root = media_tree(tmp_path / "watched")
+    outside = tmp_path / "outside" / "Secret.2020.mkv"
+    outside.parent.mkdir()
+    outside.write_bytes(b"x")
+    (root / "Secret.2020.mkv").symlink_to(outside)
+    monkeypatch.setenv(scope.BROWSE_ROOTS_VAR, str(root))
+    monkeypatch.setenv(scope.SCOPE_FLAG, "1")
+
+    assert "Secret.2020.mkv" not in survey(root)
+    assert "Heat.1995.mkv" in survey(root)
+
+    monkeypatch.delenv(scope.SCOPE_FLAG)
+    assert "Secret.2020.mkv" in survey(root)

@@ -371,3 +371,34 @@ def test_the_desktop_packages_do_not_carry_it():
         depends = " ".join(build.get(section, {}).get("depends", []))
         assert "chromaprint" not in depends, f"{section} now depends on it"
     assert "chromaprint" not in json.dumps(build.get("extraResources", []))
+
+
+# ── CS-023: matching albums never fingerprints anything ──────────────────
+
+def test_matching_an_album_computes_no_fingerprint_and_asks_acoustid_nothing(monkeypatch,
+                                                                            tmp_path):
+    """Fingerprinting stays what it was: asked for by a person, for the
+    files they chose. An album that cannot be verified falls back to title
+    lookups — never to listening to the files."""
+    import asyncio
+    from tests.test_music_releases import Catalogue, album_release, tracks_on_disk
+
+    def never(*args, **kwargs):
+        raise AssertionError("a match fingerprinted a file")
+
+    async def never_asked(*args, **kwargs):
+        raise AssertionError("a match asked AcoustID")
+
+    monkeypatch.setenv("CINESORT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(audio_fingerprint, "fingerprint", never)
+    monkeypatch.setattr(main.acoustid, "lookup", never_asked)
+    monkeypatch.setattr(main, "cached", lambda key, factory: factory())
+    catalogue = Catalogue(monkeypatch, album_release())
+    verified = tracks_on_disk(tmp_path / "In Rainbows")
+    unverifiable = tracks_on_disk(tmp_path / "Bootleg", album="Not In The Catalogue")
+
+    data = asyncio.run(main._match_files_impl(
+        main.MatchRequest(files=verified + unverifiable, datasource="musicbrainz"), progress={}))
+
+    assert len(data["results"]) == 24
+    assert len(catalogue.made("search_recording")) == 12      # the fallback is a title search

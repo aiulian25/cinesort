@@ -1,0 +1,824 @@
+{
+ "about": {
+  "purpose": "A held-out set for tests/release_report.py and tests/test_release_verification.py (CS-027).",
+  "how_it_was_made": "Written in one sitting on 2026-12-26, before it was run, from what the right answer is for each file. No case was added, removed or re-worded after seeing a result; an answer the app gets wrong stays here and is listed as a known failure.",
+  "data": "Synthetic titles and ids. Nothing here came from a real library or a live provider.",
+  "case": "As tests/fixtures/matching/corpus.json, plus 'media' (movie, series, music), 'kind' ('conflict' must be held, 'control' must be renamed correctly) and an optional 'template'.",
+  "fields": "automatic is always stated. id, episodes, name and matched are stated where the right answer fixes them.",
+  "corrections": "One, after the first run: 'show-only-the-other-provider-has' stated the record as TVmaze's own id 9001. The runner reports a TVmaze show by its IMDb id (a TVmaze id is never written as a TMDb id), and tt9100021 is that same show in the catalogue. The file's answer — show, episode, name, automatic — was right as first run; only the way the expectation spelled the id changed."
+ },
+ "catalogues": {
+  "hold-films": {
+   "tmdb": {
+    "movies": [
+     {
+      "id": 7001,
+      "title": "Quiet Meridian",
+      "year": 2016,
+      "imdb_id": "tt9100001"
+     },
+     {
+      "id": 7002,
+      "title": "Quiet Meridian",
+      "year": 1974,
+      "imdb_id": "tt9100002"
+     },
+     {
+      "id": 7003,
+      "title": "Salt Road",
+      "year": 2009,
+      "imdb_id": "tt9100003"
+     },
+     {
+      "id": 7004,
+      "title": "Ember Coast",
+      "year": 2019,
+      "imdb_id": "tt9100004"
+     },
+     {
+      "id": 7005,
+      "title": "Ember Coast",
+      "year": 2019,
+      "imdb_id": "tt9100005"
+     },
+     {
+      "id": 7006,
+      "title": "Paper Tigers Club",
+      "year": 2012,
+      "imdb_id": "tt9100006"
+     }
+    ]
+   },
+   "omdb": {
+    "movies": [
+     {
+      "id": 7003,
+      "title": "Salt Road",
+      "year": 2009,
+      "imdb_id": "tt9100003"
+     }
+    ]
+   }
+  },
+  "hold-shows": {
+   "tmdb": {
+    "shows": [
+     {
+      "id": 8001,
+      "title": "Lantern Bay",
+      "year": 2015,
+      "imdb_id": "tt9100011",
+      "seasons": {
+       "0": [
+        {
+         "episode": 1,
+         "title": "The Making of Lantern Bay"
+        }
+       ],
+       "1": [
+        {
+         "episode": 1,
+         "title": "Arrivals"
+        },
+        {
+         "episode": 2,
+         "title": "Low Light"
+        },
+        {
+         "episode": 3,
+         "title": "Undertow"
+        },
+        {
+         "episode": 4,
+         "title": "Signal Fire"
+        }
+       ],
+       "2": [
+        {
+         "episode": 1,
+         "title": "Second Winter"
+        },
+        {
+         "episode": 2,
+         "title": "Thaw"
+        }
+       ]
+      }
+     },
+     {
+      "id": 8002,
+      "title": "Lantern Bay",
+      "year": 1988,
+      "imdb_id": "tt9100012",
+      "seasons": {
+       "1": [
+        {
+         "episode": 1,
+         "title": "Pilot"
+        },
+        {
+         "episode": 2,
+         "title": "Harbour Master"
+        }
+       ]
+      }
+     },
+     {
+      "id": 8003,
+      "title": "Cold Harbour Road",
+      "year": 2020,
+      "imdb_id": "tt9100013",
+      "seasons": {
+       "1": [
+        {
+         "episode": 1,
+         "title": "Milepost One"
+        },
+        {
+         "episode": 2,
+         "title": "Milepost Two"
+        }
+       ]
+      }
+     }
+    ]
+   }
+  },
+  "hold-down": {
+   "tmdb": {
+    "unavailable": true,
+    "shows": [
+     {
+      "id": 8001,
+      "title": "Lantern Bay",
+      "year": 2015,
+      "imdb_id": "tt9100011",
+      "seasons": {
+       "0": [
+        {
+         "episode": 1,
+         "title": "The Making of Lantern Bay"
+        }
+       ],
+       "1": [
+        {
+         "episode": 1,
+         "title": "Arrivals"
+        },
+        {
+         "episode": 2,
+         "title": "Low Light"
+        },
+        {
+         "episode": 3,
+         "title": "Undertow"
+        },
+        {
+         "episode": 4,
+         "title": "Signal Fire"
+        }
+       ],
+       "2": [
+        {
+         "episode": 1,
+         "title": "Second Winter"
+        },
+        {
+         "episode": 2,
+         "title": "Thaw"
+        }
+       ]
+      }
+     },
+     {
+      "id": 8002,
+      "title": "Lantern Bay",
+      "year": 1988,
+      "imdb_id": "tt9100012",
+      "seasons": {
+       "1": [
+        {
+         "episode": 1,
+         "title": "Pilot"
+        },
+        {
+         "episode": 2,
+         "title": "Harbour Master"
+        }
+       ]
+      }
+     },
+     {
+      "id": 8003,
+      "title": "Cold Harbour Road",
+      "year": 2020,
+      "imdb_id": "tt9100013",
+      "seasons": {
+       "1": [
+        {
+         "episode": 1,
+         "title": "Milepost One"
+        },
+        {
+         "episode": 2,
+         "title": "Milepost Two"
+        }
+       ]
+      }
+     }
+    ]
+   },
+   "tvmaze": {
+    "unavailable": true
+   },
+   "omdb": {
+    "unavailable": true
+   }
+  },
+  "hold-other-source": {
+   "tmdb": {
+    "shows": []
+   },
+   "tvmaze": {
+    "shows": [
+     {
+      "id": 9001,
+      "title": "Glasswater",
+      "year": 2017,
+      "imdb_id": "tt9100021",
+      "seasons": {
+       "1": [
+        {
+         "episode": 1,
+         "title": "Source"
+        },
+        {
+         "episode": 2,
+         "title": "Delta"
+        }
+       ]
+      }
+     }
+    ]
+   }
+  },
+  "hold-music": {
+   "musicbrainz": {
+    "recordings": [
+     {
+      "artist": "Mara Venn",
+      "title": "Headwater",
+      "album": "Estuary",
+      "track_no": 1,
+      "year": 2019,
+      "score": 100,
+      "album_is_studio": true,
+      "recording_id": "00000000-0000-4000-8000-000000009101"
+     },
+     {
+      "artist": "Mara Venn",
+      "title": "Slow Tide",
+      "album": "Estuary",
+      "track_no": 2,
+      "year": 2019,
+      "score": 100,
+      "album_is_studio": true,
+      "recording_id": "00000000-0000-4000-8000-000000009102"
+     },
+     {
+      "artist": "Mara Venn",
+      "title": "Brackish",
+      "album": "Estuary",
+      "track_no": 3,
+      "year": 2019,
+      "score": 100,
+      "album_is_studio": true,
+      "recording_id": "00000000-0000-4000-8000-000000009103"
+     }
+    ],
+    "releases": [
+     {
+      "id": "22222222-0000-4000-8000-000000000091",
+      "title": "Estuary",
+      "artist": "Mara Venn",
+      "year": 2019,
+      "tracks": [
+       {
+        "title": "Headwater",
+        "recording_id": "00000000-0000-4000-8000-000000009101"
+       },
+       {
+        "title": "Slow Tide",
+        "recording_id": "00000000-0000-4000-8000-000000009102"
+       },
+       {
+        "title": "Brackish",
+        "recording_id": "00000000-0000-4000-8000-000000009103"
+       }
+      ]
+     }
+    ]
+   }
+  }
+ },
+ "cases": [
+  {
+   "id": "film-release-name",
+   "media": "movie",
+   "kind": "control",
+   "run": "watch",
+   "catalogue": "hold-films",
+   "datasource": "tmdb",
+   "rows": {
+    "Salt.Road.2009.1080p.BluRay.x264-GRP.mkv": {
+     "reason": "One film of that title and year.",
+     "expected": {
+      "automatic": true,
+      "id": 7003,
+      "name": "Salt Road (2009).mkv"
+     }
+    }
+   },
+   "template": "{n} ({y})"
+  },
+  {
+   "id": "film-remake-chosen-by-year",
+   "media": "movie",
+   "kind": "control",
+   "run": "watch",
+   "catalogue": "hold-films",
+   "datasource": "tmdb",
+   "rows": {
+    "Quiet.Meridian.1974.mkv": {
+     "reason": "Two films share the title; the year in the name is one of them.",
+     "expected": {
+      "automatic": true,
+      "id": 7002,
+      "name": "Quiet Meridian (1974).mkv"
+     }
+    }
+   },
+   "template": "{n} ({y})"
+  },
+  {
+   "id": "film-year-fits-neither-remake",
+   "media": "movie",
+   "kind": "conflict",
+   "run": "watch",
+   "catalogue": "hold-films",
+   "datasource": "tmdb",
+   "rows": {
+    "Quiet.Meridian.1990.mkv": {
+     "reason": "The year is 16 years from one film and 26 from the other: neither is this file.",
+     "expected": {
+      "automatic": false
+     }
+    }
+   },
+   "template": "{n} ({y})"
+  },
+  {
+   "id": "film-two-records-one-title-and-year",
+   "media": "movie",
+   "kind": "conflict",
+   "run": "watch",
+   "catalogue": "hold-films",
+   "datasource": "tmdb",
+   "rows": {
+    "Ember.Coast.2019.mkv": {
+     "reason": "Two different records with the same title and year. Nothing in the name says which.",
+     "expected": {
+      "automatic": false
+     }
+    }
+   },
+   "template": "{n} ({y})"
+  },
+  {
+   "id": "film-id-names-another-film",
+   "media": "movie",
+   "kind": "conflict",
+   "run": "watch",
+   "catalogue": "hold-films",
+   "datasource": "tmdb",
+   "rows": {
+    "Salt Road (2009) [tmdbid-7006].mkv": {
+     "reason": "The id in the name is Paper Tigers Club; the title and year are Salt Road.",
+     "expected": {
+      "automatic": false
+     }
+    }
+   },
+   "template": "{n} ({y})"
+  },
+  {
+   "id": "film-id-agrees-with-its-name",
+   "media": "movie",
+   "kind": "control",
+   "run": "watch",
+   "catalogue": "hold-films",
+   "datasource": "tmdb",
+   "rows": {
+    "Paper Tigers Club (2012) [tmdbid-7006].mkv": {
+     "reason": "Title, year and id all name one record.",
+     "expected": {
+      "automatic": true,
+      "id": 7006,
+      "name": "Paper Tigers Club (2012).mkv"
+     }
+    }
+   },
+   "template": "{n} ({y})"
+  },
+  {
+   "id": "film-not-in-the-catalogue",
+   "media": "movie",
+   "kind": "conflict",
+   "run": "watch",
+   "catalogue": "hold-films",
+   "datasource": "tmdb",
+   "rows": {
+    "Unlisted.Picture.2020.mkv": {
+     "reason": "No such film.",
+     "expected": {
+      "automatic": false,
+      "matched": false
+     }
+    }
+   },
+   "template": "{n} ({y})"
+  },
+  {
+   "id": "film-without-a-year",
+   "media": "movie",
+   "kind": "control",
+   "run": "watch",
+   "catalogue": "hold-films",
+   "datasource": "tmdb",
+   "rows": {
+    "Salt.Road.mkv": {
+     "reason": "One film of that title; no year to contradict it.",
+     "expected": {
+      "automatic": true,
+      "id": 7003,
+      "name": "Salt Road (2009).mkv"
+     }
+    }
+   },
+   "template": "{n} ({y})"
+  },
+  {
+   "id": "episode-release-name",
+   "media": "series",
+   "kind": "control",
+   "run": "watch",
+   "catalogue": "hold-shows",
+   "datasource": "tmdb",
+   "rows": {
+    "Cold.Harbour.Road.S01E02.720p.WEB.mkv": {
+     "reason": "One show of that title, and the episode exists.",
+     "expected": {
+      "automatic": true,
+      "id": 8003,
+      "episodes": [
+       [
+        1,
+        2
+       ]
+      ],
+      "name": "Cold Harbour Road - S01E02 - Milepost Two.mkv"
+     }
+    }
+   },
+   "template": "{n} - {s00e00} - {t}"
+  },
+  {
+   "id": "episode-past-the-end-of-its-season",
+   "media": "series",
+   "kind": "conflict",
+   "run": "watch",
+   "catalogue": "hold-shows",
+   "datasource": "tmdb",
+   "rows": {
+    "Cold.Harbour.Road.S01E05.mkv": {
+     "reason": "Season 1 has two episodes.",
+     "expected": {
+      "automatic": false,
+      "matched": false
+     }
+    }
+   },
+   "template": "{n} - {s00e00} - {t}"
+  },
+  {
+   "id": "season-that-does-not-exist",
+   "media": "series",
+   "kind": "conflict",
+   "run": "watch",
+   "catalogue": "hold-shows",
+   "datasource": "tmdb",
+   "rows": {
+    "Cold.Harbour.Road.S03E01.mkv": {
+     "reason": "The show has one season.",
+     "expected": {
+      "automatic": false,
+      "matched": false
+     }
+    }
+   },
+   "template": "{n} - {s00e00} - {t}"
+  },
+  {
+   "id": "reboot-with-nothing-to-choose-by",
+   "media": "series",
+   "kind": "conflict",
+   "run": "watch",
+   "catalogue": "hold-shows",
+   "datasource": "tmdb",
+   "rows": {
+    "Lantern.Bay.S01E01.mkv": {
+     "reason": "Two shows share the title, both have S01E01, and the name gives no year.",
+     "expected": {
+      "automatic": false
+     }
+    }
+   },
+   "template": "{n} - {s00e00} - {t}"
+  },
+  {
+   "id": "reboot-chosen-by-year",
+   "media": "series",
+   "kind": "control",
+   "run": "watch",
+   "catalogue": "hold-shows",
+   "datasource": "tmdb",
+   "rows": {
+    "Lantern.Bay.1988.S01E02.mkv": {
+     "reason": "The year in the name is the older show's.",
+     "expected": {
+      "automatic": true,
+      "id": 8002,
+      "episodes": [
+       [
+        1,
+        2
+       ]
+      ],
+      "name": "Lantern Bay - S01E02 - Harbour Master.mkv"
+     }
+    }
+   },
+   "template": "{n} - {s00e00} - {t}"
+  },
+  {
+   "id": "reboot-chosen-by-episode-titles",
+   "media": "series",
+   "kind": "control",
+   "run": "watch",
+   "catalogue": "hold-shows",
+   "datasource": "tmdb",
+   "rows": {
+    "Lantern.Bay.S01E02.Low.Light.mkv": {
+     "reason": "Two files carry episode titles that only the 2015 show has at those positions.",
+     "expected": {
+      "automatic": true,
+      "id": 8001,
+      "episodes": [
+       [
+        1,
+        2
+       ]
+      ],
+      "name": "Lantern Bay - S01E02 - Low Light.mkv"
+     }
+    },
+    "Lantern.Bay.S01E03.Undertow.mkv": {
+     "reason": "As above.",
+     "expected": {
+      "automatic": true,
+      "id": 8001,
+      "episodes": [
+       [
+        1,
+        3
+       ]
+      ],
+      "name": "Lantern Bay - S01E03 - Undertow.mkv"
+     }
+    }
+   },
+   "template": "{n} - {s00e00} - {t}"
+  },
+  {
+   "id": "range-inside-its-season",
+   "media": "series",
+   "kind": "control",
+   "run": "watch",
+   "catalogue": "hold-shows",
+   "datasource": "tmdb",
+   "rows": {
+    "Lantern.Bay.2015.S01E01-E02.mkv": {
+     "reason": "Both episodes exist.",
+     "expected": {
+      "automatic": true,
+      "id": 8001,
+      "episodes": [
+       [
+        1,
+        1
+       ],
+       [
+        1,
+        2
+       ]
+      ]
+     }
+    }
+   },
+   "template": "{n} - {s00e00} - {t}"
+  },
+  {
+   "id": "range-running-past-its-season",
+   "media": "series",
+   "kind": "conflict",
+   "run": "watch",
+   "catalogue": "hold-shows",
+   "datasource": "tmdb",
+   "rows": {
+    "Lantern.Bay.2015.S02E02-E03.mkv": {
+     "reason": "Season 2 ends at episode 2.",
+     "expected": {
+      "automatic": false
+     }
+    }
+   },
+   "template": "{n} - {s00e00} - {t}"
+  },
+  {
+   "id": "episode-title-names-another-episode",
+   "media": "series",
+   "kind": "conflict",
+   "run": "watch",
+   "catalogue": "hold-shows",
+   "datasource": "tmdb",
+   "rows": {
+    "Lantern.Bay.2015.S01E02.Undertow.mkv": {
+     "reason": "Numbered as episode 2, titled as episode 3: one of the two is wrong.",
+     "expected": {
+      "automatic": false
+     }
+    }
+   },
+   "template": "{n} - {s00e00} - {t}"
+  },
+  {
+   "id": "special",
+   "media": "series",
+   "kind": "control",
+   "run": "watch",
+   "catalogue": "hold-shows",
+   "datasource": "tmdb",
+   "rows": {
+    "Lantern.Bay.2015.S00E01.mkv": {
+     "reason": "Season 0 has that special.",
+     "expected": {
+      "automatic": true,
+      "id": 8001,
+      "episodes": [
+       [
+        0,
+        1
+       ]
+      ]
+     }
+    }
+   },
+   "template": "{n} - {s00e00} - {t}"
+  },
+  {
+   "id": "dated-file-for-a-show-with-no-dates",
+   "media": "series",
+   "kind": "conflict",
+   "run": "watch",
+   "catalogue": "hold-shows",
+   "datasource": "tmdb",
+   "rows": {
+    "Cold.Harbour.Road.2021.07.04.mkv": {
+     "reason": "No episode is known to have aired that day.",
+     "expected": {
+      "automatic": false
+     }
+    }
+   },
+   "template": "{n} - {s00e00} - {t}"
+  },
+  {
+   "id": "every-provider-down",
+   "media": "series",
+   "kind": "conflict",
+   "run": "watch",
+   "catalogue": "hold-down",
+   "datasource": "tmdb",
+   "rows": {
+    "Cold.Harbour.Road.S01E01.mkv": {
+     "reason": "Nothing answered: that is not a match.",
+     "expected": {
+      "automatic": false,
+      "matched": false
+     }
+    }
+   },
+   "template": "{n} - {s00e00} - {t}"
+  },
+  {
+   "id": "show-only-the-other-provider-has",
+   "media": "series",
+   "kind": "control",
+   "run": "watch",
+   "catalogue": "hold-other-source",
+   "datasource": "tmdb",
+   "rows": {
+    "Glasswater.S01E02.mkv": {
+     "reason": "TMDb has no such show; TVmaze has it, and the episode.",
+     "expected": {
+      "automatic": true,
+      "id": "tt9100021",
+      "episodes": [
+       [
+        1,
+        2
+       ]
+      ],
+      "name": "Glasswater - S01E02 - Delta.mkv"
+     }
+    }
+   },
+   "template": "{n} - {s00e00} - {t}"
+  },
+  {
+   "id": "single-track",
+   "media": "music",
+   "kind": "control",
+   "run": "watch",
+   "catalogue": "hold-music",
+   "datasource": "musicbrainz",
+   "rows": {
+    "Mara Venn - Slow Tide.mp3": {
+     "reason": "One recording by that artist with that title.",
+     "expected": {
+      "automatic": true,
+      "matched": true
+     }
+    }
+   }
+  },
+  {
+   "id": "album-folder",
+   "media": "music",
+   "kind": "control",
+   "run": "watch",
+   "catalogue": "hold-music",
+   "datasource": "musicbrainz",
+   "rows": {
+    "Mara Venn/Estuary/01 - Headwater.mp3": {
+     "reason": "Track 1 of the album.",
+     "expected": {
+      "automatic": true,
+      "matched": true
+     }
+    },
+    "Mara Venn/Estuary/02 - Slow Tide.mp3": {
+     "reason": "Track 2 of the album.",
+     "expected": {
+      "automatic": true,
+      "matched": true
+     }
+    },
+    "Mara Venn/Estuary/03 - Brackish.mp3": {
+     "reason": "Track 3 of the album.",
+     "expected": {
+      "automatic": true,
+      "matched": true
+     }
+    }
+   }
+  },
+  {
+   "id": "track-nobody-has",
+   "media": "music",
+   "kind": "conflict",
+   "run": "watch",
+   "catalogue": "hold-music",
+   "datasource": "musicbrainz",
+   "rows": {
+    "Mara Venn - A Song Not Recorded.mp3": {
+     "reason": "No such recording.",
+     "expected": {
+      "automatic": false,
+      "matched": false
+     }
+    }
+   }
+  }
+ ]
+}

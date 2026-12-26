@@ -40,10 +40,12 @@
       "description": "CineSort - Smart media file renaming with TMDb and TVmaze integration",
       "category": "AudioVideo",
       "desktop": {
-        "Comment": "Professional media file organizer",
-        "Categories": "AudioVideo;Video;Utility;",
-        "StartupWMClass": "CineSort",
-        "StartupNotify": "true"
+        "entry": {
+          "Comment": "Professional media file organizer",
+          "Categories": "AudioVideo;Video;Utility;",
+          "StartupWMClass": "CineSort",
+          "StartupNotify": "true"
+        }
       }
     },
     "deb": {
@@ -80,6 +82,13 @@
   },
   "devDependencies": {
     "electron": "^43.8.7",
-    "electron-builder": "^25.1.8"
+    "electron-builder": "^26.18.0"
+  },
+  "overrides": {
+    "tar": "^8.2.1",
+    "minimatch@>=7.0.0": "^11.0.27",
+    "app-builder-lib": {
+      "semver": "^7.8.6"
+    }
   }
 }

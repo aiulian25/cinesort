@@ -55,6 +55,13 @@ YEAR = "year"
 DATE = "date"
 RECORDING_ID = "musicbrainz_recording_id"
 RELEASE_ID = "musicbrainz_album_id"
+# How long the audio is, where the container says so in the header this
+# module already reads. Absent for every other file: nothing is decoded and
+# no external tool is run to find out.
+DURATION_MS = "duration_ms"
+
+FLAC_STREAMINFO = 0
+FLAC_STREAMINFO_BYTES = 34
 
 # Vorbis comment keys (FLAC), upper-cased before lookup.
 _VORBIS_KEYS = {
@@ -210,6 +217,7 @@ def _normalize(tags: dict) -> dict:
 
 def _read_flac(handle) -> dict:
     handle.seek(4)                      # past "fLaC"
+    duration = None
     for _ in range(MAX_FIELDS):         # metadata blocks, bounded
         header = handle.read(4)
         if len(header) < 4:
@@ -220,11 +228,33 @@ def _read_flac(handle) -> dict:
         if length > MAX_TAG_BYTES:
             return {}
         if block_type == 4:             # VORBIS_COMMENT
-            return _read_vorbis_comment(handle.read(length))
+            tags = _read_vorbis_comment(handle.read(length))
+            # Only beside tags: a file that says nothing about itself still
+            # says nothing.
+            if tags and duration:
+                tags[DURATION_MS] = duration
+            return tags
         if is_last:
             return {}
+        if block_type == FLAC_STREAMINFO and length == FLAC_STREAMINFO_BYTES:
+            duration = _flac_duration_ms(handle.read(length))
+            continue
         handle.seek(length, 1)
     return {}
+
+
+def _flac_duration_ms(streaminfo: bytes) -> Optional[int]:
+    """Length of the audio from STREAMINFO: a 20-bit sample rate and a
+    36-bit sample count packed into bytes 10–17. None when either is zero,
+    which is how an encoder says "unknown"."""
+    if len(streaminfo) < FLAC_STREAMINFO_BYTES:
+        return None
+    packed = int.from_bytes(streaminfo[10:18], "big")
+    sample_rate = packed >> 44
+    total_samples = packed & ((1 << 36) - 1)
+    if not sample_rate or not total_samples:
+        return None
+    return round(total_samples * 1000 / sample_rate)
 
 
 def _read_vorbis_comment(blob: bytes) -> dict:

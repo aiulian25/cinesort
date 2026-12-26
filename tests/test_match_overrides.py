@@ -427,7 +427,9 @@ def test_a_failing_details_call_never_fails_the_match(monkeypatch):
 # bulk, so this pins the contract the Shift action depends on.
 
 def test_shifted_episode_numbers_are_honoured():
-    """What the UI posts after subtracting 100 from absolute numbering."""
+    """What the UI posts after subtracting 100 from absolute numbering. The
+    stub show has one episode, so 101 lands on it and 102 lands on nothing —
+    it used to be named "Pilot" as well (CS-003)."""
     files = [dict(episode_file(path=f"/media/tv/Show.10{n}.mkv"), season=1, episode=n)
              for n in (1, 2)]
     data = run_match(files=files, datasource="tmdb",
@@ -435,24 +437,22 @@ def test_shifted_episode_numbers_are_honoured():
                      template="{n} - {s00e00} - {t}")
 
     assert [r["new_name"] for r in data["results"]] == [
-        "Breaking Bad - S01E01 - Pilot.mkv", "Breaking Bad - S01E01 - Pilot.mkv"]
+        "Breaking Bad - S01E01 - Pilot.mkv", None]
 
 
-def test_a_shift_onto_a_nonexistent_episode_scores_far_below_the_gate():
-    """A wrong shift does not fail loudly — the matcher still names the file
-    from the nearest episode. What protects the user is the SCORE: the sxe
-    metric goes negative, the result lands at ~0.2, and both the weak-match
-    warning (0.4) and the auto-rename gate (0.6) catch it, so a watch folder
-    will never act on it."""
+def test_a_shift_onto_a_nonexistent_episode_fails_loudly():
+    """A wrong shift used to be named from the nearest episode at a low score,
+    with only the score between it and a rename. It is now simply not matched,
+    and the row says which position the show does not have (CS-003)."""
     shifted = dict(episode_file(), season=5, episode=5)
     data = run_match(files=[shifted], datasource="tmdb",
                      selected_show_id=1396, selected_show_name="Breaking Bad",
                      template="{n} - {s00e00} - {t}")
     result = data["results"][0]
 
-    assert result["score"] < main.DEFAULT_LOW_CONFIDENCE
-    sxe = next(c for c in result["score_detail"] if c["metric"] == "sxe")
-    assert sxe["value"] < 0        # an explicit season/episode contradiction
+    assert result["matched"] is False
+    assert result["reason_codes"] == ["episode_missing"]
+    assert "S05E05 is not in 'Breaking Bad': it has no season 5." == result["reason"]
 
 
 def test_a_correct_shift_scores_at_the_top():
@@ -858,3 +858,909 @@ def test_a_show_pick_still_overrides_a_movie_detection_without_a_name():
 
     assert data["results"][0]["matched"] is True
     assert data["results"][0]["metadata"]["show"] == "Breaking Bad"
+
+
+# ── CS-005: a year that names a different release is a fact, not a weight ──
+#
+# `Heat.1995.mkv`, a search with the year that finds nothing, a retry without
+# it that finds Heat (1986): the title is perfect, the year metric is one
+# weight among several, and the file was renamed to the wrong film at 0.727.
+
+class Film:
+    def __init__(self, movie_id, title, year):
+        self.id, self.title, self.year = movie_id, title, year
+        self.original_title, self.overview = title, ""
+        self.poster_url_small, self.vote_average = None, 0
+
+
+class FilmsTMDb(StubTMDb):
+    """A catalogue of films. A search with a year returns only that year's,
+    which is how a year search comes back empty for a title that exists."""
+
+    def __init__(self, *films):
+        self.films = films
+
+    async def search_movie(self, query, year=None):
+        return [film for film in self.films
+                if query.lower() in film.title.lower() and year in (None, film.year)]
+
+
+class NoFilmsOMDb(StubOMDb):
+    enabled = False
+
+
+def match_film(monkeypatch, catalogue, clean_name="Heat", year=1995, **request):
+    monkeypatch.setattr(main, "tmdb", catalogue)
+    monkeypatch.setattr(main, "omdb", NoFilmsOMDb())
+    path = f"/media/movies/{clean_name}.{year}.mkv" if year else f"/media/movies/{clean_name}.mkv"
+    return run_match(files=[movie_file(clean_name=clean_name, year=year, path=path)],
+                     datasource="tmdb", **request)["results"][0]
+
+
+def test_the_only_film_of_another_year_is_a_suggestion_not_an_answer(monkeypatch):
+    result = match_film(monkeypatch, FilmsTMDb(Film(1, "Heat", 1986)))
+
+    assert result["matched"] is True                       # still offered
+    assert result["score"] >= main.DEFAULT_REVIEW_CONFIDENCE   # and the score alone would pass
+    assert result["decision"] == "review"
+    assert result["reason_codes"] == ["year_conflict"]
+    assert result["reason"] == "The file says 1995; 'Heat' is from 1986."
+
+
+def test_the_remake_of_the_files_own_year_is_chosen_and_confirmed(monkeypatch):
+    result = match_film(monkeypatch, FilmsTMDb(Film(1, "Heat", 1986), Film(2, "Heat", 1995)))
+
+    assert result["metadata"]["tmdbid"] == 2
+    assert (result["decision"], result["reason_codes"]) == ("confirmed", [])
+
+
+@pytest.mark.parametrize("record_year", [1994, 1996])
+def test_a_one_year_regional_difference_is_still_the_same_film(monkeypatch, record_year):
+    result = match_film(monkeypatch, FilmsTMDb(Film(1, "Heat", record_year)))
+
+    assert (result["decision"], result["reason_codes"]) == ("confirmed", [])
+    assert "reason" not in result
+
+
+@pytest.mark.parametrize("file_year, record_year", [(None, 1986), (1995, None)])
+def test_an_unknown_year_is_missing_evidence_not_a_conflict(monkeypatch, file_year, record_year):
+    result = match_film(monkeypatch, FilmsTMDb(Film(1, "Heat", record_year)), year=file_year)
+
+    assert result["matched"] is True
+    assert "year_conflict" not in result["reason_codes"]
+
+
+def test_an_unrelated_title_from_the_right_year_is_not_confirmed_by_its_year(monkeypatch):
+    """The year agreeing is no reason to believe a title that does not."""
+    result = match_film(monkeypatch, FilmsTMDb(Film(1, "Heatwave in the Northern Suburbs", 1995)))
+
+    assert result["decision"] != "confirmed"
+    assert "year_conflict" not in result["reason_codes"]
+
+
+def test_picking_the_film_by_id_resolves_the_conflict_and_keeps_the_score_honest(monkeypatch):
+    unpicked = match_film(monkeypatch, FilmsTMDb(Film(27205, "Inception", 2010)),
+                          clean_name="Inception", year=1955)
+    provider_cache.clear()
+    monkeypatch.setattr(main, "omdb", StubOMDb())
+    picked = run_match(files=[movie_file(clean_name="Inception", year=1955,
+                                         path="/media/movies/Inception.1955.mkv")],
+                       datasource="tmdb", selected_movie_id="tt1375666",
+                       selected_movie_source="omdb")["results"][0]
+
+    assert unpicked["reason_codes"] == ["year_conflict"]
+    assert picked["pinned"] is True
+    assert (picked["decision"], picked["reason_codes"]) == ("confirmed", [])
+    assert picked["score"] == unpicked["score"]                 # honest, not raised
+    assert picked["reason"] == "The file says 1955; 'Inception' is from 2010."   # both years, still shown
+
+
+# ── CS-006: a title and a year are a display name, not an identity ────────
+#
+# Candidates were de-duplicated on (title, year), keeping the first. Two
+# different films called "North" from 2021 became one, and whichever the
+# provider listed first was renamed at 1.00 with no question asked.
+
+class Imdb:
+    def __init__(self, imdb_id, title, year):
+        self.imdb_id, self.title, self.year = imdb_id, title, year
+        self.overview, self.poster_url = "", None
+
+
+class FilmsOMDb(StubOMDb):
+    def __init__(self, *films):
+        self.films = films
+
+    async def search_movie(self, query, year=None):
+        return [film for film in self.films
+                if query.lower() in film.title.lower() and year in (None, film.year)]
+
+    async def get_by_imdb_id(self, imdb_id):
+        return next((film for film in self.films if film.imdb_id == imdb_id), None)
+
+
+class LinkedTMDb(FilmsTMDb):
+    """TMDb films that know their IMDb ids, and count how often they are asked."""
+
+    def __init__(self, *films, imdb_ids=None):
+        super().__init__(*films)
+        self.imdb_ids = imdb_ids or {}
+        self.detail_requests = []
+
+    async def get_movie_details(self, movie_id):
+        self.detail_requests.append(movie_id)
+        film = next(film for film in self.films if film.id == movie_id)
+        return {"id": movie_id, "title": film.title, "imdb_id": self.imdb_ids.get(movie_id),
+                "release_date": f"{film.year}-01-01", "belongs_to_collection": None}
+
+
+def match_north(monkeypatch, tmdb_stub, omdb_stub=None, files=None, **request):
+    monkeypatch.setattr(main, "tmdb", tmdb_stub)
+    monkeypatch.setattr(main, "omdb", omdb_stub or NoFilmsOMDb())
+    files = files or [movie_file(clean_name="North", year=2021, path="/media/movies/North.2021.mkv")]
+    return run_match(files=files, datasource="tmdb", **request)
+
+
+@pytest.mark.parametrize("order", [(3001, 3002), (3002, 3001)], ids=["as listed", "reversed"])
+def test_two_films_with_one_title_and_year_are_asked_about_once(monkeypatch, order):
+    films = [Film(movie_id, "North", 2021) for movie_id in order]
+    files = [movie_file(clean_name="North", year=2021, path=f"/media/movies/{folder}/North.2021.mkv")
+             for folder in ("a", "b")]
+
+    data = match_north(monkeypatch, LinkedTMDb(*films), files=files)
+
+    assert len(data["selections"]) == 1                      # one question for the group
+    prompt = data["selections"][0]
+    assert sorted(c["id"] for c in prompt["candidates"]) == [3001, 3002]
+    assert {c["datasource"] for c in prompt["candidates"]} == {"tmdb"}
+    assert {c["year"] for c in prompt["candidates"]} == {2021}
+    assert len(prompt["group_files"]) == 2
+    for result in data["results"]:
+        assert result["matched"] is False
+        assert (result["decision"], result["reason_codes"]) == ("review", ["competing_candidates"])
+
+
+def test_the_same_record_listed_twice_is_one_film(monkeypatch):
+    data = match_north(monkeypatch, LinkedTMDb(Film(3001, "North", 2021), Film(3001, "North", 2021)))
+
+    assert "selections" not in data
+    assert data["results"][0]["metadata"]["tmdbid"] == 3001
+
+
+def test_a_tmdb_and_an_omdb_entry_proven_to_be_one_film_merge(monkeypatch):
+    tmdb_stub = LinkedTMDb(Film(3001, "North", 2021), imdb_ids={3001: "tt0000301"})
+
+    data = match_north(monkeypatch, tmdb_stub, FilmsOMDb(Imdb("tt0000301", "North", 2021)))
+
+    assert "selections" not in data
+    result = data["results"][0]
+    assert result["metadata"]["datasource"] == "tmdb"        # the richer record is kept
+    assert result["decision"] == "confirmed"
+
+
+def test_a_tmdb_and_an_omdb_entry_that_are_different_films_are_both_offered(monkeypatch):
+    tmdb_stub = LinkedTMDb(Film(3001, "North", 2021), imdb_ids={3001: "tt0000301"})
+
+    data = match_north(monkeypatch, tmdb_stub, FilmsOMDb(Imdb("tt0000999", "North", 2021)))
+
+    choices = {(c["datasource"], c["id"]) for c in data["selections"][0]["candidates"]}
+    assert choices == {("tmdb", 3001), ("omdb", "tt0000999")}
+
+
+def test_an_unverifiable_pair_is_shown_rather_than_assumed_equal(monkeypatch):
+    """TMDb has no IMDb id on record for it: nothing proves they are one film."""
+    data = match_north(monkeypatch, LinkedTMDb(Film(3001, "North", 2021)),
+                       FilmsOMDb(Imdb("tt0000301", "North", 2021)))
+
+    assert len(data["selections"][0]["candidates"]) == 2
+
+
+def test_the_identity_lookup_is_spent_on_the_tied_finalists_only(monkeypatch):
+    tmdb_stub = LinkedTMDb(Film(3001, "North", 2021), Film(3005, "North by Something Else", 2021),
+                           Film(3006, "Northern Lights Over Nowhere", 2021),
+                           imdb_ids={3001: "tt0000301"})
+
+    match_north(monkeypatch, tmdb_stub, FilmsOMDb(Imdb("tt0000301", "North", 2021),
+                                                   Imdb("tt0000777", "North by Something Else", 2021)))
+
+    assert tmdb_stub.detail_requests == [3001]
+
+
+def test_a_mixed_provider_choice_fetches_the_record_from_its_own_provider(monkeypatch):
+    from app.core.aliases import load_aliases
+    tmdb_stub = LinkedTMDb(Film(3001, "North", 2021), imdb_ids={3001: "tt0000301"})
+    omdb_stub = FilmsOMDb(Imdb("tt0000999", "North", 2021))
+    asked = match_north(monkeypatch, tmdb_stub, omdb_stub)
+    choice = next(c for c in asked["selections"][0]["candidates"] if c["datasource"] == "omdb")
+
+    provider_cache.clear()
+    picked = match_north(monkeypatch, tmdb_stub, omdb_stub,
+                         selected_movie_id=str(choice["id"]),
+                         selected_movie_source=choice["datasource"],
+                         selected_group=asked["selections"][0]["group_key"])["results"][0]
+
+    assert picked["pinned"] is True
+    assert picked["metadata"]["datasource"] == "omdb"
+    assert picked["metadata"]["imdbid"] == "tt0000999"
+    remembered = next(iter(load_aliases().values()))
+    assert (remembered["datasource"], remembered["id"]) == ("omdb", "tt0000999")
+
+
+def test_a_tie_in_one_group_does_not_stop_the_others(monkeypatch):
+    tmdb_stub = LinkedTMDb(Film(3001, "North", 2021), Film(3002, "North", 2021),
+                           Film(4001, "South", 2019))
+    files = [movie_file(clean_name="North", year=2021, path="/media/movies/North.2021.mkv"),
+             movie_file(clean_name="South", year=2019, path="/media/movies/South.2019.mkv")]
+
+    data = match_north(monkeypatch, tmdb_stub, files=files)
+    by_name = {Path(r["original"]).name: r for r in data["results"]}
+
+    assert by_name["North.2021.mkv"]["needs_selection"] is True
+    assert by_name["South.2019.mkv"]["decision"] == "confirmed"
+
+
+def test_the_no_year_remake_prompt_still_offers_every_year(monkeypatch):
+    data = match_north(monkeypatch, LinkedTMDb(Film(1, "North", 1994), Film(2, "North", 2021)),
+                       files=[movie_file(clean_name="North", path="/media/movies/North.mkv")])
+
+    prompt = data["selections"][0]
+    assert sorted(c["year"] for c in prompt["candidates"]) == [1994, 2021]
+    assert prompt["media"] == "movie" and prompt["total_candidates"] == 2
+
+
+def test_weak_guesses_that_happen_to_tie_are_not_turned_into_a_question(monkeypatch):
+    films = [Film(1, "Northern Lights Over Nowhere At All", 2021),
+             Film(2, "Northern Lights Over Nowhere At All", 2021)]
+
+    data = match_north(monkeypatch, LinkedTMDb(*films))
+
+    assert "selections" not in data
+
+
+# ── CS-009: a remembered or picked show is fetched by the same plan ──────
+
+class FiveSeasons(StubTMDb):
+    def __init__(self):
+        self.seasons_asked = []
+
+    async def get_tv_details(self, tv_id):
+        return {"name": "Breaking Bad", "first_air_date": "2008-01-20", "poster_path": None,
+                "seasons": [{"season_number": number} for number in range(1, 6)],
+                "external_ids": {"imdb_id": "tt0903747"}}
+
+    async def get_tv_season(self, tv_id, season):
+        self.seasons_asked.append(season)
+        return [StubTMDbEpisode(season, number, f"Episode {number}") for number in (1, 2)]
+
+
+def season_four_file():
+    return dict(episode_file(path="/media/tv/Breaking.Bad.S04E02.mkv"), season=4, episode=2)
+
+
+def test_an_explicit_pick_fetches_only_the_season_the_file_names(monkeypatch):
+    stub = FiveSeasons()
+    monkeypatch.setattr(main, "tmdb", stub)
+
+    result = run_match(files=[season_four_file()], datasource="tmdb",
+                       selected_show_id=1396, selected_show_name="Breaking Bad")["results"][0]
+
+    assert stub.seasons_asked == [4]
+    assert result["pinned"] is True and result["metadata"]["imdbid"] == "tt0903747"
+
+
+def test_a_remembered_show_fetches_only_the_season_the_file_names(monkeypatch):
+    from app.core.aliases import save_alias
+    stub = FiveSeasons()
+    monkeypatch.setattr(main, "tmdb", stub)
+    save_alias("Breaking Bad", "series", None,
+               {"media": "series", "datasource": "tmdb", "id": 1396, "name": "Breaking Bad"})
+
+    result = run_match(files=[season_four_file()], datasource="tmdb")["results"][0]
+
+    assert stub.seasons_asked == [4]
+    assert result["new_name"].startswith("Breaking Bad")
+
+
+# ── CS-011: an id in the name is looked up, not searched for ─────────────
+#
+# `The Matrix (1999) [imdbid-tt0133093].mkv` is a name CineSort itself wrote.
+# It was cleaned to "The Matrix" and searched by title like any other file.
+
+class IdAwareTMDb(LinkedTMDb):
+    """Films by id and by IMDb id, counting every title search."""
+
+    def __init__(self, *films, imdb_ids=None):
+        super().__init__(*films, imdb_ids=imdb_ids)
+        self.searches = 0
+
+    async def search_movie(self, query, year=None):
+        self.searches += 1
+        return await super().search_movie(query, year)
+
+    async def search_tv(self, query, year=None):
+        self.searches += 1
+        return []
+
+    async def find_by_imdb_id(self, imdb_id):
+        hits = [{"id": movie_id} for movie_id, known in self.imdb_ids.items() if known == imdb_id]
+        return {"movie_results": hits, "tv_results": []}
+
+
+def id_file(path, clean_name="The Matrix", year=1999, **ids):
+    return dict(movie_file(clean_name=clean_name, year=year, path=path), provider_ids=ids)
+
+
+MATRIX = "/media/movies/The Matrix (1999) [imdbid-tt0133093].mkv"
+
+
+def matrix_catalogue():
+    return IdAwareTMDb(Film(603, "The Matrix", 1999), imdb_ids={603: "tt0133093"})
+
+
+def test_a_film_with_an_id_in_its_name_is_fetched_without_a_title_search(monkeypatch):
+    stub = matrix_catalogue()
+
+    result = match_north(monkeypatch, stub, files=[id_file(MATRIX, imdb="tt0133093")])["results"][0]
+
+    assert stub.searches == 0
+    assert result["metadata"]["tmdbid"] == 603
+    assert result["pinned"] is False                       # evidence, never a pin
+    assert (result["decision"], result["reason_codes"]) == ("confirmed", [])
+
+
+def test_a_tmdb_id_in_the_name_needs_no_lookup_at_all(monkeypatch):
+    stub = matrix_catalogue()
+
+    result = match_north(monkeypatch, stub, files=[id_file(
+        "/media/movies/The Matrix (1999) {tmdb-603}.mkv", tmdb=603)])["results"][0]
+
+    assert stub.searches == 0 and stub.detail_requests == [603]
+    assert result["new_name"] == "The Matrix (1999).mkv"
+
+
+def test_the_id_wins_even_when_the_name_carries_no_year(monkeypatch):
+    stub = matrix_catalogue()
+
+    result = match_north(monkeypatch, stub, files=[id_file(
+        "/media/movies/The Matrix [imdbid-tt0133093].mkv", year=None, imdb="tt0133093")])["results"][0]
+
+    assert stub.searches == 0
+    assert result["metadata"]["year"] == 1999 and result["decision"] == "confirmed"
+
+
+def test_an_id_does_not_excuse_a_year_that_names_another_release(monkeypatch):
+    """Evidence, not a pin: the checks a pick is exempt from still apply."""
+    stub = matrix_catalogue()
+
+    result = match_north(monkeypatch, stub, files=[id_file(
+        "/media/movies/The Matrix (2021) [imdbid-tt0133093].mkv", year=2021,
+        imdb="tt0133093")])["results"][0]
+
+    assert result["reason_codes"] == ["year_conflict"]
+    assert result["decision"] == "review"
+
+
+def test_two_folders_with_different_ids_never_share_an_answer(monkeypatch):
+    stub = IdAwareTMDb(Film(949, "Heat", 1995), Film(1000, "Heat", 1986),
+                       imdb_ids={949: "tt0113277", 1000: "tt0091183"})
+    files = [id_file("/media/movies/Heat {imdb-tt0113277}/Heat.mkv", "Heat", None, imdb="tt0113277"),
+             id_file("/media/movies/Heat {imdb-tt0091183}/Heat.mkv", "Heat", None, imdb="tt0091183")]
+
+    data = match_north(monkeypatch, stub, files=files)
+    by_folder = {Path(r["original"]).parent.name: r for r in data["results"]}
+
+    assert stub.searches == 0 and "selections" not in data
+    assert by_folder["Heat {imdb-tt0113277}"]["metadata"]["tmdbid"] == 949
+    assert by_folder["Heat {imdb-tt0091183}"]["metadata"]["tmdbid"] == 1000
+
+
+def test_a_pick_for_one_id_group_leaves_the_other_alone(monkeypatch):
+    stub = IdAwareTMDb(Film(949, "Heat", 1995), Film(1000, "Heat", 1986),
+                       imdb_ids={949: "tt0113277", 1000: "tt0091183"})
+    files = [id_file("/media/movies/a/Heat.mkv", "Heat", None, imdb="tt0113277"),
+             id_file("/media/movies/b/Heat.mkv", "Heat", None, imdb="tt0091183")]
+    first_group = main.context_key("Heat", "movie", None) + "#imdb:tt0113277"
+
+    data = match_north(monkeypatch, stub, files=files, selected_movie_id="1000",
+                       selected_movie_source="tmdb", selected_group=first_group)
+    by_folder = {Path(r["original"]).parent.name: r for r in data["results"]}
+
+    assert by_folder["a"]["pinned"] is True and by_folder["a"]["metadata"]["tmdbid"] == 1000
+    assert by_folder["b"]["pinned"] is False and by_folder["b"]["metadata"]["tmdbid"] == 1000
+
+
+def test_a_folder_id_that_contradicts_the_files_is_held(monkeypatch):
+    stub = matrix_catalogue()
+    conflicted = dict(id_file(MATRIX, imdb="tt0133093"),
+                      provider_id_conflict={"imdb": "tt9999999"})
+
+    result = match_north(monkeypatch, stub, files=[conflicted])["results"][0]
+
+    assert result["matched"] is True and result["decision"] == "review"
+    assert result["reason_codes"] == ["id_conflict"]
+    assert "its folder carries a different id" in result["reason"]
+
+
+def test_an_id_that_cannot_be_found_leaves_the_title_search_as_a_suggestion(monkeypatch):
+    stub = matrix_catalogue()
+
+    result = match_north(monkeypatch, stub, files=[id_file(
+        "/media/movies/The Matrix (1999) [imdbid-tt7777777].mkv", imdb="tt7777777")])["results"][0]
+
+    assert stub.searches > 0                               # the text fallback ran
+    assert result["matched"] is True and result["metadata"]["tmdbid"] == 603
+    assert (result["decision"], result["reason_codes"]) == ("review", ["id_unresolved"])
+    assert "tt7777777" in result["reason"] and "title search" in result["reason"]
+
+
+def test_an_id_with_no_provider_to_ask_degrades_to_an_ordinary_miss(monkeypatch):
+    class Off(StubTMDb):
+        enabled = False
+
+    result = match_north(monkeypatch, Off(), files=[id_file(MATRIX, tmdb=603)])["results"][0]
+
+    assert result["matched"] is False
+    assert "No metadata source configured" in result["reason"]
+
+
+class ShowById(StubTMDb):
+    """Breaking Bad, reachable by id only: every title search is counted."""
+
+    def __init__(self):
+        self.searches = 0
+
+    async def search_tv(self, query, year=None):
+        self.searches += 1
+        return []
+
+    async def find_by_imdb_id(self, imdb_id):
+        return {"tv_results": [{"id": 1396}]} if imdb_id == "tt0903747" else {}
+
+
+def show_file(season=1, episode=1, **ids):
+    name = f"Breaking Bad - S{season:02d}E{episode:02d}.mkv"
+    return dict(episode_file(path=f"/media/tv/Breaking Bad [imdbid-tt0903747]/Season 01/{name}"),
+                season=season, episode=episode, provider_ids=ids)
+
+
+def test_a_show_id_on_the_folder_fetches_the_show_without_a_search(monkeypatch):
+    stub = ShowById()
+    monkeypatch.setattr(main, "tmdb", stub)
+
+    result = run_match(files=[show_file(imdb="tt0903747")], datasource="tmdb",
+                       template="{n} - {s00e00} - {t}")["results"][0]
+
+    assert stub.searches == 0
+    assert result["new_name"] == "Breaking Bad - S01E01 - Pilot.mkv"
+    assert result["pinned"] is False and result["decision"] == "confirmed"
+
+
+def test_a_show_id_does_not_make_an_episode_that_is_not_there_exist(monkeypatch):
+    monkeypatch.setattr(main, "tmdb", ShowById())
+
+    result = run_match(files=[show_file(episode=9, imdb="tt0903747")],
+                       datasource="tmdb")["results"][0]
+
+    assert result["matched"] is False
+    assert result["reason_codes"] == ["episode_missing"]
+
+
+def test_a_film_id_on_a_file_that_looks_like_an_episode_is_held(monkeypatch):
+    stub = matrix_catalogue()
+    episode = dict(episode_file(path="/media/tv/The.Matrix.S01E01.mkv"),
+                   clean_name="The Matrix", provider_ids={"imdb": "tt0133093"})
+
+    result = match_north(monkeypatch, stub, files=[episode])["results"][0]
+
+    assert result["reason_codes"] == ["id_conflict"]
+    assert "the id is a film's" in result["reason"]
+
+
+def test_a_pick_made_now_outranks_an_id_in_the_name(monkeypatch):
+    stub = IdAwareTMDb(Film(603, "The Matrix", 1999), Film(604, "The Matrix Reloaded", 2003),
+                       imdb_ids={603: "tt0133093"})
+
+    result = match_north(monkeypatch, stub, files=[id_file(MATRIX, imdb="tt0133093")],
+                         selected_movie_id="604", selected_movie_source="tmdb")["results"][0]
+
+    assert result["pinned"] is True and result["metadata"]["tmdbid"] == 604
+
+
+# ── CS-017: one worker and several give the same answer ──────────────────
+
+def many_groups(monkeypatch, workers):
+    """Eight films. The first is the slowest to answer and the last the
+    fastest, so with several workers they finish in roughly reverse order.
+    Two are ambiguous, one fails and one is not in the catalogue."""
+    from tests.test_provider_failures import TitledFilms, http_error, match_titles
+
+    titles = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel"]
+    provider = TitledFilms(
+        [title for title in titles if title != "Golf"],
+        latency={title: 0.002 * (len(titles) - index) for index, title in enumerate(titles)},
+        failures={"Delta": http_error(503)},
+        twins={"Bravo", "Foxtrot"})
+    progress = {}
+    data = match_titles(monkeypatch, provider, titles, workers, progress)
+    return titles, provider, progress, data
+
+
+def test_one_worker_and_several_give_the_same_rows_questions_and_errors(monkeypatch):
+    titles, _, _, alone = many_groups(monkeypatch, workers=1)
+    _, provider, _, together = many_groups(monkeypatch, workers=4)
+
+    assert provider.peak > 1                                  # they really did overlap
+    assert together == alone
+    assert [row["filename"].split(".")[0] for row in together["results"]] == titles
+    assert [question["group_name"] for question in together["selections"]] == ["Bravo", "Foxtrot"]
+
+
+def test_every_file_is_answered_exactly_once(monkeypatch):
+    titles, _, progress, data = many_groups(monkeypatch, workers=4)
+
+    assert sorted(row["original"] for row in data["results"]) == sorted(
+        f"/m/{title}.{2000 + index}.mkv" for index, title in enumerate(titles))
+    assert (progress["current"], progress["total"]) == (len(titles), len(titles))
+
+
+def test_a_pick_made_while_groups_run_together_is_remembered_once(monkeypatch, tmp_path):
+    """The coordinator writes the store; the groups only say what was picked."""
+    from tests.test_provider_failures import FilmProvider, TitledFilms, titled_file
+    from app.core.aliases import context_key, load_aliases
+
+    monkeypatch.setenv("CINESORT_DATA_DIR", str(tmp_path))
+    titles = ["Alpha", "Bravo", "Charlie", "Delta"]
+
+    class Picked(TitledFilms):
+        async def get_movie_details(self, movie_id):
+            return {"id": movie_id, "title": "Bravo", "release_date": "2001-05-05",
+                    "imdb_id": None, "belongs_to_collection": None}
+
+    saves = []
+    real_save = main.save_alias
+    monkeypatch.setattr(main, "save_alias",
+                        lambda *args: saves.append(args[0]) or real_save(*args))
+    monkeypatch.setattr(main, "tmdb", Picked(titles))
+    monkeypatch.setattr(main, "omdb", FilmProvider(enabled=False))
+    monkeypatch.setattr(main, "MATCH_GROUP_WORKERS", 4)
+    provider_cache.clear()
+    files = [titled_file(title, index) for index, title in enumerate(titles)]
+    token = context_key("Bravo", "movie", 2001, None)
+
+    data = asyncio.run(main._match_files_impl(main.MatchRequest(
+        files=files, datasource="tmdb", selected_group=token,
+        selected_movie_id="1001", selected_movie_source="tmdb"), progress={}))
+
+    assert saves == ["Bravo"]
+    assert token in load_aliases()
+    assert [row["pinned"] for row in data["results"]] == [False, True, False, False]
+
+
+# ── CS-020: one file's episode, chosen by a person ───────────────────────
+#
+# A wrongly numbered file could only be fixed by shifting its whole group or
+# typing a name. A correction rides on the file: provider, show and the
+# chosen positions, checked here each time it is used.
+
+from app.core import aliases, corrections, decision, episode_orders   # noqa: E402
+
+SEASONS = {
+    1: ["Pilot", "Cat's in the Bag", "And the Bag's in the River", "Cancer Man"],
+    2: ["Seven Thirty-Seven", "Grilled"],
+}
+
+
+class SeasonsTMDb(StubTMDb):
+    def __init__(self):
+        self.searches = 0
+
+    async def get_tv_details(self, tv_id):
+        return {"name": "Breaking Bad", "first_air_date": "2008-01-20", "poster_path": "/p.jpg",
+                "seasons": [{"season_number": number} for number in SEASONS]}
+
+    async def get_tv_season(self, tv_id, season):
+        return [StubTMDbEpisode(season, index, title)
+                for index, title in enumerate(SEASONS.get(season, []), start=1)]
+
+    async def search_tv(self, query, year=None):
+        from app.api.tmdb import TMDbResult
+        self.searches += 1
+        return [TMDbResult(id=1396, title="Breaking Bad", year=2008, media_type="tv")]
+
+
+@pytest.fixture
+def seasons(monkeypatch):
+    stub = SeasonsTMDb()
+    monkeypatch.setattr(main, "tmdb", stub)
+    return stub
+
+
+def numbered(episode, season=1, size=1000, **extra):
+    path = f"/media/tv/Breaking.Bad.S{season:02d}E{episode:02d}.mkv"
+    return {"path": path, "filename": Path(path).name, "media_type": "series",
+            "clean_name": "Breaking Bad", "season": season, "episode": episode,
+            "year": None, "size": size, **extra}
+
+
+def choice(*positions, show_id="1396", datasource="tmdb", size=1000):
+    return {"datasource": datasource, "show_id": show_id,
+            "positions": [list(position) for position in positions], "size": size}
+
+
+def by_name(data):
+    return {row["filename"]: row for row in data["results"]}
+
+
+def test_one_of_three_episodes_is_corrected_and_its_siblings_are_untouched(seasons):
+    """The middle file is really S02E01. The other two keep the answer, the
+    path and the decision they had."""
+    files = [numbered(1), numbered(2), numbered(3)]
+    before = by_name(run_match(files=files, datasource="tmdb"))
+
+    files[1] = {**files[1], "correction": choice((2, 1))}
+    after = by_name(run_match(files=files, datasource="tmdb"))
+
+    fixed = after["Breaking.Bad.S01E02.mkv"]
+    assert fixed["new_name"] == "Breaking Bad - S02E01 - Seven Thirty-Seven.mkv"
+    assert (fixed["metadata"]["season"], fixed["metadata"]["episode"]) == (2, 1)
+    assert fixed["pinned"] is True and fixed["decision"] == decision.CONFIRMED
+    for sibling in ("Breaking.Bad.S01E01.mkv", "Breaking.Bad.S01E03.mkv"):
+        assert after[sibling] == before[sibling]
+
+
+def test_the_detected_position_and_the_chosen_one_are_kept_apart(seasons):
+    file = numbered(2, correction=choice((2, 1)))
+
+    row = run_match(files=[file], datasource="tmdb")["results"][0]
+
+    assert row["corrected"]["positions"] == [[2, 1]]
+    assert row["corrected"]["detected"] == "S01E02"
+    assert row["metadata"]["corrected_from"] == "S01E02"
+    assert (file["season"], file["episode"]) == (1, 2)        # the scan's own numbers stand
+
+
+def test_a_two_part_file_is_named_for_the_run_that_was_chosen(seasons):
+    file = numbered(1, episode_end=2, correction=choice((1, 3), (1, 4)))
+
+    row = run_match(files=[file], datasource="tmdb",
+                    template="{n} - {s00e00} - {t}")["results"][0]
+
+    assert row["matched"] is True
+    assert row["new_name"].startswith("Breaking Bad - S01E03-E04 - ")
+    assert (row["metadata"]["episode"], row["metadata"]["episode_end"]) == (3, 4)
+
+
+def test_a_single_file_can_be_made_a_range_and_a_range_a_single_file(seasons):
+    widened = run_match(files=[numbered(1, correction=choice((1, 1), (1, 2)))],
+                        datasource="tmdb")["results"][0]
+    narrowed = run_match(files=[numbered(1, episode_end=2, correction=choice((1, 4)))],
+                         datasource="tmdb")["results"][0]
+
+    assert widened["metadata"]["episode_end"] == 2
+    assert narrowed["new_name"] == "Breaking Bad - S01E04 - Cancer Man.mkv"
+    assert not narrowed["metadata"].get("episode_end")
+
+
+@pytest.mark.parametrize("positions", [
+    [(1, 1), (1, 3)],            # a gap
+    [(1, 4), (2, 1)],            # across a season boundary
+])
+def test_episodes_that_are_not_one_run_stay_held_and_say_why(seasons, positions):
+    row = run_match(files=[numbered(1, correction=choice(*positions))],
+                    datasource="tmdb")["results"][0]
+
+    assert row["matched"] is False and row["new_path"] is None
+    assert row["reason_codes"] == [decision.RANGE_INVALID]
+    assert "not one continuous run" in row["reason"]
+    assert corrections.label(positions[0]) in row["reason"]
+    assert row["corrected"]["positions"] == [list(position) for position in positions]
+
+
+def test_an_episode_the_show_does_not_have_is_refused(seasons):
+    row = run_match(files=[numbered(1, correction=choice((1, 9)))],
+                    datasource="tmdb")["results"][0]
+
+    assert row["matched"] is False
+    assert row["reason_codes"] == [decision.EPISODE_MISSING]
+
+
+def test_a_run_reaching_past_the_season_is_refused_whole(seasons):
+    row = run_match(files=[numbered(1, correction=choice((1, 4), (1, 5)))],
+                    datasource="tmdb")["results"][0]
+
+    assert row["matched"] is False
+    assert decision.RANGE_INCOMPLETE in row["reason_codes"]
+
+
+@pytest.mark.parametrize("broken", [
+    {"datasource": "imdb", "show_id": "1396", "positions": [[1, 1]]},
+    {"datasource": "tmdb", "show_id": "", "positions": [[1, 1]]},
+    {"datasource": "tmdb", "show_id": "1396", "positions": []},
+    {"datasource": "tmdb", "show_id": "1396", "positions": [[1, 0]]},
+    {"datasource": "tmdb", "show_id": "1396", "positions": [[1, 1, 1]]},
+    {"datasource": "tmdb", "show_id": "1396", "positions": [[True, 1]]},
+    {"datasource": "tmdb", "show_id": "1396", "positions": [[1, 1]] * 51},
+    "S01E01", None,
+])
+def test_something_that_is_not_a_correction_is_ignored(seasons, broken):
+    assert corrections.clean(broken) is None
+
+    row = run_match(files=[numbered(1, correction=broken)], datasource="tmdb")["results"][0]
+
+    assert row["new_name"] == "Breaking Bad - S01E01 - Pilot.mkv" and "corrected" not in row
+
+
+def test_a_correction_is_stored_in_one_bounded_shape():
+    cleaned = corrections.clean({"datasource": "tmdb", "show_id": 1396, "size": 12,
+                                 "positions": [[1, 4], [1, 3], [1, 3]],
+                                 "note": "x" * 10_000})
+
+    assert cleaned == {"datasource": "tmdb", "show_id": "1396",
+                       "positions": [[1, 3], [1, 4]], "size": 12}
+
+
+def test_a_correction_made_for_a_file_that_has_been_replaced_is_not_used(seasons):
+    """Same path, another file: the choice was about the old one."""
+    file = numbered(2, size=2222, correction=choice((2, 1), size=1000))
+
+    row = run_match(files=[file], datasource="tmdb")["results"][0]
+
+    assert row["correction_outdated"] is True and "corrected" not in row
+    assert row["new_name"] == "Breaking Bad - S01E02 - Cat's in the Bag.mkv"
+
+
+def test_a_correction_is_not_remembered_for_the_title_and_searches_nothing(seasons):
+    run_match(files=[numbered(2, correction=choice((2, 1)))], datasource="tmdb")
+
+    assert aliases.load_aliases() == {}
+    assert seasons.searches == 0                      # the show was named, not looked for
+
+
+def test_the_shows_active_order_is_neither_applied_to_nor_changed_by_a_correction(seasons):
+    episode_orders.save_order("tmdb", "1396", "DVD order",
+                              [{"from": "S01E01", "season": 1, "episode": 2},
+                               {"from": "S01E03", "season": 1, "episode": 1}], activate=True)
+    stored = episode_orders.for_show("tmdb", "1396")
+
+    rows = by_name(run_match(files=[numbered(1), numbered(3, correction=choice((1, 3)))],
+                             datasource="tmdb", selected_show_id="1396"))
+
+    assert rows["Breaking.Bad.S01E01.mkv"]["metadata"]["episode"] == 2      # sibling: by the order
+    corrected = rows["Breaking.Bad.S01E03.mkv"]
+    assert corrected["metadata"]["episode"] == 3                             # as chosen, aired
+    assert corrected["metadata"]["episode_order"] is None
+    assert episode_orders.for_show("tmdb", "1396") == stored
+
+
+def test_a_subtitle_follows_the_corrected_video(seasons):
+    video = numbered(2, correction=choice((2, 1)))
+    subtitle = {**numbered(2), "path": "/media/tv/Breaking.Bad.S01E02.en.srt",
+                "filename": "Breaking.Bad.S01E02.en.srt"}
+
+    rows = by_name(run_match(files=[video, subtitle], datasource="tmdb"))
+
+    assert rows["Breaking.Bad.S01E02.en.srt"]["new_name"] == (
+        "Breaking Bad - S02E01 - Seven Thirty-Seven.en.srt")
+
+
+def test_two_files_corrected_onto_one_episode_are_reported_as_a_conflict(seasons):
+    files = [numbered(1), numbered(2, correction=choice((1, 1)))]
+
+    data = run_match(files=files, datasource="tmdb")
+
+    assert len(data["conflicts"]) == 1
+    assert data["conflicts"][0]["type"] == "duplicate_destination"
+
+
+def test_a_correction_can_name_a_show_on_the_other_provider(seasons, monkeypatch):
+    class Show:
+        id, name, year, image_url, imdb_id = 169, "Breaking Bad", 2008, None, "tt0903747"
+
+    class TVmaze:
+        async def get_show(self, show_id):
+            return Show()
+
+        async def get_episodes(self, show_id):
+            return [StubTMDbEpisode(2, 1, "Seven Thirty-Seven")]
+
+    monkeypatch.setattr(main, "tvmaze", TVmaze())
+
+    row = run_match(files=[numbered(2, correction=choice((2, 1), show_id="169",
+                                                         datasource="tvmaze"))],
+                    datasource="tmdb")["results"][0]
+
+    assert row["matched"] is True and row["metadata"]["datasource"] == "tvmaze"
+    assert row["metadata"]["tmdbid"] in ("", None)            # a TVmaze id is not a TMDb id
+
+
+def test_reverting_is_sending_the_file_without_its_correction(seasons):
+    file = numbered(2, correction=choice((2, 1)))
+    run_match(files=[file], datasource="tmdb")
+
+    reverted = {key: value for key, value in file.items() if key != "correction"}
+    row = run_match(files=[reverted], datasource="tmdb")["results"][0]
+
+    assert row["new_name"] == "Breaking Bad - S01E02 - Cat's in the Bag.mkv"
+    assert "corrected" not in row and "corrected_from" not in row["metadata"]
+
+
+def test_the_picker_lists_every_episode_of_the_show_in_order(seasons):
+    listed = asyncio.run(main.list_episodes(datasource="tmdb", show_id="1396"))
+
+    assert listed["show"] == "Breaking Bad"
+    assert [(e["season"], e["episode"]) for e in listed["episodes"]] == [
+        (1, 1), (1, 2), (1, 3), (1, 4), (2, 1), (2, 2)]
+    assert listed["episodes"][4]["title"] == "Seven Thirty-Seven"
+    assert listed["episodes"][0]["air_date"] == "2008-01-20"
+
+
+def test_the_picker_refuses_a_show_it_cannot_address_and_reports_a_provider_failure(seasons,
+                                                                                    monkeypatch):
+    with pytest.raises(main.HTTPException) as refused:
+        asyncio.run(main.list_episodes(datasource="tmdb", show_id="../etc"))
+    assert refused.value.status_code == 400
+
+    async def down(tv_id):
+        raise RuntimeError("no route to provider")
+
+    monkeypatch.setattr(seasons, "get_tv_details", down)
+    with pytest.raises(main.HTTPException) as failed:
+        asyncio.run(main.list_episodes(datasource="tmdb", show_id="1396"))
+    assert failed.value.status_code == 502
+
+
+def test_history_keeps_what_the_file_was_corrected_from(seasons):
+    row = run_match(files=[numbered(1, episode_end=2, correction=choice((1, 3), (1, 4)))],
+                    datasource="tmdb")["results"][0]
+
+    kept = main._history_metadata(row["metadata"])
+
+    assert (kept["episode"], kept["episode_end"], kept["corrected_from"]) == (3, 4, "S01E01")
+
+
+# ── The decision travels with its reason, for every caller ───────────────
+
+def test_a_weak_suggestion_is_returned_with_a_decision_and_a_sentence(monkeypatch):
+    from app.api.tmdb import TMDbResult
+
+    class Loose(StubTMDb):
+        async def search_movie(self, query, year=None):
+            return [TMDbResult(id=1, title="Glass Harbor Lights Of Winter", year=2014,
+                               media_type="movie")]
+
+    monkeypatch.setattr(main, "tmdb", Loose())
+    monkeypatch.setattr(main.omdb, "enabled", False, raising=False)
+    row = run_match(files=[movie_file(clean_name="Glass", year=2014, path="/m/Glass.2014.mkv")],
+                    datasource="tmdb")["results"][0]
+
+    assert row["matched"] is True and row["decision"] == decision.REVIEW
+    assert row["reason_codes"] == [decision.BELOW_FLOOR]
+    assert row["decision_reason"].startswith("Confidence 0.")
+    assert "below the review threshold" in row["decision_reason"]
+
+
+def test_a_confirmed_match_carries_no_reason(seasons):
+    row = run_match(files=[numbered(1)], datasource="tmdb")["results"][0]
+
+    assert row["decision"] == decision.CONFIRMED and row["decision_reason"] is None
+
+
+def test_picking_the_show_does_not_confirm_an_episode_it_does_not_have(seasons):
+    """The pick answers "which show". Whether the show has S01E09 is a
+    different question, and the answer is no."""
+    row = run_match(files=[numbered(9)], datasource="tmdb", selected_show_id=1396)["results"][0]
+
+    assert row["matched"] is False and row["decision"] == decision.UNMATCHED
+    assert row["reason_codes"] == [decision.EPISODE_MISSING]
+    assert "S01E09" in row["decision_reason"]
+
+
+def test_a_held_video_explains_its_subtitle_too(seasons):
+    video = numbered(9)
+    subtitle = {**numbered(9), "path": "/media/tv/Breaking.Bad.S01E09.en.srt",
+                "filename": "Breaking.Bad.S01E09.en.srt"}
+
+    rows = by_name(run_match(files=[video, subtitle], datasource="tmdb", selected_show_id=1396))
+
+    assert rows["Breaking.Bad.S01E09.en.srt"]["decision"] != decision.CONFIRMED
+    assert rows["Breaking.Bad.S01E09.en.srt"]["decision_reason"]

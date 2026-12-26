@@ -1,0 +1,57 @@
+{
+  "about": "The numbers the roadmap's review recorded for CineSort 1.7.2 at b7f1af9, before any roadmap change. Simulated providers had 20 ms of delay per request for TV and films. 'since' says why a current number is expected to differ. Timings are from another machine and are context, never a pass criterion.",
+  "workloads": {
+    "explicit_position_present": {
+      "historical": "30 files, one position present in a cached 600-episode show: median 7.64 ms",
+      "since": "CS-009: the warm-up now fetches the one season the files name, not all thirty."
+    },
+    "explicit_position_absent": {
+      "historical": "the same with the position absent: median 835.18 ms, every episode scored for every file",
+      "since": "CS-003: an explicit miss is no longer scored against any episode, so 'scored' is 0 and the time collapses."
+    },
+    "season_fetch": {
+      "historical": "cold S27E03 in a 30-season show: 33 requests, 165.55 ms; repeat: 0 requests",
+      "since": "CS-009: three requests — search, the show's record with its external ids, and the one season the file names."
+    },
+    "distinct_films": {
+      "historical": "20 distinct films, both providers answer: 40 calls, peak 1 in flight, 823 ms",
+      "since": "CS-006: a TMDb/OMDb pair is merged only when the IMDb id on the TMDb record proves it, which is one cached tmdb.get_movie_details per film found on both — 60 calls."
+    },
+    "saved_choices": {
+      "historical": "500 unrelated titles and 500 saved choices: median 538.34 ms spent reading the store once per title (4.70 ms with one snapshot)",
+      "since": "CS-008: the store is read once per match, so 'aliases.loads' is 1 (it was one per title). The stage here is the whole match, not only the store reads."
+    },
+    "watch_scan": {
+      "historical": "2,000 empty videos on warm local storage: scan 306.30 ms, scan and readiness 332.74 ms, readiness alone 37.46 ms",
+      "since": "CS-018: the stage is now one complete quiet poll (survey and readiness, no detection)."
+    },
+    "audio_second_poll": {
+      "historical": "100 unchanged audio files on the second settling poll: 100 tag reads",
+      "since": "CS-018: no tag reads on the second settling poll or on later polls; each file is read once, on the poll it becomes ready."
+    },
+    "album_tracks": {
+      "historical": "12 tracks of one album without recording ids: 12 searches",
+      "since": "CS-023: one release search and one release fetch for the album; no recording search."
+    },
+    "recordings_repeat": {
+      "historical": "300 distinct recordings repeated at once in the same order: 300 more requests (256-entry cache)",
+      "since": "CS-015: the lookup tier holds the whole batch, so the repeat makes no request (300 cache hits)."
+    },
+    "large_review": {
+      "historical": "2,000 exact episode rows: warm match 725.52 ms, plan with conflicts 225.07 ms, capacity forecast 72.69 ms",
+      "since": "CS-024: one plan's filesystem calls reuse folder observations (22,240 → 360 for the plan, 8,169 → 2,199 for the forecast at 2,000 rows); the match's own conflict pass and plan serialization are timed separately."
+    },
+    "cancellation": {
+      "historical": "not measured by the review",
+      "since": "Added by CS-007: rows after the cancel are reported as cancelled and cost no request."
+    },
+    "browser": {
+      "historical": "2,000 rows in headless Chrome at 1500 x 940: median 287.6 ms for both panes with layout, 163.8 ms for the second right pane, 33.7 ms for four review snapshots",
+      "since": "CS-002 added per-row decision checks and a review note to each rendered row. CS-025: a re-render replaces only the rows whose markup changed, so right_pane (unchanged) and plan_refresh no longer rebuild; one_row_edit was added. CS-026: above 200 rows a pane mounts only the rows in view plus a buffer; scroll_to_end and scroll_to_start, mounted row counts and pane alignment were added."
+    },
+    "distinct_films_one_provider_answers": {
+      "historical": "not measured by the review (its 20-film figure, 40 calls and 823 ms, is the closest: two searches a film, one at a time)",
+      "since": "Added by CS-016: two searches a film and no identity lookup, so the time is the searches alone."
+    }
+  }
+}

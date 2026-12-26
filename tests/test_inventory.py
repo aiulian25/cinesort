@@ -333,3 +333,23 @@ def test_a_subtitle_matches_a_video_carrying_quality_tags(tmp_path):
     kinds = result["summary"]["by_kind"]
     assert inventory.ORPHAN_COMPANION not in kinds
     assert inventory.MISSING_SUBTITLE not in kinds
+
+
+# ── CS-012: the inventory stays read-only and reads no sidecars ──────────
+
+def test_the_inventory_never_opens_an_nfo(tmp_path, monkeypatch):
+    """It reports what a folder contains from names alone. A sidecar there is
+    somebody's metadata, and reading it is the matcher's business."""
+    from app.core import sidecar
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the inventory read a sidecar")
+
+    monkeypatch.setattr(sidecar, "read_nfo_ids", refuse)
+    make(tmp_path / "Heat (1995)" / "Heat (1995).mkv")
+    make(tmp_path / "Heat (1995)" / "Heat (1995).nfo",
+         b"<movie><uniqueid type='tmdb'>949</uniqueid></movie>")
+
+    result = take(tmp_path)
+
+    assert result["observations"] is not None

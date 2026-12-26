@@ -136,6 +136,13 @@ function app() {
     vm.runInContext(source.slice(0, end) + `
         window.fixture = {
             showSelectionDialog, showComparison, wireCompare, comparisonCell,
+            sameMatchGroup,
+            episodeTitleNote, showEvidenceNote,
+            providerOrdersHtml, orderFiles, orderRowIndexes, episodeOrder,
+            chooseEpisode,
+            rightRowHtml,
+            setMatches(results) { matchResults = results; },
+            selectAll() { selectedSet = new Set(scannedFiles.map((_, index) => index)); },
             COMPARE_ROWS,
             setRows(files) { scannedFiles = files; matchResults = files.map(() => null); },
         };
@@ -330,4 +337,367 @@ test('a cell distinguishes missing, empty and present', () => {
     assert.match(a.comparisonCell(record, 'genres'), /none listed/);
     assert.match(a.comparisonCell(record, 'year'), /not provided/);
     assert.match(a.comparisonCell(record, 'seasons'), /not provided/);
+});
+
+// ── CS-006: two films with one title and one year ─────────────────────────
+
+const NORTH = [
+    { id: 3001, name: 'North', year: 2021, overview: '', status: '', genres: [], datasource: 'tmdb' },
+    { id: 'tt0000999', name: 'North', year: 2021, overview: '', status: '', genres: [], datasource: 'omdb' },
+];
+
+test('cards that share a title and a year still say which record each one is', () => {
+    const a = app();
+    a.setRows([{ path: '/media/North.2021.mkv', filename: 'North.2021.mkv', clean_name: 'North' }]);
+    a.showSelectionDialog('North', NORTH, [{ path: '/media/North.2021.mkv', filename: 'North.2021.mkv' }],
+                          'movie', NORTH.length);
+
+    const html = a.body().innerHTML;
+    assert.match(html, /TMDb · 3001/);
+    assert.match(html, /OMDb \(IMDb\) · tt0000999/);
+});
+
+test('comparing a mixed-provider pair asks for each record from its own provider', async () => {
+    const a = app();
+    a.setRows([{ path: '/media/North.2021.mkv', filename: 'North.2021.mkv', clean_name: 'North' }]);
+    a.showSelectionDialog('North', NORTH, [{ path: '/media/North.2021.mkv', filename: 'North.2021.mkv' }],
+                          'movie', NORTH.length);
+    a.route(() => ({ body: { records: [] } }));
+
+    const boxes = a.body().querySelectorAll('cmp-box');
+    for (const box of boxes) { box.checked = true; await box.dispatch('change'); }
+    await a.el('cmp-run').dispatch('click');
+    await flush();
+
+    const request = a.requests.find(r => r.url === '/api/compare');
+    assert.deepEqual(JSON.parse(JSON.stringify(request.body.candidates)),
+        [{ id: 3001, source: 'tmdb' }, { id: 'tt0000999', source: 'omdb' }]);
+});
+
+// ── CS-011: files that carry different ids are different groups ───────────
+
+test('a pick for one id is not offered to a same-titled file that names another', () => {
+    const a = app();
+    const heat = ids => ({ clean_name: 'Heat', media_type: 'movie', year: null, provider_ids: ids });
+
+    assert.equal(a.sameMatchGroup(heat({ imdb: 'tt0113277' }), heat({ imdb: 'tt0113277' })), true);
+    assert.equal(a.sameMatchGroup(heat({ imdb: 'tt0113277' }), heat({ imdb: 'tt0091183' })), false);
+    assert.equal(a.sameMatchGroup(heat({ tmdb: 949 }), heat(null)), false);
+    assert.equal(a.sameMatchGroup(heat(null), heat(undefined)), true, 'no ids: grouped as before');
+});
+
+// ── CS-013: the ranking the server did is visible, and its order is kept ──
+
+test('candidates are shown in the order they were ranked, with how well each fits', () => {
+    const a = app();
+    const ranked = [
+        { id: 171, name: 'Northern Lights', year: 2006, datasource: 'tmdb', closeness: 1 },
+        { id: 172, name: 'Northern Light', year: 2016, datasource: 'tmdb', closeness: 0.804 },
+    ];
+    a.setRows([{ path: '/media/a.mkv', filename: 'a.mkv', clean_name: 'Northern Lights' }]);
+    a.showSelectionDialog('Northern Lights', ranked, [{ path: '/media/a.mkv', filename: 'a.mkv' }],
+                          'tv', ranked.length);
+
+    const html = a.body().innerHTML;
+    assert.match(html, /100% fit/);
+    assert.match(html, /80% fit/);
+    assert.ok(html.indexOf('Northern Lights') < html.indexOf('80% fit'), 'best first');
+    assert.ok(html.indexOf('TMDb · 171') < html.indexOf('TMDb · 172'));
+});
+
+test('a candidate without a ranking figure is shown as before', () => {
+    const a = app();
+    openDialog(a);
+
+    assert.doesNotMatch(a.body().innerHTML, /% fit/);
+});
+
+// ── CS-014: the episode-title evidence behind a question or a choice ──────
+
+test('a candidate says how many of the files\' episode titles agree with it', () => {
+    const a = app();
+    const offices = [
+        { id: 2, name: 'The Office', year: 2005, datasource: 'tmdb', closeness: 1,
+          title_agreements: 1, title_disagreements: 0 },
+        { id: 1, name: 'The Office', year: 2001, datasource: 'tmdb', closeness: 1,
+          title_agreements: 0, title_disagreements: 1 },
+    ];
+    a.setRows([{ path: '/media/a.mkv', filename: 'a.mkv', clean_name: 'The Office' }]);
+    a.showSelectionDialog('The Office', offices, [{ path: '/media/a.mkv', filename: 'a.mkv' }],
+                          'tv', offices.length);
+
+    const html = a.body().innerHTML;
+    assert.match(html, /1 episode title agrees/);
+    assert.match(html, /0 episode titles agree, 1 does not/);
+});
+
+test('the notes read naturally for every count', () => {
+    const a = app();
+    assert.equal(a.episodeTitleNote({ title_agreements: 0, title_disagreements: 0 }),
+                 'no episode titles to compare');
+    assert.equal(a.episodeTitleNote({ title_agreements: 2, title_disagreements: 0 }),
+                 '2 episode titles agree');
+    assert.equal(a.episodeTitleNote({ title_agreements: 2, title_disagreements: 3 }),
+                 '2 episode titles agree, 3 do not');
+    assert.equal(a.showEvidenceNote({ agreed: [{ position: 'S01E02', title: 'Diversity Day' },
+                                               { position: 'S01E03', title: 'Health Care' }],
+                                      over: ['The Office'] }),
+                 'Show chosen by its episode titles: S01E02 Diversity Day, S01E03 Health Care (not The Office)');
+});
+
+/* ─── Orders the provider publishes — CS-019 ─────────────────────────────
+ * The dialog listed only orders someone had typed in as a CSV. It now also
+ * lists what TMDb publishes for the show, each with what it would do to the
+ * show's rows — and applies nothing until one is chosen. */
+
+const ORDER_ROWS = [
+    { path: '/tv/Show.S01E01.mkv', filename: 'Show.S01E01.mkv', clean_name: 'Show',
+      season: 1, episode: 1, episode_title: 'Second Wind' },
+    { path: '/tv/Show.S01E02.mkv', filename: 'Show.S01E02.mkv', clean_name: 'Show',
+      season: 1, episode: 2 },
+    { path: '/tv/Show.S09E01.mkv', filename: 'Show.S09E01.mkv', clean_name: 'Show',
+      season: 9, episode: 1 },
+    { path: '/tv/Other.S01E01.mkv', filename: 'Other.S01E01.mkv', clean_name: 'Other',
+      season: 1, episode: 1 },
+];
+const SHOW_META = { show_id: 1396, datasource: 'tmdb', show: 'Show' };
+const OTHER_META = { show_id: 77, datasource: 'tmdb', show: 'Other' };
+
+const DVD = {
+    group_id: 'abc123', name: 'DVD Order', description: 'As released on disc.',
+    type: 3, type_name: 'DVD', episode_count: 7, group_count: 3,
+    saved_as: null, saved_version: null, entries: 7, left_out: 0,
+    preview: { files: 3, covered: 2, changed: 2, title_agreements: 1,
+               aired_title_agreements: 0, gaps: ['S09E01'], gap_count: 1,
+               samples: [{ filename: 'Show.S01E01.mkv', from: 'S01E01', to: 'S01E02',
+                           title: 'Second Wind', title_agrees: true }] },
+};
+const ARCS = {
+    group_id: 'def456', name: 'Story <Arcs>', description: '', type: 5,
+    type_name: 'Story arc', episode_count: 9, group_count: 2,
+    saved_as: null, saved_version: null,
+    problem: 'entry 4: S01E02 is already the target of entry 1',
+};
+
+function orderApp(provider) {
+    const a = app();
+    a.setRows(ORDER_ROWS.map(row => ({ ...row })));
+    // The unmapped row is held: unmatched, so it carries no metadata.
+    a.setMatches([{ matched: true, metadata: SHOW_META }, { matched: true, metadata: SHOW_META },
+                  { matched: false, metadata: null }, { matched: true, metadata: OTHER_META }]);
+    a.selectAll();
+    a.route(req => {
+        if (req.url.startsWith('/api/episode-orders?')) return { body: { active: null, orders: {} } };
+        if (req.url === '/api/episode-orders/provider') return { body: provider };
+        if (req.url === '/api/episode-orders/provider/save') {
+            return { body: { name: 'DVD Order', version: 1, unchanged: false } };
+        }
+        if (req.url === '/api/match') return { body: { results: [], conflicts: [] } };
+        return { body: {} };
+    });
+    return a;
+}
+
+test('a provider order shows its coverage, gaps and sample rows', () => {
+    const html = app().providerOrdersHtml({ available: true, groups: [DVD], suggested: 'abc123' });
+
+    assert.match(html, /DVD Order/);
+    assert.match(html, /covers 2 of 3 file\(s\) here/);
+    assert.match(html, /2 would be renumbered/);
+    assert.match(html, /episode titles agree on 1 \(0 with the current numbering\)/);
+    assert.match(html, /held for review: S09E01/);
+    assert.match(html, /S01E01 → S01E02/);
+    assert.match(html, /title agrees/);
+    assert.match(html, /fits these files' episode titles best/);
+    assert.match(html, /Use this order/);
+});
+
+test('an order that cannot be used says why and offers no button', () => {
+    const html = app().providerOrdersHtml({ available: true, groups: [ARCS], suggested: null });
+
+    assert.match(html, /Cannot be used: entry 4: S01E02 is already the target/);
+    assert.doesNotMatch(html, /order-use/);
+    assert.match(html, /Story &lt;Arcs&gt;/);            // a provider's text is text
+    assert.doesNotMatch(html, /fits these files/);
+});
+
+test('an order this show already has is offered as a refresh', () => {
+    const saved = { ...DVD, saved_as: 'DVD Order', saved_version: 3 };
+    const html = app().providerOrdersHtml({ available: true, groups: [saved], suggested: null });
+
+    assert.match(html, /Refresh "DVD Order" \(v3\)/);
+});
+
+test('with no provider orders the reason is shown and the CSV form remains', async () => {
+    const a = orderApp({ available: false, groups: [],
+                         reason: 'TVmaze does not publish alternate orders.' });
+
+    await a.episodeOrder(0);
+    await flush();
+
+    assert.match(a.el('order-provider').innerHTML, /TVmaze does not publish alternate orders/);
+    assert.match(a.body().innerHTML, /ADD AN ORDER BY HAND/);
+    assert.match(a.body().innerHTML, /id="order-csv"/);
+});
+
+test('the preview is asked for with this show\'s rows only, held ones included', async () => {
+    const a = orderApp({ available: true, groups: [DVD], suggested: null });
+
+    await a.episodeOrder(0);
+    await flush();
+
+    const asked = a.requests.find(req => req.url === '/api/episode-orders/provider');
+    assert.equal(asked.body.show_id, '1396');
+    assert.deepEqual(asked.body.files.map(file => file.filename),
+                     ['Show.S01E01.mkv', 'Show.S01E02.mkv', 'Show.S09E01.mkv']);
+    assert.equal(asked.body.files[0].episode_title, 'Second Wind');
+});
+
+test('choosing an order imports it and re-matches only that show', async () => {
+    const a = orderApp({ available: true, groups: [DVD], suggested: null });
+    await a.episodeOrder(0);
+    await flush();
+
+    await a.el('order-provider').querySelector('.order-use').dispatch('click');
+    await flush();
+
+    const saved = a.requests.find(req => req.url === '/api/episode-orders/provider/save');
+    assert.deepEqual(saved.body, { datasource: 'tmdb', show_id: '1396',
+                                   group_id: 'abc123', activate: true });
+    const rematch = a.requests.find(req => req.url === '/api/match');
+    assert.deepEqual(rematch.body.files.map(file => file.filename),
+                     ['Show.S01E01.mkv', 'Show.S01E02.mkv', 'Show.S09E01.mkv']);
+});
+
+test('opening the dialog changes nothing by itself', async () => {
+    const a = orderApp({ available: true, groups: [DVD], suggested: 'abc123' });
+
+    await a.episodeOrder(0);
+    await flush();
+
+    const changing = a.requests.map(req => req.url).filter(url =>
+        ['/api/match', '/api/episode-orders/activate', '/api/episode-orders/provider/save',
+         '/api/episode-orders'].includes(url));
+    assert.deepEqual(changing, []);
+});
+
+/* ─── Choose episode — CS-020 ────────────────────────────────────────────
+ * The dialog itself: it lists the show's episodes, previews the choice on
+ * the server before anything is applied, and applies it to one file. */
+
+test('the episode picker previews a ticked episode and applies it to that file only', async () => {
+    const a = app();
+    const files = [1, 2].map(number => ({
+        path: `/tv/Show.S01E0${number}.mkv`, filename: `Show.S01E0${number}.mkv`,
+        clean_name: 'Show', media_type: 'series', season: 1, episode: number, size: 100 }));
+    a.setRows(files);
+    a.setMatches(files.map((file, index) => ({
+        original: file.path, matched: true, new_name: `Show - S01E0${index + 1}.mkv`,
+        metadata: { show: 'Show', show_id: 1396, datasource: 'tmdb', season: 1, episode: index + 1 } })));
+    a.route(req => {
+        if (req.url.startsWith('/api/episodes?')) {
+            return { body: { show: 'Show', failed_seasons: [], episodes: [
+                { season: 1, episode: 1, title: 'One', air_date: '2010-01-01' },
+                { season: 1, episode: 2, title: 'Two', air_date: '2010-01-08' },
+                { season: 2, episode: 1, title: 'Three', air_date: '2011-01-01' }] } };
+        }
+        if (req.url === '/api/match') {
+            const [file] = req.body.files;
+            const [season, episode] = file.correction.positions[0];
+            return { body: { conflicts: [], results: [{
+                original: file.path, matched: true, decision: 'confirmed', reason_codes: [],
+                new_name: `Show - S0${season}E0${episode}.mkv`,
+                preview: `Show/Show - S0${season}E0${episode}.mkv`,
+                metadata: { show: 'Show', show_id: 1396, season, episode } }] } };
+        }
+        return { body: { rows: [], conflicts: [] } };
+    });
+
+    await a.chooseEpisode(1);
+    await flush();
+    const boxes = a.body().querySelectorAll('.episode-choice');
+    assert.deepEqual(boxes.map(box => box.dataset.pos), ['1:1', '1:2', '2:1']);
+    assert.match(a.body().innerHTML, /data-pos="1:2" checked/);      // opens on what the row is
+
+    // Untick the detected episode, tick S02E01.
+    boxes[1].checked = false; await boxes[1].dispatch('change');
+    boxes[2].checked = true; await boxes[2].dispatch('change');
+    await flush();
+
+    assert.equal(a.el('episode-preview').textContent, '→ Show/Show - S02E01.mkv');
+    assert.equal(a.el('episode-apply').disabled, false);
+    assert.equal(files[1].correction, undefined);                    // a preview applies nothing
+
+    await a.el('episode-apply').dispatch('click');
+    await flush();
+
+    assert.deepEqual(structuredClone(files[1].correction),
+                     { datasource: 'tmdb', show_id: '1396', positions: [[2, 1]], size: 100 });
+    assert.equal(files[0].correction, undefined);
+    const applied = a.requests.filter(req => req.url === '/api/match').pop();
+    assert.deepEqual(applied.body.files.map(file => file.filename), ['Show.S01E02.mkv']);
+});
+
+/* ─── What a row shows about its candidates is part of its markup — CS-025
+ * A row is redrawn only when its markup changes, so everything a person
+ * reads off it has to be in that markup. */
+
+test('a row is redrawn when its runner-up or its evidence changes, and not otherwise', () => {
+    const a = app();
+    a.setRows([{ path: '/tv/a.mkv', filename: 'a.mkv', clean_name: 'Breaking Bad' }]);
+    const match = { original: '/tv/a.mkv', matched: true, score: 0.9, decision: 'confirmed',
+                    reason_codes: [], new_name: 'Breaking Bad - S01E01.mkv',
+                    preview: 'Breaking Bad - S01E01.mkv',
+                    metadata: { show: 'Breaking Bad', season: 1, episode: 1 } };
+    a.setMatches([match]);
+    const plain = a.rightRowHtml(0);
+
+    assert.equal(a.rightRowHtml(0), plain);                 // drawn twice, the same
+
+    match.runner_up = { name: 'Breaking Bad', year: 2023, datasource: 'tvmaze', score: 0.7 };
+    const withRunnerUp = a.rightRowHtml(0);
+    assert.notEqual(withRunnerUp, plain);
+
+    match.show_evidence = { method: 'episode_titles', agreed: [{ position: 'S01E01', title: 'Pilot' }],
+                            over: ['Breaking Bad (2023)'] };
+    assert.notEqual(a.rightRowHtml(0), withRunnerUp);
+
+    match.decision = 'review'; match.reason_codes = ['competing_candidates'];
+    assert.match(a.rightRowHtml(0), /Needs review/);
+});
+
+/* ─── Refreshing an order is not choosing it ─────────────────────────────
+ * The Refresh button used to send the same request as "Use this order",
+ * which also made the refreshed order the one in use — over a hand-made
+ * order the user had chosen. */
+
+const importedDvd = active => ({ ...DVD, saved_as: 'DVD Order', saved_version: 2, active });
+
+test('a refresh of an order that is not in use updates it and changes nothing else', async () => {
+    const a = orderApp({ available: true, groups: [importedDvd(false)], suggested: null });
+    await a.episodeOrder(0);
+    await flush();
+    assert.match(a.el('order-provider').innerHTML, /Refresh "DVD Order" \(v2\) — not in use/);
+
+    await a.el('order-provider').querySelector('.order-use').dispatch('click');
+    await flush();
+
+    const saved = a.requests.find(req => req.url === '/api/episode-orders/provider/save');
+    assert.equal(saved.body.activate, false);
+    assert.equal(a.requests.filter(req => req.url === '/api/match').length, 0);      // nothing to re-match
+    assert.match(a.body().innerHTML, /The order in use was not changed/);
+});
+
+test('a refresh of the order in use keeps it in use and re-matches the show', async () => {
+    const a = orderApp({ available: true, groups: [importedDvd(true)], suggested: null });
+    await a.episodeOrder(0);
+    await flush();
+    assert.match(a.el('order-provider').innerHTML, /Refresh "DVD Order" \(v2\) — in use/);
+
+    await a.el('order-provider').querySelector('.order-use').dispatch('click');
+    await flush();
+
+    const saved = a.requests.find(req => req.url === '/api/episode-orders/provider/save');
+    assert.equal(saved.body.activate, true);
+    assert.equal(a.requests.filter(req => req.url === '/api/match').length, 1);
 });

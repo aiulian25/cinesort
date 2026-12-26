@@ -378,3 +378,146 @@ def test_an_over_long_destination_does_not_take_down_the_conflict_scan():
     conflicts = planner.find_conflicts(operations, RenameAction.MOVE)
 
     assert conflicts == []          # neither row is reported, and nothing raised
+
+
+# ── CS-024: one plan asks the disk about a folder once ───────────────────
+#
+# A plan of 2,000 rows made about 22,000 filesystem calls: every row
+# resolved its source path though nothing was being checked against it, and
+# every destination was looked up in a folder that did not exist yet.
+
+def lookups(monkeypatch):
+    """Every path the planner asks the disk about, in order."""
+    asked, real = [], planner.describe_path
+
+    def recorded(path):
+        asked.append(str(path))
+        return real(path)
+
+    monkeypatch.setattr(planner, "describe_path", recorded)
+    return asked
+
+
+def test_files_bound_for_a_folder_that_is_not_there_cost_one_lookup(tmp_path, monkeypatch):
+    asked = lookups(monkeypatch)
+    occupied = planner.fresh_occupancy()
+    season = tmp_path / "Show" / "Season 1"
+
+    assert not any(occupied(season / f"Show - S01E{n:02d}.mkv") for n in range(1, 101))
+
+    assert asked == [str(season)]
+
+
+def test_every_file_in_a_folder_that_exists_is_still_looked_up(tmp_path, monkeypatch):
+    season = tmp_path / "Season 1"
+    season.mkdir()
+    (season / "taken.mkv").write_bytes(b"x")
+    asked = lookups(monkeypatch)
+    occupied = planner.fresh_occupancy()
+
+    assert occupied(season / "taken.mkv") is True
+    assert occupied(season / "free.mkv") is False
+    assert asked == [str(season), str(season / "taken.mkv"), str(season / "free.mkv")]
+
+
+def test_it_answers_as_the_plain_check_does(tmp_path):
+    (tmp_path / "there").mkdir()
+    (tmp_path / "there" / "file.mkv").write_bytes(b"x")
+    (tmp_path / "linked").symlink_to(tmp_path / "there", target_is_directory=True)
+    (tmp_path / "dangling").symlink_to(tmp_path / "nowhere", target_is_directory=True)
+    (tmp_path / "a-file").write_bytes(b"x")
+    paths = [tmp_path / "there" / "file.mkv", tmp_path / "there" / "other.mkv",
+             tmp_path / "linked" / "file.mkv", tmp_path / "linked" / "other.mkv",
+             tmp_path / "dangling" / "file.mkv", tmp_path / "missing" / "file.mkv",
+             tmp_path / "a-file" / "child.mkv", tmp_path / "there", tmp_path / "dangling"]
+    occupied = planner.fresh_occupancy()
+
+    assert [occupied(path) for path in paths] == [planner.occupied_on_disk(path) for path in paths]
+
+
+def test_what_one_plan_saw_is_not_what_the_next_plan_sees(tmp_path):
+    """A folder that was missing a moment ago, and a file in it, appear
+    between two plans. The second plan has to find them."""
+    target = tmp_path / "Season 1" / "Episode.mkv"
+    first = planner.fresh_occupancy()
+    assert first(target) is False
+
+    target.parent.mkdir()
+    target.write_bytes(b"x")
+
+    assert planner.fresh_occupancy()(target) is True
+
+
+@pytest.mark.parametrize("action", ["move", "copy", "rename", "hardlink", "symlink", "test"])
+def test_the_conflicts_found_are_the_same_with_and_without_it(tmp_path, action):
+    """Duplicates, an occupied destination, a file already where it belongs,
+    a consented replacement and a folder in the way — judged identically."""
+    incoming, library = tmp_path / "incoming", tmp_path / "library"
+    incoming.mkdir()
+    library.mkdir()
+    for name in ("a.mkv", "b.mkv", "c.mkv", "d.mkv", "e.mkv", "same.mkv"):
+        (incoming / name).write_bytes(b"x")
+    (library / "taken.mkv").write_bytes(b"old")
+    (library / "replace.mkv").write_bytes(b"old")
+    (library / "a-folder.mkv").mkdir()
+    operations = [
+        {"original": str(incoming / "a.mkv"), "new_path": str(library / "twice.mkv")},
+        {"original": str(incoming / "b.mkv"), "new_path": str(library / "twice.mkv")},
+        {"original": str(incoming / "c.mkv"), "new_path": str(library / "taken.mkv")},
+        {"original": str(incoming / "d.mkv"), "new_path": str(library / "replace.mkv"),
+         "replace_existing": True},
+        {"original": str(incoming / "e.mkv"), "new_path": str(library / "a-folder.mkv"),
+         "replace_existing": True},
+        {"original": str(incoming / "same.mkv"), "new_path": str(incoming / "same.mkv")},
+        {"original": str(incoming / "a.mkv"), "new_path": str(library / "New" / "free.mkv")},
+    ]
+
+    plain = planner.find_conflicts(operations, action)
+    shared = planner.find_conflicts(operations, action, planner.fresh_occupancy())
+
+    assert shared == plain
+    assert {conflict["type"] for conflict in plain} >= {"duplicate_destination"}
+
+
+def test_a_plan_of_many_rows_asks_the_disk_a_handful_of_questions(client, tmp_path, monkeypatch):
+    incoming, library = tmp_path / "incoming", tmp_path / "library"
+    incoming.mkdir()
+    library.mkdir()
+    rows = []
+    for number in range(1, 61):
+        path = incoming / f"Show.S01E{number:02d}.mkv"
+        path.write_bytes(b"x")
+        rows.append({"original": str(path), "file": {"path": str(path), "size": 1},
+                     "metadata": {"show": "Show", "season": 1, "episode": number,
+                                  "title": f"Episode {number}", "datasource": "tmdb"}})
+    asked = lookups(monkeypatch)
+    resolved = []
+    real_resolve = Path.resolve
+    monkeypatch.setattr(Path, "resolve",
+                        lambda self, *args, **kwargs: resolved.append(str(self))
+                        or real_resolve(self, *args, **kwargs))
+
+    body = plan(client, rows, template="{n}/Season {s}/{n} - {s00e00} - {t}",
+                output_dir=str(library))
+
+    assert len(body["rows"]) == 60 and body["conflicts"] == []
+    assert len(asked) == 1                                   # the season folder, once
+    assert not any("Show.S01E" in path for path in resolved)  # no source was resolved
+
+
+def test_a_destination_that_became_occupied_is_found_by_the_next_plan(client, tmp_path):
+    incoming, library = tmp_path / "incoming", tmp_path / "library"
+    incoming.mkdir()
+    library.mkdir()
+    source = incoming / "Inception.2010.mkv"
+    source.write_bytes(b"x")
+    rows = [{"original": str(source), "file": {"path": str(source)}, "metadata": MOVIE}]
+
+    assert plan(client, rows, output_dir=str(library))["conflicts"] == []
+    (library / "Inception (2010).mkv").write_bytes(b"someone else's file")
+
+    after = plan(client, rows, output_dir=str(library))
+    assert [conflict["type"] for conflict in after["conflicts"]] == ["file_exists"]
+    # And the rename itself still refuses, whatever any plan said.
+    refused = execute_rename(source, library / "Inception (2010).mkv", RenameAction.MOVE)
+    assert refused.success is False and source.exists()

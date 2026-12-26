@@ -301,3 +301,116 @@ def test_the_show_source_flag_is_accepted_and_validated(library, tmp_path):
                        "--show-id", "1", "--show-name", "Show",
                        "--show-source", "tvmaze", cwd=tmp_path)
     json.loads(accepted.stdout)               # still one document
+
+
+# ── CS-002: the rename command and the shared gate ───────────────────────
+
+def cli_rename(monkeypatch, tmp_path, results, min_confidence=None):
+    """cmd_rename over a stubbed match, with a recorder for the worker.
+    Returns the source paths that reached it."""
+    import argparse
+    from app import cli
+    from app.core.history import RenameHistory
+
+    store = tmp_path / "history.json"
+    store.write_text("[]", encoding="utf-8")
+    monkeypatch.setenv("CINESORT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(cli.backend, "history", RenameHistory(store))
+    reached = []
+
+    def record(operations, *args, **kwargs):
+        reached.extend(Path(op["original"]).name for op in operations)
+        return [{"original": op["original"], "success": True} for op in operations], []
+
+    monkeypatch.setattr(cli.backend, "_rename_sync", record)
+    monkeypatch.setattr(cli, "_match", lambda args: (
+        {"results": results, "conflicts": [], "source_errors": {}}, EXIT_OK))
+    code = cli.cmd_rename(argparse.Namespace(
+        json=True, yes=True, action="test", min_confidence=min_confidence,
+        skip_conflicts=False, write_sidecars=False, datasource="tmdb", template=None))
+    return reached, code
+
+
+def cli_result(tmp_path, name, score, decision_name, codes):
+    return {"original": str(tmp_path / name), "filename": name, "matched": True,
+            "new_path": str(tmp_path / "out" / name), "score": score,
+            "decision": decision_name, "reason_codes": codes, "metadata": {}}
+
+
+def three_results(tmp_path):
+    return [cli_result(tmp_path, "sure.mkv", 0.9, "confirmed", []),
+            cli_result(tmp_path, "weak.mkv", 0.5, "review", ["below_floor"]),
+            cli_result(tmp_path, "conflict.mkv", 1.0, "review", ["needs_review"])]
+
+
+def test_rename_takes_only_confirmed_matches_by_default(monkeypatch, tmp_path, capsys):
+    reached, code = cli_rename(monkeypatch, tmp_path, three_results(tmp_path))
+
+    assert reached == ["sure.mkv"]
+    assert code == EXIT_PARTIAL
+    assert json.loads(capsys.readouterr().out)["held"] == 2
+
+
+def test_a_lower_floor_admits_the_weak_match_but_never_the_conflict(monkeypatch, tmp_path, capsys):
+    reached, _ = cli_rename(monkeypatch, tmp_path, three_results(tmp_path), min_confidence=0.0)
+
+    assert reached == ["sure.mkv", "weak.mkv"]
+    assert json.loads(capsys.readouterr().out)["held"] == 1
+
+
+# ── CS-006: an ambiguous film says which provider each id belongs to ──────
+
+def test_a_film_prompt_prints_the_provider_beside_every_id(capsys):
+    from app import cli
+
+    cli._print_candidates({"group_name": "North", "media": "movie", "candidates": [
+        {"id": 3001, "name": "North", "year": 2021, "datasource": "tmdb"},
+        {"id": "tt0000999", "name": "North", "year": 2021, "datasource": "omdb"},
+    ]}, as_json=False)
+    printed = capsys.readouterr().out + capsys.readouterr().err
+
+    assert "3001  North  (2021)  --movie-source tmdb" in printed
+    assert "tt0000999  North  (2021)  --movie-source omdb" in printed
+
+
+# ── A held suggestion is shown as held, with its reason ──────────────────
+
+def test_match_marks_a_held_suggestion_differently_from_a_match_it_would_act_on(tmp_path):
+    from app import cli
+
+    sure, weak, conflict = three_results(tmp_path)
+    weak["new_name"], sure["new_name"] = "weak-new.mkv", "sure-new.mkv"
+    weak["decision_reason"] = "Confidence 0.50 is below the review threshold 0.60."
+    missing = {"original": "/x/gone.mkv", "filename": "gone.mkv", "matched": False,
+               "decision": "unmatched", "reason_codes": ["episode_missing"],
+               "decision_reason": "S01E09 is not in 'Show': season 1 ends at episode 4."}
+
+    assert cli._match_line(sure).startswith("  ✓ sure.mkv")
+    held = cli._match_line(weak)
+    assert held.startswith("  ? weak.mkv") and "→ weak-new.mkv" in held
+    assert "held: Confidence 0.50 is below the review threshold 0.60." in held
+    assert cli._match_line(missing).splitlines() == [
+        "  ✗ gone.mkv", "      S01E09 is not in 'Show': season 1 ends at episode 4."]
+
+
+def test_a_result_from_before_decisions_existed_still_prints(tmp_path):
+    from app import cli
+
+    old = {"filename": "a.mkv", "matched": True, "new_name": "A.mkv", "score": 0.9}
+
+    assert cli._match_line(old).startswith("  ✓ a.mkv")
+
+
+def test_rename_says_which_files_it_left_and_why(monkeypatch, tmp_path, capsys):
+    results = three_results(tmp_path)
+    results[1]["decision_reason"] = "Confidence 0.50 is below the review threshold 0.60."
+    results[2]["decision_reason"] = "The file could not be placed for certain."
+
+    reached, _ = cli_rename(monkeypatch, tmp_path, results)
+    payload = json.loads(capsys.readouterr().out)
+
+    assert reached == ["sure.mkv"]
+    assert [(Path(left["original"]).name, left["reason"]) for left in payload["held_files"]] == [
+        ("weak.mkv", "Confidence 0.50 is below the review threshold 0.60."),
+        ("conflict.mkv", "The file could not be placed for certain.")]
+    assert payload["held"] == 2

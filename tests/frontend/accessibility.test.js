@@ -139,6 +139,7 @@ function app() {
             openModal, closeModal, openDialog, closeDialog, dialogIsOpen,
             announce, status, statusDone, statusHide, confirmDialog,
             moveRowFocus, keyboardRemap, remapRows, focusRow,
+            leftRowHtml, rightRowHtml, drawRows,
             dialogs() { return openDialogs; },
             focusedRow() { return focusedIdx; },
             remapSource() { return remapSource; },
@@ -404,4 +405,143 @@ test('an unchecked row stays readable rather than reading as disabled', () => {
         assert.ok(dim >= MINIMUM_CONTRAST, `row-dim is ${dim.toFixed(2)}:1`);
         assert.ok(dim < normal, 'a dimmed row is still visibly dimmer than a selected one');
     }
+});
+
+/* ─── Rows that are redrawn one at a time — CS-025 ───────────────────────
+ * A row replaced on its own is a new element. What a screen reader was told
+ * about it, and where the keyboard was, have to survive that. */
+
+function rowsFor(a) {
+    const files = ['one', 'two', 'three'].map(name => ({ path: `/m/${name}.mkv`, filename: `${name}.mkv` }));
+    const matches = files.map(file => ({ original: file.path, matched: true, score: 1,
+        decision: 'confirmed', reason_codes: [], metadata: { title: 'T' },
+        new_path: `/m/out/${file.filename}`, new_name: file.filename, preview: file.filename }));
+    a.setRows(files, matches, [0, 2]);
+    return { files, matches };
+}
+
+test('a redrawn row says the same things about itself as a row drawn with the rest', () => {
+    const a = app();
+    rowsFor(a);
+
+    const selected = a.leftRowHtml(0), unselected = a.leftRowHtml(1);
+
+    assert.match(selected, /role="option"/);
+    assert.match(selected, /tabindex="-1"/);
+    assert.match(selected, /aria-selected="true"/);
+    assert.match(selected, /aria-label="one\.mkv"/);
+    assert.match(selected, /aria-label="Select one\.mkv"/);       // its checkbox
+    assert.match(unselected, /aria-selected="false"/);
+    assert.match(a.rightRowHtml(0), /aria-label="High confidence"/);
+});
+
+test('the keyboard stays on a row that is replaced under it, and is not moved otherwise', () => {
+    const a = app();
+    const names = ['one', 'two', 'three', 'four', 'five', 'six'];
+    a.setRows(names.map(name => ({ path: `/m/${name}.mkv`, filename: `${name}.mkv` })),
+              names.map(() => null), []);
+    const focused = [];
+    const row = (index, hasFocus) => ({
+        index, classList: { contains: name => name === 'row-item' },
+        contains: () => hasFocus, set outerHTML(html) { this.html = html; },
+        focus() { focused.push(this.index); } });
+    const list = { children: names.map((_, index) => row(index, index === 1)) };
+    // What the pane remembers having drawn: every row of a six-row list.
+    const pane = { rows: names.map(() => 'as drawn'), key: 'all:6', indexes: names.map((_, index) => index) };
+    const changed = new Set([1, 4]);
+
+    a.drawRows(list, pane, index => (changed.has(index) ? `new ${index}` : 'as drawn'),
+               () => {}, () => {});
+
+    assert.deepEqual(list.children.map(child => child.html),
+                     [undefined, 'new 1', undefined, undefined, 'new 4', undefined]);
+    assert.deepEqual(focused, [1]);                          // the one that had it, and only that one
+});
+
+/* ─── A large review mounts only the rows in view — CS-026 ───────────────
+ * With a window of rows on the page, the number of row elements says
+ * nothing about the list. Each row says where it stands and how many there
+ * are, and the keyboard can still walk the whole list. */
+
+function largeList(a, count = 600) {
+    const files = Array.from({ length: count }, (_, n) => ({ path: `/m/f${n}.mkv`, filename: `f${n}.mkv` }));
+    a.setRows(files, files.map(() => null), []);
+    return files;
+}
+
+const mountedIn = (a, id) => [...a.el(id).innerHTML.matchAll(/class="row-item[^"]*" data-idx="(\d+)"/g)]
+    .map(found => Number(found[1]));
+
+test('a mounted row tells a screen reader its position and the size of the whole list', () => {
+    const a = app();
+    largeList(a, 600);
+
+    const first = a.leftRowHtml(0), far = a.leftRowHtml(41);
+
+    assert.match(first, /aria-posinset="1" aria-setsize="600"/);
+    assert.match(far, /aria-posinset="42" aria-setsize="600"/);
+    assert.ok(mountedIn(a, 'left-list').length < 100);               // though far fewer are on the page
+});
+
+test('a small list says the same, with every row mounted', () => {
+    const a = app();
+    largeList(a, 5);
+
+    assert.match(a.leftRowHtml(4), /aria-posinset="5" aria-setsize="5"/);
+    assert.equal(mountedIn(a, 'left-list').length, 5);
+});
+
+test('the list keeps its role, name and multi-select state around a window of rows', () => {
+    const html = fs.readFileSync(path.join(STATIC_DIR, 'index.html'), 'utf8');
+    const a = app();
+    largeList(a, 600);
+
+    assert.match(html, /id="left-list" role="listbox" aria-multiselectable="true" aria-label="Original files"/);
+    assert.match(a.el('left-list').innerHTML, /class="row-spacer"[^>]*aria-hidden="true"/);
+});
+
+test('arrow keys reach a row far outside the window, which is then on the page and focused', () => {
+    const a = app();
+    largeList(a, 600);
+    assert.ok(!mountedIn(a, 'left-list').includes(150));
+
+    for (let step = 0; step <= 150; step++) a.moveRowFocus(1);
+
+    assert.equal(a.focusedRow(), 150);
+    assert.ok(mountedIn(a, 'left-list').includes(150));
+    assert.ok(mountedIn(a, 'right-list').includes(150) || a.el('right-list').innerHTML.includes('empty-right'));
+    assert.ok(!mountedIn(a, 'left-list').includes(0));
+    assert.ok(a.el('left-list').scrollTop > 0);
+});
+
+test('walking back up returns to the first row', () => {
+    const a = app();
+    largeList(a, 600);
+    for (let step = 0; step <= 150; step++) a.moveRowFocus(1);
+
+    for (let step = 0; step < 200; step++) a.moveRowFocus(-1);
+
+    assert.equal(a.focusedRow(), 0);
+    assert.equal(a.el('left-list').scrollTop, 0);
+    assert.equal(mountedIn(a, 'left-list')[0], 0);
+});
+
+test('keyboard remap works between a row on the page and one that was scrolled away', async () => {
+    const a = app();
+    const files = largeList(a, 600);
+    a.setRows(files, files.map((file, n) => ({ original: file.path, matched: true, score: 1,
+        decision: 'confirmed', reason_codes: [], metadata: { title: `T${n}` },
+        new_path: `/m/out/${n}.mkv`, new_name: `${n}.mkv`, preview: `${n}.mkv` })), []);
+    a.route(req => ({ body: { rows: req.body.rows.map(row => ({ original: row.original,
+        new_path: `/m/planned-${row.metadata.title}.mkv`, new_name: `planned-${row.metadata.title}.mkv`,
+        preview: `planned-${row.metadata.title}.mkv` })), conflicts: [], template: '{n}' } }));
+
+    a.moveRowFocus(1);                    // row 0
+    a.keyboardRemap();                    // mark it
+    for (let step = 0; step < 300; step++) a.moveRowFocus(1);    // row 300, far below
+    a.keyboardRemap();                    // swap with the marked row
+    await flush();
+
+    assert.equal(a.matches()[0].metadata.title, 'T300');
+    assert.equal(a.matches()[300].metadata.title, 'T0');
 });

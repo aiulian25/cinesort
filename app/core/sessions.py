@@ -31,6 +31,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from app.core import corrections
 from app.core.config import config_file, write_private
 
 SESSION_VERSION = 1
@@ -52,6 +53,11 @@ FILE_FIELDS = frozenset({
     "video_format", "codec", "audio", "edition", "part",
     "artist", "album", "track", "title", "tags", "filename_evidence",
     "tag_conflicts",
+    # Detection evidence kept beside the search name; a review saved before
+    # these existed simply has none of them.
+    "episode_title", "year_source", "title_candidates",
+    "provider_ids", "provider_id_source", "provider_id_conflict",
+    "provider_id_conflict_source",
     # What the file WAS when the review was saved (renamer.describe_path).
     # Without it a resumed row cannot tell a file that changed from one that
     # did not, which is half of what resuming has to answer.
@@ -62,6 +68,11 @@ MATCH_FIELDS = frozenset({
     "new_path", "new_name", "preview", "naming", "reason", "manual", "stale",
     "plan_error", "execution_error", "fixed_path", "needs_review",
     "replace_existing", "conflict", "selected_show_id", "selected_show_source",
+    # Whether a row may be renamed without a person, why not, and whether a
+    # person has since approved it — a resumed review must not forget any of
+    # the three, or a held suggestion comes back looking ready.
+    "decision", "reason_codes", "approved", "runner_up", "title_evidence", "show_evidence",
+    "corrected", "decision_reason",
 })
 SETTING_FIELDS = frozenset({"template", "action", "destination", "subfolders",
                             "include_extras", "write_sidecars", "datasource"})
@@ -117,6 +128,11 @@ def _clean_payload(raw: dict) -> dict:
         entry = _pick(row, FILE_FIELDS)
         if not entry.get("path"):
             raise SessionError("Every file in a session needs a path.")
+        # A person's episode choice for this file. Kept in its bounded shape,
+        # or not at all: it is replayed into a match when the review resumes.
+        correction = corrections.clean(row.get("correction")) if isinstance(row, dict) else None
+        if correction:
+            entry["correction"] = correction
         cleaned_files.append(entry)
 
     matches = raw.get("matches")

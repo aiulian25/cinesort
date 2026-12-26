@@ -79,6 +79,39 @@ def occupied_on_disk(path: Path) -> bool:
     return describe_path(Path(path)) is not None
 
 
+def fresh_occupancy() -> Callable[[Path], bool]:
+    """An `occupied` check for ONE plan, and never for the next.
+
+    A batch usually lands in folders that do not exist yet, and asking the
+    disk about each of 100 episodes in a season folder that is not there is
+    100 questions with one answer. So a folder found missing is remembered
+    for the rest of this plan and nothing inside it is looked up. A folder
+    that IS there gets every file checked, as before — which is where a
+    conflict can actually be.
+
+    Each plan must make its own: what is on disk when the user edits the
+    template again, or presses Rename, is a new question.
+    """
+    absent: set = set()
+    present: set = set()
+
+    def folder_is_there(folder: Path) -> bool:
+        key = str(folder)
+        if key in present:
+            return True
+        if key not in absent:
+            # lstat: a folder that is a link (even a dangling one) is "there",
+            # and its files are then looked up one by one.
+            (present if occupied_on_disk(folder) else absent).add(key)
+        return key in present
+
+    def occupied(path: Path) -> bool:
+        path = Path(path)
+        return folder_is_there(path.parent) and occupied_on_disk(path)
+
+    return occupied
+
+
 def find_conflicts(operations: Iterable[dict], action,
                    occupied: Callable[[Path], bool] = occupied_on_disk) -> list:
     """Every reason this plan cannot run as it stands, judged on effective paths.

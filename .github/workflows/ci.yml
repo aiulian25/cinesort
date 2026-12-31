@@ -30,16 +30,19 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
 
       # The production dependencies come from the lock, exactly as the image
-      # installs them; pytest stays out of that environment for the same
-      # reason it stays out of .venv locally (it would ship in the packages).
+      # installs them, into .venv: the runtime tests resolve the repository's
+      # own .venv, as a packaged build does. pytest stays out of it for the
+      # same reason it does locally (it would ship in the packages).
       - name: Install production dependencies from the lock
-        run: pip install --require-hashes -r requirements.lock
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --require-hashes -r requirements.lock
 
       - name: Install the dev-only test runner
         run: pip install --target .devtools "pytest>=8.0"
 
       - name: Python regressions
-        run: PYTHONPATH=.devtools python -m pytest tests/ -q
+        run: npm run test:python
 
       - name: Node regressions
         run: node --test tests/electron/*.test.js tests/frontend/*.test.js

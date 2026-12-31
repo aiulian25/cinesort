@@ -88,43 +88,57 @@ runuser_service() {
 
 # ── state ────────────────────────────────────────────────────────────────
 
-prepare_state() {
-    mkdir -p "$CONFIG_DIR" || die "could not create $CONFIG_DIR. Check that the volume behind $DATA_DIR is mounted and writable."
-
-    # Only the directories and files CineSort owns. NOT `chown -R $DATA_DIR`:
-    # that rewrote the ownership of everything an operator put in the volume,
-    # on every single start, and on a large or root-squashed mount it either
-    # took minutes or failed silently. A chown that does not work is reported
-    # through the writability check below, not here — a root-squashed volume
-    # that is already writable by the target account is a working setup.
-    chown "$PUID:$PGID" "$DATA_DIR" "$CONFIG_DIR" 2>/dev/null || true
-
-    # 0700 explicitly: keys.env lives here and the app writes it 0600, which
-    # does not help if anything else in the container can list and write the
-    # directory holding it — that is where a planted symlink would go. This
-    # directory only, never the volume: a shared /data may use group access
-    # deliberately.
-    chmod "$CONFIG_MODE" "$CONFIG_DIR" 2>/dev/null || true
-
-    if [ ! -e "$HISTORY_FILE" ]; then
-        echo "[]" > "$HISTORY_FILE" || die "could not create $HISTORY_FILE."
+# Limit migration to CineSort stores. Never follow a link into user media.
+prepare_directory() {
+    local dir="$1"
+    [ ! -L "$dir" ] || die "Replace the linked state directory $dir with a real directory."
+    mkdir -p "$dir" || die "could not create $dir. Check the mount and permissions."
+    if [ "$(id -u)" -eq 0 ]; then
+        chown -h "$PUID:$PGID" "$dir" 2>/dev/null || true
     fi
-    # Every start, not only the first: an operator who changes PUID after the
-    # first run would otherwise leave the log owned by the previous account
-    # and discover it at the first rename. This is CineSort's own file, so
-    # re-owning it is not the recursive sweep over somebody's volume that the
-    # chown above deliberately avoids.
-    chown "$PUID:$PGID" "$HISTORY_FILE" 2>/dev/null || true
+    if [ "$dir" != "$DATA_DIR" ]; then
+        runuser_service chmod "$CONFIG_MODE" "$dir" 2>/dev/null || true
+    fi
+    runuser_service sh -c 'test -r "$1" && test -w "$1" && test -x "$1"' sh "$dir" ||
+        die "$dir is not writable by $PUID:$PGID or cannot be listed. CineSort could not create or update state. Restore the previous account or fix this directory on the host."
+    if [ "$dir" != "$DATA_DIR" ]; then
+        [ "$(stat -c %u:%a "$dir")" = "$PUID:$CONFIG_MODE" ] ||
+            die "$dir needs owner $PUID and mode $CONFIG_MODE. Restore the previous account or fix this directory on the host."
+    fi
 }
 
-verify_state_writable() {
-    local target
-    for target in "$DATA_DIR" "$CONFIG_DIR"; do
-        runuser_service test -w "$target" \
-            || die "$target is not writable by $PUID:$PGID. CineSort would start and then fail to save its history. Fix the ownership of the volume on the host (chown -R $PUID:$PGID <host path>), or set PUID/PGID to the account that already owns it."
+prepare_file() {
+    local file="$1"
+    [ -e "$file" ] || [ -L "$file" ] || return 0
+    [ ! -L "$file" ] && [ -f "$file" ] && [ "$(stat -c %h "$file")" = 1 ] ||
+        die "Expected a regular, unlinked state file at $file. Restore it from backup."
+    if [ "$(id -u)" -eq 0 ]; then
+        chown -h "$PUID:$PGID" "$file" 2>/dev/null || true
+    fi
+    runuser_service sh -c 'test -r "$1" && test -w "$1"' sh "$file" ||
+        die "$file is not readable and writable by $PUID:$PGID. Restore the previous account or fix this file on the host."
+}
+
+prepare_state() {
+    local file
+    prepare_directory "$DATA_DIR"
+    prepare_directory "$CONFIG_DIR"
+    for file in "$DATA_DIR"/{history.json,history.json.writing,journal.jsonl,history.lock,library.lock} \
+                "$CONFIG_DIR"/{keys.env,keys.env.lock,watches.json,watches.json.tmp} \
+                "$CONFIG_DIR"/{profiles,prefs,password,matches,aliases,episode_orders}.json{,.lock}; do
+        prepare_file "$file"
     done
-    [ ! -e "$HISTORY_FILE" ] || runuser_service test -w "$HISTORY_FILE" \
-        || die "$HISTORY_FILE exists but is not writable by $PUID:$PGID. Undo history would be lost on every rename."
+    if [ -e "$CONFIG_DIR/sessions" ] || [ -L "$CONFIG_DIR/sessions" ]; then
+        prepare_directory "$CONFIG_DIR/sessions"
+        for file in "$CONFIG_DIR"/sessions/*.json; do
+            [[ ${file##*/} =~ ^[0-9a-f]{16}\.json$ ]] || continue
+            prepare_file "$file"
+        done
+    fi
+    if [ ! -e "$HISTORY_FILE" ]; then
+        runuser_service sh -c 'set -C; echo "[]" > "$1"' sh "$HISTORY_FILE" ||
+            die "could not create $HISTORY_FILE."
+    fi
 }
 
 # ── access ───────────────────────────────────────────────────────────────
@@ -193,7 +207,6 @@ else
 fi
 
 prepare_state
-verify_state_writable
 describe_access
 
 echo "Data directory: $DATA_DIR"

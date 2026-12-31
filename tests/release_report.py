@@ -10,7 +10,7 @@ Two sets, both offline and synthetic:
             run, and not adjusted to what the app answers.
 
 Every file is run the way an unattended watch rule or a Match click would
-run it, and its answer is put in exactly one of six boxes. The one that
+run it, and its answer is put in exactly one of seven boxes. The one that
 matters most is `automatic_error`: a file that would have been renamed
 without anyone looking, as the wrong thing or when it should have been
 held. The rate is reported over automatic decisions, not over all files —
@@ -23,6 +23,12 @@ import re
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
+
+from tests._isolation import bootstrap, check_offline
+
+if __name__ == "__main__":
+    bootstrap()
 
 from tests import test_matching_corpus as corpus
 
@@ -35,15 +41,17 @@ WRONG_DESTINATION = "wrong_destination"     # the right record, under a name it 
 HELD_CORRECTLY = "held_correctly"           # had to be held, and was
 NEEDLESS_HOLD = "needless_hold"             # the right record, left for a person who was not needed
 MISSED = "missed"                           # should have been renamed; not matched, or matched wrongly
-OUTCOMES = (AUTOMATIC_CORRECT, AUTOMATIC_ERROR, WRONG_DESTINATION,
+HELD_ERROR = "held_error"
+OUTCOMES = (HELD_ERROR, AUTOMATIC_CORRECT, AUTOMATIC_ERROR, WRONG_DESTINATION,
             HELD_CORRECTLY, NEEDLESS_HOLD, MISSED)
 # What a release must not contain.
-FAILURES = frozenset({AUTOMATIC_ERROR, WRONG_DESTINATION, NEEDLESS_HOLD, MISSED})
+FAILURES = frozenset({HELD_ERROR, AUTOMATIC_ERROR, WRONG_DESTINATION, NEEDLESS_HOLD, MISSED})
 
 MUSIC, SERIES, MOVIE = "music", "series", "movie"
 AUDIO_SUFFIXES = (".mp3", ".flac", ".m4a", ".ogg", ".opus", ".wav")
 EPISODE_NAME = re.compile(r"S\d{1,2}E\d{1,3}|\d{4}\.\d{2}\.\d{2}", re.IGNORECASE)
-IDENTITY_FIELDS = ("id", "episodes")
+LABELS = json.loads((FIXTURES / "labels-v2.json").read_text())
+REPORT_VERSION = 2
 
 
 def media_of(case: dict, path: str) -> str:
@@ -57,15 +65,16 @@ def media_of(case: dict, path: str) -> str:
 
 def judge(expected: dict, observed: dict) -> str:
     """Which box one file's answer goes in."""
-    right_record = all(observed.get(field) == expected[field]
-                       for field in IDENTITY_FIELDS if field in expected)
+    right_record = all(observed.get(key) == value for key, value in expected.items()
+                       if key not in {"automatic", "name", "destination"})
+    right_path = all(observed.get(key) == expected[key] for key in ("name", "destination")
+                     if key in expected)
     if observed["automatic"]:
-        if not expected["automatic"] or not right_record:
+        if not expected["automatic"] or not observed["matched"] or not right_record:
             return AUTOMATIC_ERROR
-        right_name = "name" not in expected or observed.get("name") == expected["name"]
-        return AUTOMATIC_CORRECT if right_name else WRONG_DESTINATION
+        return AUTOMATIC_CORRECT if right_path else WRONG_DESTINATION
     if not expected["automatic"]:
-        return HELD_CORRECTLY
+        return HELD_CORRECTLY if right_record and right_path else HELD_ERROR
     return NEEDLESS_HOLD if observed["matched"] and right_record else MISSED
 
 
@@ -73,20 +82,33 @@ def evaluate(fixture: Path) -> list:
     """One record per file of every case in `fixture`."""
     loaded = json.loads(fixture.read_text(encoding="utf-8"))
     # The runner looks catalogues up by name; a held-out set brings its own.
-    corpus.CATALOGUES.update(loaded["catalogues"])
+    with patch.dict(corpus.CATALOGUES, loaded["catalogues"]):
+        return _evaluate_cases(loaded)
+
+
+def _evaluate_cases(loaded):
     records = []
     for case in loaded["cases"]:
         with tempfile.TemporaryDirectory(prefix="cinesort-report-") as scratch:
-            observed = corpus.observe(case, Path(scratch))
+            # This album already has its final layout. Give the watch a distinct
+            # target so v2 exercises a real submission without editing the holdout.
+            run_case = dict(case, separate_destination=True) if case["id"] == "album-folder" else case
+            observed = corpus.observe(run_case, Path(scratch))
         for path, row in case["rows"].items():
             answer = observed[path]
+            expected = dict(row["expected"])
+            if expected["automatic"]:
+                label = LABELS[case["id"]][path]
+                if set(label) & set(expected):
+                    raise ValueError("supplemental labels must not replace historical expectations")
+                expected.update(label)
+                expected.setdefault("name", Path(label["destination"]).name)
+                expected["submitted"] = case["run"] == corpus.WATCH
             records.append({
                 "case": case["id"], "path": path, "media": media_of(case, path),
-                "outcome": judge(row["expected"], answer),
+                "outcome": judge(expected, answer),
                 "prompt": answer["prompt"], "automatic": answer["automatic"],
-                "expected": row["expected"],
-                "observed": {field: answer.get(field) for field in
-                             ("automatic", "matched", "id", "episodes", "name", "reason_codes")},
+                "expected": expected, "observed": answer,
             })
     return records
 
@@ -100,6 +122,7 @@ def summarise(records: list) -> dict:
         errors = sum(record["outcome"] == AUTOMATIC_ERROR for record in chosen)
         summary[media] = {
             "files": len(chosen),
+            "submitted": sum(record["observed"]["submitted"] for record in chosen),
             **{outcome: sum(record["outcome"] == outcome for record in chosen)
                for outcome in OUTCOMES},
             "prompts": sum(record["prompt"] for record in chosen),
@@ -115,15 +138,15 @@ def failures(records: list) -> list:
 
 
 def report() -> dict:
-    return {name: {"summary": summarise(records), "failures": failures(records)}
+    return {name: {"version": REPORT_VERSION, "summary": summarise(records), "failures": failures(records)}
             for name, records in ((name, evaluate(path)) for name, path in SETS.items())}
 
 
 def _print(result: dict) -> None:
     columns = ("files", AUTOMATIC_CORRECT, AUTOMATIC_ERROR, WRONG_DESTINATION,
-               HELD_CORRECTLY, NEEDLESS_HOLD, MISSED, "prompts")
+               HELD_CORRECTLY, HELD_ERROR, NEEDLESS_HOLD, MISSED, "prompts", "submitted")
     for name, part in result.items():
-        print(f"\n{name}")
+        print(f"\n{name} (v{REPORT_VERSION})")
         print("  " + "media".ljust(8) + "".join(column.rjust(19) for column in columns)
               + "automatic error rate".rjust(24))
         for media, counts in part["summary"].items():
@@ -151,4 +174,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    result = main()
+    check_offline()
+    sys.exit(result)

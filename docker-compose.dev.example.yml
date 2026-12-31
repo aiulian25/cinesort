@@ -3,7 +3,7 @@
 # docker-compose.dev.yml is gitignored — your keys stay local.
 #
 # Usage:
-#   cp docker-compose.dev.example.yml docker-compose.dev.yml
+#   cp -n docker-compose.dev.example.yml docker-compose.dev.yml
 #   # Edit docker-compose.dev.yml with your keys
 #   docker compose -f docker-compose.dev.yml up
 

@@ -13,16 +13,18 @@
     "build": "PATH=\"$(ruby -e 'print Gem.user_dir' 2>/dev/null)/bin:$PATH\"; command -v fpm >/dev/null && export USE_SYSTEM_FPM=true; export XZ_OPT=\"-9e -T1\" XZ_DEFAULTS=\"-9e -T1\"; electron-builder --linux",
     "docker:build": "docker build --build-arg PYTHON_VERSION=3.11 --build-arg APP_VERSION=$npm_package_version -t cinesort:latest -t cinesort:$npm_package_version .",
     "docker:setup": "[ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] || docker run --rm --privileged tonistiigi/binfmt --install arm64; docker buildx inspect cinesort-builder >/dev/null 2>&1 || docker buildx create --name cinesort-builder --driver docker-container --bootstrap",
-    "docker:release": "npm run docker:setup && docker buildx build --builder cinesort-builder --platform linux/amd64,linux/arm64 --build-arg PYTHON_VERSION=3.11 --build-arg APP_VERSION=$npm_package_version -t aiulian25/cinesort:$npm_package_version -t aiulian25/cinesort:latest --push .",
+    "docker:release": "npm run docker:setup && npm run verify:images && docker buildx build --builder cinesort-builder --platform linux/amd64,linux/arm64 --build-arg PYTHON_VERSION=3.11 --build-arg APP_VERSION=$npm_package_version -t aiulian25/cinesort:$npm_package_version -t aiulian25/cinesort:latest --push .",
     "test": "npm run test:python && npm run test:node",
     "test:python": "PYTHONPATH=.devtools .venv/bin/python3 -m pytest tests/ -q",
     "test:node": "node --test tests/electron/*.test.js tests/frontend/*.test.js",
     "verify": "npm test",
+    "verify:desktop": "python3 tools/verify_desktop.py --smoke",
+    "verify:images": "tools/smoke_image.sh --build amd64 3.11 && tools/smoke_image.sh --build arm64 3.11",
     "predocker:release": "npm run verify",
     "release:sign": "node tools/sign_release.js \"$CINESORT_SIGNING_KEY\" dist/CineSort-$npm_package_version.AppImage dist/CineSort-$npm_package_version-arm64.AppImage dist/cinesort_${npm_package_version}_amd64.deb dist/cinesort_${npm_package_version}_arm64.deb dist/cinesort-$npm_package_version.x86_64.rpm dist/cinesort-$npm_package_version.aarch64.rpm",
     "pregh:upload": "npm run verify",
-    "gh:upload": "gh release upload v$npm_package_version dist/CineSort-$npm_package_version.AppImage dist/CineSort-$npm_package_version-arm64.AppImage dist/cinesort_${npm_package_version}_amd64.deb dist/cinesort_${npm_package_version}_arm64.deb dist/cinesort-$npm_package_version.x86_64.rpm dist/cinesort-$npm_package_version.aarch64.rpm $(ls dist/*$npm_package_version*.sig 2>/dev/null) --clobber",
-    "release": "npm run verify && npm run build && npm run release:sign && npm run docker:release && npm run gh:upload"
+    "gh:upload": "npm run verify:desktop && gh release upload v$npm_package_version dist/CineSort-$npm_package_version.AppImage dist/CineSort-$npm_package_version-arm64.AppImage dist/cinesort_${npm_package_version}_amd64.deb dist/cinesort_${npm_package_version}_arm64.deb dist/cinesort-$npm_package_version.x86_64.rpm dist/cinesort-$npm_package_version.aarch64.rpm $(ls dist/*$npm_package_version*.sig 2>/dev/null) --clobber",
+    "release": "npm run verify && npm run build && npm run verify:desktop && npm run release:sign && npm run docker:release && npm run gh:upload"
   },
   "build": {
     "appId": "com.cinesort.app",
@@ -52,17 +54,18 @@
       "depends": [
         "libgtk-3-0", "libnotify4", "libnss3",
         "libxss1", "libxtst6", "xdg-utils",
-        "libatspi2.0-0", "libuuid1", "python3", "python3-venv",
+        "libatspi2.0-0", "libuuid1", "python3 (>= 3.11)", "python3-venv",
         "libayatana-appindicator3-1"
       ],
       "afterInstall": "build/postinst.sh",
       "afterRemove": "build/postrm.sh"
     },
     "rpm": {
+      "fpm": ["--rpm-posttrans", "build/cli-posttrans.sh"],
       "depends": [
         "gtk3", "libnotify", "nss",
         "libXScrnSaver", "libXtst", "xdg-utils",
-        "at-spi2-core", "libuuid", "python3", "python3-pip",
+        "at-spi2-core", "libuuid", "python3 >= 3.11", "python3-pip",
         "libayatana-appindicator-gtk3"
       ],
       "afterInstall": "build/postinst.sh",
@@ -75,6 +78,7 @@
       "!**/*.pyc"
     ],
     "extraResources": [
+      { "from": "build/cinesort-cli", "to": "cinesort-cli" },
       { "from": ".venv", "to": "venv", "filter": ["**/*"] },
       { "from": "requirements.txt", "to": "requirements.txt" }
     ],

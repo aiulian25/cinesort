@@ -371,3 +371,40 @@ def test_a_document_cannot_declare_its_own_rows_confirmed(here, there, tmp_path)
     for match in (m for m in resolved["matches"] if m):
         assert match["decision"] == decision.REVIEW
         assert "approved" not in match
+
+
+@pytest.mark.parametrize("kind", ["manual", "split", "music"])
+@pytest.mark.parametrize("mapped", [True, False])
+def test_local_proposal_survives_plan_refresh(client, here, there, tmp_path, kind, mapped):
+    source = here / "Show" / EPISODES[0]
+    base = tmp_path / "here/library" if mapped else source.parent
+    target = tmp_path / "there/library" if mapped else there / "Show"
+    entry = {"path": str(source), "part": 2, "video_format": "1080p"}
+    match = {"matched": True, "manual": kind == "manual", "new_path": str(base / "Picked.mkv"),
+             "metadata": {"artist": "A"} if kind == "music" else {"title": "Film"},
+             "naming": {"version": 1, "base": str(base), "bindings": {"part": 2, "vf": "1080p"},
+                        "template": "{n}{partN} {vf}"}, "approved": True, "replace_existing": True}
+    doc = plan_io.build_plan([entry], [match], {"action": "move"}, here, base if mapped else None)
+    result = plan_io.resolve_plan(doc, there, target if mapped else None)
+    row, file = result["matches"][0], result["files"][0]
+    assert not result["held"] and row["new_path"] == str(target / "Picked.mkv")
+    assert row["naming"]["base"] == str(target)
+    assert not row.get("approved") and not row.get("replace_existing")
+    assert file["part"] == 2 and file["video_format"] == "1080p"
+    planned = client.post("/api/plan", json={"template": "{n}", "rows": [
+        {"original": file["path"], "path": row["imported_path"], "selected": False}]}).json()
+    assert planned["rows"][0]["new_path"] == row["new_path"]
+    assert not (target / "Picked.mkv").exists()
+    if kind == "split":
+        rerender = client.post("/api/plan", json={"template": "{n}{partN} {vf}", "rows": [
+            {"original": file["path"], "file": file, "metadata": row["metadata"]}]}).json()
+        assert rerender["rows"][0]["new_name"] == "Film - Part 2 1080p.mkv"
+
+
+@pytest.mark.parametrize("field,value", [("identity", [1]), ("settings", [1]),
+                                          ("naming", {"bindings": []}), ("metadata", ["x"])])
+def test_bad_nested_plan_input_is_controlled(client, here, field, value):
+    doc = exported(here, here.parent / "library")
+    (doc if field == "settings" else doc["rows"][0])[field] = value
+    response = client.post("/api/plan/import", json={"plan": json.dumps(doc), "source_root": str(here)})
+    assert response.status_code == 400

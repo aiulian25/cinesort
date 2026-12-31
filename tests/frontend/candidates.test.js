@@ -135,7 +135,7 @@ function app() {
     const end = source.lastIndexOf('})();');
     vm.runInContext(source.slice(0, end) + `
         window.fixture = {
-            showSelectionDialog, showComparison, wireCompare, comparisonCell,
+            adoptEffectiveSettings, showSelectionDialog, showComparison, wireCompare, comparisonCell,
             sameMatchGroup,
             episodeTitleNote, showEvidenceNote,
             providerOrdersHtml, orderFiles, orderRowIndexes, episodeOrder,
@@ -433,6 +433,8 @@ test('a candidate says how many of the files\' episode titles agree with it', ()
 
 test('the notes read naturally for every count', () => {
     const a = app();
+    assert.equal(a.episodeTitleNote({ title_agreements: 1, incomplete_seasons: [2, 3] }),
+                 '1 episode title agrees · incomplete season data (2, 3)');
     assert.equal(a.episodeTitleNote({ title_agreements: 0, title_disagreements: 0 }),
                  'no episode titles to compare');
     assert.equal(a.episodeTitleNote({ title_agreements: 2, title_disagreements: 0 }),
@@ -589,7 +591,7 @@ test('the episode picker previews a ticked episode and applies it to that file o
     const a = app();
     const files = [1, 2].map(number => ({
         path: `/tv/Show.S01E0${number}.mkv`, filename: `Show.S01E0${number}.mkv`,
-        clean_name: 'Show', media_type: 'series', season: 1, episode: number, size: 100 }));
+        clean_name: 'Show', media_type: 'series', season: 1, episode: number, size: 100, file_version: `1:${number}:100:45:67` }));
     a.setRows(files);
     a.setMatches(files.map((file, index) => ({
         original: file.path, matched: true, new_name: `Show - S01E0${index + 1}.mkv`,
@@ -632,10 +634,11 @@ test('the episode picker previews a ticked episode and applies it to that file o
     await flush();
 
     assert.deepEqual(structuredClone(files[1].correction),
-                     { datasource: 'tmdb', show_id: '1396', positions: [[2, 1]], size: 100 });
+                     { datasource: 'tmdb', show_id: '1396', positions: [[2, 1]], size: 100, version: "1:2:100:45:67" });
     assert.equal(files[0].correction, undefined);
     const applied = a.requests.filter(req => req.url === '/api/match').pop();
     assert.deepEqual(applied.body.files.map(file => file.filename), ['Show.S01E02.mkv']);
+    assert.equal(applied.body.files[0].correction.version, files[1].file_version);
 });
 
 /* ─── What a row shows about its candidates is part of its markup — CS-025
@@ -700,4 +703,173 @@ test('a refresh of the order in use keeps it in use and re-matches the show', as
     const saved = a.requests.find(req => req.url === '/api/episode-orders/provider/save');
     assert.equal(saved.body.activate, true);
     assert.equal(a.requests.filter(req => req.url === '/api/match').length, 1);
+});
+
+test('order activation retains the preview identity and bounds across namesakes', async () => {
+    const a = orderApp({ available: true, groups: [DVD] });
+    const rows = ORDER_ROWS.map(row => ({ ...row, clean_name: 'Show', media_type: 'series' }));
+    rows[0].episode_end = 2;
+    rows[2].year = 2020;
+    a.setRows(rows);
+    a.setMatches([SHOW_META, OTHER_META, null, { ...SHOW_META, datasource: 'tvmaze' }]
+        .map(metadata => ({ matched: !!metadata, metadata })));
+    await a.episodeOrder(0);
+    const preview = a.requests.find(req => req.url === '/api/episode-orders/provider').body;
+    assert.deepEqual(preview.files.map(f => f.filename), [rows[0].filename]);
+    assert.equal(preview.files[0].episode_end, 2);
+    await a.el('order-provider').querySelector('.order-use').dispatch('click');
+    await flush();
+    const match = a.requests.find(req => req.url === '/api/match').body;
+    assert.deepEqual(match.files.map(f => f.path), [rows[0].path]);
+    assert.equal(String(match.selected_show_id), preview.show_id);
+    assert.equal(match.selected_show_source, preview.datasource);
+    assert.equal(match.order_rematch, true);
+});
+
+test('deleting the active order rematches only its show in aired order', async () => {
+    const a = orderApp({ available: true, groups: [] });
+    a.route(req => {
+        if (req.url.startsWith('/api/episode-orders?'))
+            return { body: { active: 'DVD', orders: { DVD: { version: 1, entries: [] } } } };
+        if (req.url === '/api/match') return { body: { results: [] } };
+        return { body: {} };
+    });
+    await a.episodeOrder(0);
+    await a.el('order-delete').dispatch('click');
+    await flush();
+    const match = a.requests.find(r => r.url === '/api/match');
+    assert.deepEqual(match.body.files.map(f => f.path), ORDER_ROWS.slice(0, 3).map(f => f.path));
+});
+
+test('zero order targets never fall back to checked rows', async () => {
+    const a = orderApp({ available: true, groups: [DVD] });
+    a.setRows([{ ...ORDER_ROWS[0], correction: { positions: [[1, 1]] } }, ORDER_ROWS[3]]);
+    a.setMatches([SHOW_META, OTHER_META].map(metadata => ({ matched: true, metadata })));
+    await a.episodeOrder(0);
+    await a.el('order-provider').querySelector('.order-use').dispatch('click');
+    await flush();
+    assert.equal(a.requests.filter(r => r.url === '/api/match').length, 0);
+});
+
+test('an optional IMDb failure leaves series details available', async () => {
+    const html = await compared(app(), [
+        { ...RECORDS[0], imdb_id: null, imdb_warning: 'IMDb lookup failed <tag>' }, RECORDS[1],
+    ]);
+    assert.match(html, /Unknown · IMDb lookup failed &lt;tag&gt;/);
+    assert.match(html, /2008/);
+    assert.match(html, /tmdb \/tv\/1396/);
+});
+
+for (const [provider, kind, id, key] of [
+    ['tvmaze', 'tv', 42, 'tvmaze_id'], ['tmdb', 'movie', 603, 'tmdb_id'],
+    ['omdb', 'movie', 'tt0133093', 'id'],
+]) test('manual IMDb lookup selects the correct ' + provider + ' identity', async () => {
+    const a = app();
+    a.adoptEffectiveSettings({ tmdb_enabled: provider === 'tmdb', omdb_enabled: provider === 'omdb' });
+    a.el('datasource').value = 'musicbrainz';
+    a.setRows([{ filename: 'Film.mkv', path: '/media/Film.mkv', media_type: kind, clean_name: 'Film' }]);
+    a.route(req => ({ body: { results: req.url.startsWith('/api/search?')
+        ? [{ id: 'tt0133093', [key]: id, title: 'Film', type: kind, datasource: provider }] : [] } }));
+    a.R.searchMetadata(0);
+    assert.match(a.body().innerHTML, /id="search-imdb"/);
+    a.el('search-type').value = kind;
+    a.el('search-imdb').value = 'tt0133093';
+    await a.el('search-go').dispatch('click');
+    const search = a.requests.find(r => r.url.startsWith('/api/search?'));
+    assert.match(search.url, /imdb_id=tt0133093/);
+    assert.ok(search.url.includes('datasource=' + provider));
+    await a.R.pickSearchResult(0, 0);
+    const pick = a.requests.find(r => r.url === '/api/match').body;
+    assert.equal(String(pick.selected_movie_id ?? pick.selected_show_id), String(id));
+    assert.equal(pick.selected_movie_source ?? pick.datasource, provider);
+    assert.equal(a.el('datasource').value, 'musicbrainz');
+});
+
+test('key removal keeps TV lookup and explains unavailable film searches', async () => {
+    const a = app();
+    a.adoptEffectiveSettings({ tmdb_enabled: true, omdb_enabled: false });
+    a.adoptEffectiveSettings({ tmdb_enabled: false, omdb_enabled: false });
+    assert.match(a.el('key-message').textContent, /TVmaze.*MusicBrainz/);
+    a.setRows([{ filename: 'film.mkv', path: '/film.mkv', media_type: 'movie' }]);
+    a.R.searchMetadata(0);
+    a.el('search-q').value = 'Film';
+    a.el('search-type').value = 'movie';
+    await a.el('search-go').dispatch('click');
+    assert.match(a.el('search-results').textContent, /TMDb.*OMDb/);
+    a.route(() => ({ body: { results: [] } }));
+    a.el('search-type').value = 'tv';
+    await a.el('search-go').dispatch('click');
+    assert.match(a.requests.at(-1).url, /datasource=tvmaze/);
+});
+
+test('held episode uses its own show context, previews, applies and reverts one row', async () => {
+    const a = app();
+    const files = [1, 7].map(episode => ({ path: '/tv/' + episode + '.mkv',
+        filename: episode + '.mkv', clean_name: 'Show', media_type: 'series', season: 2, episode }));
+    a.setRows(files);
+    const held = { original: files[1].path, matched: false, metadata: null,
+        show_context: { datasource: 'tvmaze', show_id: '42', show: 'Show' } };
+    a.setMatches([null, held]);
+    a.route(req => {
+        if (req.url.startsWith('/api/episodes?')) return { body: {
+            show: 'Show', failed_seasons: [3], episodes: [1, 2, 3, 4].map(episode =>
+                ({ season: 2, episode, title: 'Episode ' + episode })) } };
+        if (req.url === '/api/match') return { body: { results: [req.body.files[0].correction
+            ? { original: held.original, matched: true, new_name: 'S02E04.mkv',
+                metadata: { season: 2, episode: 4, datasource: 'tvmaze', show_id: '42' } }
+            : held], conflicts: [] } };
+        return { body: { rows: [], conflicts: [] } };
+    });
+    await a.chooseEpisode(1);
+    assert.match(a.body().innerHTML, /Season\(s\) 3 could not be loaded/);
+    assert.ok(a.requests.some(r => r.url === '/api/episodes?datasource=tvmaze&show_id=42'));
+    const boxes = a.body().querySelectorAll('.episode-choice');
+    assert.equal(boxes.length, 4);
+    boxes[3].checked = true;
+    await boxes[3].dispatch('change');
+    await flush();
+    assert.equal(a.el('episode-preview').textContent, '→ S02E04.mkv');
+    assert.equal(files[1].correction, undefined);
+    await a.el('episode-apply').dispatch('click');
+    await flush();
+    assert.equal(files[1].correction.show_id, '42');
+    assert.deepEqual(structuredClone(files[1].correction.positions), [[2, 4]]);
+    await a.chooseEpisode(1);
+    await flush();
+    await a.el('episode-revert').dispatch('click');
+    await flush();
+    assert.equal(files[1].correction, undefined);
+    assert.equal(files[0].correction, undefined);
+    for (const req of a.requests.filter(r => r.url === '/api/match'))
+        assert.deepEqual(req.body.files.map(f => f.path), [held.original]);
+    assert.ok(!a.requests.some(r => r.url.startsWith('/api/search')));
+});
+
+test('an unknown show still opens metadata search', async () => {
+    const a = app();
+    a.setRows([{ path: '/missing.mkv', filename: 'missing.mkv', media_type: 'series' }]);
+    await a.chooseEpisode(0);
+    assert.match(a.body().innerHTML, /id="search-q"/);
+});
+
+test('a failed season cannot leave an invisible correction selected', async () => {
+    const a = app();
+    a.setRows([{ filename: 'show.mkv', path: '/show.mkv', media_type: 'series',
+        correction: { datasource: 'tmdb', show_id: '7', positions: [[2, 7]] } }]);
+    a.route(() => ({ body: { show: 'Show', failed_seasons: [2], episodes: [] } }));
+    await a.chooseEpisode(0);
+    assert.match(a.body().innerHTML, /Season\(s\) 2 could not be loaded/);
+    assert.equal(a.el('episode-apply').disabled, true);
+    assert.ok(!a.requests.some(req => req.url === '/api/match'));
+});
+
+test('unfetched pages are separate from the local choice limit', () => {
+    const a = app();
+    const choices = [{ id: 1, name: 'Orbit', datasource: 'tmdb' }];
+    a.showSelectionDialog('Orbit', choices, [], 'movie', 1, true);
+    assert.match(a.body().innerHTML, /TMDb reports more search results/);
+    assert.doesNotMatch(a.body().innerHTML, /Showing the first/);
+    a.showSelectionDialog('Orbit', choices, [], 'movie', 12);
+    assert.match(a.body().innerHTML, /1 of 12 local choices/);
+    assert.doesNotMatch(a.body().innerHTML, /TMDb reports/);
 });

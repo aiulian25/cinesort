@@ -16,7 +16,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.core.renamer import (   # noqa: E402
-    RenameAction, describe_path, execute_rename, park_existing,
+    RenameAction, describe_path, execute_rename, park_existing, replacement_review,
 )
 
 
@@ -36,7 +36,8 @@ def upgrade(tmp_path):
 
 def test_the_old_file_is_moved_aside_never_deleted(upgrade):
     source, destination = upgrade
-    result = execute_rename(source, destination, RenameAction.MOVE, replace_existing=True)
+    review = replacement_review(source, destination, RenameAction.MOVE)
+    result = execute_rename(source, destination, RenameAction.MOVE, replace_existing=review)
 
     assert result.success
     assert destination.read_bytes() == b"new 4k content"
@@ -83,7 +84,8 @@ def test_a_failed_upgrade_puts_the_original_back(upgrade, monkeypatch):
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr("app.core.renamer.shutil.move", boom)
-    result = execute_rename(source, destination, RenameAction.MOVE, replace_existing=True)
+    review = replacement_review(source, destination, RenameAction.MOVE)
+    result = execute_rename(source, destination, RenameAction.MOVE, replace_existing=review)
 
     assert result.success is False
     assert destination.read_bytes() == b"old 720p content"
@@ -95,7 +97,8 @@ def test_a_non_oserror_failure_also_restores(upgrade, monkeypatch):
     monkeypatch.setattr("app.core.renamer.shutil.move",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
 
-    result = execute_rename(source, destination, RenameAction.MOVE, replace_existing=True)
+    review = replacement_review(source, destination, RenameAction.MOVE)
+    result = execute_rename(source, destination, RenameAction.MOVE, replace_existing=review)
 
     assert result.success is False
     assert destination.read_bytes() == b"old 720p content"
@@ -109,7 +112,8 @@ def test_the_errno_message_still_survives_the_restore(upgrade, monkeypatch):
     monkeypatch.setattr("app.core.renamer.shutil.move",
                         lambda *a, **k: (_ for _ in ()).throw(OSError(28, "nope")))
 
-    result = execute_rename(source, destination, RenameAction.MOVE, replace_existing=True)
+    review = replacement_review(source, destination, RenameAction.MOVE)
+    result = execute_rename(source, destination, RenameAction.MOVE, replace_existing=review)
     assert "No space left on the target device." == result.error
 
 
@@ -135,7 +139,8 @@ def test_a_free_destination_never_parks_anything(tmp_path):
 @pytest.mark.parametrize("action", [RenameAction.COPY, RenameAction.HARDLINK])
 def test_the_upgrade_works_for_copies_and_links_too(upgrade, action):
     source, destination = upgrade
-    result = execute_rename(source, destination, action, replace_existing=True)
+    review = replacement_review(source, destination, action)
+    result = execute_rename(source, destination, action, replace_existing=review)
 
     assert result.success
     assert destination.read_bytes() == b"new 4k content"
@@ -260,6 +265,7 @@ def test_undo_of_a_reflink_removes_the_clone(tmp_path):
     store.add_batch([HistoryEntry(id="r1", timestamp="t", action="reflink",
                                   original=str(source), destination=str(clone),
                                   success=True, batch_id="b1",
+                                  source_identity=describe_path(source),
                                   identity=describe_path(clone))])
     outcomes = store.undo_batch("b1")
 
@@ -443,8 +449,8 @@ def test_a_folder_at_the_destination_is_a_conflict_even_with_replace_consent(tmp
     destination.mkdir()
     (destination / "keep.txt").write_text("user data")
 
-    result = execute_rename(source, destination, RenameAction.MOVE,
-                            replace_existing=True)
+    review = replacement_review(source, destination, RenameAction.MOVE)
+    result = execute_rename(source, destination, RenameAction.MOVE, replace_existing=review)
 
     assert result.success is False
     assert "folder already exists" in result.error
@@ -541,8 +547,8 @@ def test_a_failed_upgrade_puts_the_replaced_file_back(tmp_path, monkeypatch):
         raise OSError(errno.ENOSPC, "No space left on device")
 
     monkeypatch.setattr(module.shutil, "move", move_that_dies_halfway)
-    result = execute_rename(source, destination, RenameAction.MOVE,
-                            replace_existing=True)
+    review = replacement_review(source, destination, RenameAction.MOVE)
+    result = execute_rename(source, destination, RenameAction.MOVE, replace_existing=review)
 
     assert result.success is False
     assert "No space left" in result.error
@@ -675,6 +681,7 @@ def test_running_out_of_space_leaves_no_file_at_the_final_name(movie, monkeypatc
     assert "No space left" in result.error
     assert not destination.exists()
     assert staged_files(destination.parent) == []
+    assert result.retained_path is None and result.failure_phase is None
     assert source.read_bytes() == COMPLETE_BYTES       # original intact
 
 
@@ -693,6 +700,7 @@ def test_a_failed_reflink_leaves_no_file_at_the_final_name(movie, monkeypatch):
     assert result.success is False
     assert not destination.exists()
     assert staged_files(destination.parent) == []
+    assert result.retained_path is None and result.failure_phase is None
 
 
 def test_a_reflink_gets_a_free_name_to_clone_into(movie, monkeypatch):
@@ -840,3 +848,90 @@ def test_an_unsupported_hardlink_is_still_an_actionable_failure(movie, monkeypat
     assert result.success is False and result.partial is None
     assert "different filesystems" in result.error
     assert source.read_bytes() == COMPLETE_BYTES
+
+
+def test_replace_rechecks_after_reserving_parking_name(upgrade, monkeypatch):
+    from app.core import renamer
+
+    source, destination = upgrade
+    review = replacement_review(source, destination, RenameAction.MOVE)
+    claim = renamer.claim_path
+
+    def change_during_claim(path):
+        claim(path)
+        destination.write_bytes(b"new occupant")
+
+    monkeypatch.setattr(renamer, "claim_path", change_during_claim)
+    result = execute_rename(source, destination, RenameAction.MOVE, replace_existing=review)
+    assert not result.success and source.exists()
+    assert destination.read_bytes() == b"new occupant"
+    assert not list(destination.parent.glob("*.replaced-*"))
+
+
+def test_copy_review_tracks_incoming_link_target(upgrade):
+    source, destination = upgrade
+    link = source.with_name("linked.mkv")
+    link.symlink_to(source)
+    review = replacement_review(link, destination, RenameAction.COPY)
+    assert review
+    source.write_bytes(b"changed content")
+    result = execute_rename(link, destination, RenameAction.COPY, replace_existing=review)
+    assert not result.success
+    assert destination.read_bytes() == b"old 720p content"
+    assert not list(destination.parent.glob("*.replaced-*"))
+
+
+@pytest.mark.parametrize("action", [RenameAction.MOVE, RenameAction.KEEPLINK])
+@pytest.mark.parametrize("code", [errno.EACCES, errno.ENOSPC])
+def test_final_commit_failure_names_complete_file(movie, monkeypatch, action, code):
+    source, destination = movie
+    replace = os.replace
+
+    def deny(staged, target):
+        if Path(target) == destination:
+            raise OSError(code, os.strerror(code))
+        replace(staged, target)
+
+    monkeypatch.setattr(os, "replace", deny)
+    result = execute_rename(source, destination, action)
+    assert not result.success and not result.partial
+    assert result.failure_phase == "commit"
+    assert result.retained_path.read_bytes() == COMPLETE_BYTES
+    assert str(result.retained_path) in result.error
+    assert not source.exists() and not destination.exists()
+
+
+@pytest.mark.parametrize("stem", ["x" * 251, "猫" * 83 + "ab"])
+@pytest.mark.parametrize("action", [RenameAction.COPY, RenameAction.MOVE])
+def test_full_length_name_survives_staging_and_upgrade(tmp_path, stem, action):
+    from app.core.history import RenameHistory
+    import app.main as main
+
+    source = tmp_path / "input.mkv"
+    target = tmp_path / (stem + ".mkv")
+    source.write_bytes(b"new")
+    assert len(target.name.encode()) == 255
+    assert execute_rename(source, target, RenameAction.TEST).success
+    target.write_bytes(b"old")
+    store = RenameHistory(tmp_path / "history.json")
+    results, _ = main._rename_sync(
+        [{"original": str(source), "new_path": str(target), "replace_existing": True,
+          "replacement_review": replacement_review(source, target, action)}],
+        action, "upgrade", {"current": 0, "total": 1, "file": ""}, store=store)
+    assert results[0]["success"], results
+    assert target.read_bytes() == b"new"
+    [parked] = tmp_path.glob("*.replaced-*.mkv")
+    assert len(parked.name.encode()) <= 255 and parked.read_bytes() == b"old"
+    assert all(row["success"] for row in store.undo_batch("upgrade"))
+    assert target.read_bytes() == b"old" and source.read_bytes() == b"new"
+    assert not parked.exists() and not list(tmp_path.glob(STAGING_PREFIX + "*"))
+
+
+def test_invalid_component_refused_before_mkdir_or_dry_run(tmp_path):
+    source = tmp_path / "source.mkv"
+    source.write_bytes(b"new")
+    target = tmp_path / "unused" / ("猫" * 84 + ".mkv")
+    for action in (RenameAction.TEST, RenameAction.MOVE):
+        result = execute_rename(source, target, action)
+        assert not result.success and "255" in result.error
+    assert not target.parent.exists() and source.read_bytes() == b"new"

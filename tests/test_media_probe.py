@@ -103,8 +103,8 @@ def test_the_endpoint_refuses_rather_than_pretending(client, monkeypatch, video)
     response = client.post("/api/media/probe", json={"files": [{"path": str(video)}]})
 
     assert response.status_code == 409
-    assert "276 MB to 895 MB" in response.json()["detail"], \
-        "the reason it is not bundled is a measurement, and says so"
+    assert "CINESORT_FFPROBE" in response.json()["detail"]
+    assert "FFmpeg" in response.json()["detail"]
 
 
 def test_a_configured_binary_is_used_before_the_path(monkeypatch, tmp_path, video):
@@ -340,3 +340,39 @@ def test_a_file_that_is_not_media_fails_rather_than_guessing(tmp_path):
 
     with pytest.raises(media_probe.ProbeFailed):
         media_probe.probe(path)
+
+
+@pytest.mark.parametrize("film", [False, True])
+def test_artwork_never_supplies_dimensions(tmp_path, monkeypatch, video, film):
+    art = {"codec_type": "video", "width": 500, "height": 500,
+           "disposition": {"attached_pic": 1}}
+    streams = [art] + [ANSWER["streams"][1]] * (media_probe.MAX_STREAMS + 2)
+    if film:
+        streams.append(ANSWER["streams"][0])
+    monkeypatch.setenv(media_probe.FFPROBE_ENV, str(answering(tmp_path, {"streams": streams})))
+    report = media_probe.probe(video)
+    assert report["resolution"] == ("1080p" if film else None)
+    assert bool(report["video"]) == film
+    assert len(report["audio"]) == media_probe.MAX_STREAMS
+    assert report["streams_truncated"]
+
+
+@pytest.mark.parametrize("bad", [[], {"streams": [None]}, {"streams": {}},
+    {"format": [], "streams": ANSWER["streams"]},
+    {"streams": [{"codec_type": "video", "disposition": []}]},
+    {"streams": [{"codec_type": "audio", "tags": 2}]},
+    {"streams": [{"codec_type": "audio", "codec_name": ["aac"]}]}])
+def test_invalid_shape_fails_only_its_row(client, tmp_path, monkeypatch, video, bad):
+    other = tmp_path / "bad.mkv"
+    other.write_bytes(b"x")
+    script = fake_ffprobe(tmp_path, f"""case "$*" in
+    *bad.mkv) echo '{json.dumps(bad)}' ;;
+    *) echo '{json.dumps(ANSWER)}' ;;
+esac
+""")
+    monkeypatch.setenv(media_probe.FFPROBE_ENV, str(script))
+    response = client.post("/api/media/probe", json={"files": [
+        {"path": str(other)}, {"path": str(video)}]})
+    bad_row, good_row = response.json()["results"]
+    assert bad_row["error"] and bad_row["measured"] is None
+    assert good_row["measured"]["resolution"] == "1080p"

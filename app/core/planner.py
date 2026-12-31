@@ -20,7 +20,9 @@ the CLI and the watcher all ask the same question and get the same answer.
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
-from app.core.renamer import RenameAction, describe_path
+from app.core.detector import extract_subtitle_lang_tag, is_subtitle_file
+from app.core.formatter import with_marker
+from app.core.renamer import RenameAction, describe_path, occupied_destination
 
 # How far "Rename → (N)" will count before giving up. A batch that needs more
 # than this many copies of one name is not one a suffix will fix.
@@ -42,7 +44,8 @@ def effective_destination(source: Path, destination: Path, action) -> Path:
 def suffixed(path: Path, number: int) -> Path:
     """`Name.ext` → `Name (number).ext`."""
     path = Path(path)
-    return path.with_name(f"{path.stem} ({number}){path.suffix}")
+    tag = extract_subtitle_lang_tag(path) if is_subtitle_file(path) else ""
+    return with_marker(path, f" ({number})", tag)
 
 
 def unique_destination(source: Path, wanted: Path, action, taken: set,
@@ -54,25 +57,16 @@ def unique_destination(source: Path, wanted: Path, action, taken: set,
     will really land in. Raises ValueError when no suffix up to the cap is
     free, rather than handing back a name it knows collides.
     """
-    candidates = [Path(wanted)] + [suffixed(wanted, n) for n in
-                                   range(FIRST_UNIQUE_SUFFIX, MAX_UNIQUE_SUFFIX + 1)]
-    for candidate in candidates:
+    for number in range(FIRST_UNIQUE_SUFFIX - 1, MAX_UNIQUE_SUFFIX + 1):
+        candidate = Path(wanted) if number < FIRST_UNIQUE_SUFFIX else suffixed(wanted, number)
         effective = effective_destination(source, candidate, action)
         if str(effective) in taken:
             continue
-        if occupied(effective) and not _same_file(source, effective):
+        if occupied(effective) and not occupied_destination(source, effective, action).noop:
             continue
         return candidate
     raise ValueError(f"No free name for {Path(wanted).name} after "
                      f"{MAX_UNIQUE_SUFFIX} attempts.")
-
-
-def _same_file(source: Path, effective: Path) -> bool:
-    """The file is already where the plan puts it — a no-op, not a conflict."""
-    try:
-        return Path(effective).resolve() == Path(source).resolve()
-    except OSError:
-        return False
 
 
 def occupied_on_disk(path: Path) -> bool:
@@ -116,7 +110,7 @@ def find_conflicts(operations: Iterable[dict], action,
                    occupied: Callable[[Path], bool] = occupied_on_disk) -> list:
     """Every reason this plan cannot run as it stands, judged on effective paths.
 
-    `operations` are {"original", "new_path", "replace_existing"?} for the rows
+    `operations` are {"original", "new_path", "replace_existing"?, "replacement_review"?} for the rows
     that will actually be renamed. Two kinds:
 
       duplicate_destination — ONE record per destination, listing every source
@@ -145,14 +139,17 @@ def find_conflicts(operations: Iterable[dict], action,
             continue
         op = group[0]
         effective = Path(destination)
-        if not occupied(effective) or _same_file(Path(op["original"]), effective):
+        if not occupied(effective):
             continue
-        occupant = describe_path(effective)
-        consented = bool(op.get("replace_existing"))
-        if consented and not (occupant and occupant["kind"] == "dir"):
+        decision = occupied_destination(Path(op["original"]), effective, action)
+        if decision.noop:
+            continue
+        review = decision.review
+        if review and op.get("replace_existing") and op.get("replacement_review") == review:
             continue
         conflicts.append({
             "type": "file_exists",
+            "replacement_review": review,
             "file": op["original"],
             "destination": destination,
             "message": f"Destination already exists: {effective.name}",

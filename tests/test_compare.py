@@ -383,3 +383,26 @@ def test_candidates_from_two_providers_arrive_in_one_order_and_compare_from_thei
     assert offered == [("omdb", "tt0000999"), ("tmdb", 949)]
     assert sorted(asked) == [("omdb", "tt0000999"), ("tmdb", 949)]
     assert [record["overview"] for record in records] == ["OMDb's.", "TMDb's."]
+
+
+@pytest.mark.parametrize("mode", ["appended", "missing", "timeout"])
+def test_optional_id_does_not_hide_series(client, monkeypatch, mode):
+    async def details(show_id):
+        if mode == "appended":
+            return dict(TMDB_SHOW, external_ids={"imdb_id": "tt0903747"})
+        return TMDB_SHOW
+
+    async def external(show_id):
+        if mode == "appended":
+            pytest.fail("redundant standalone ID request")
+        if mode == "timeout":
+            raise TimeoutError("private provider URL")
+        return {}
+
+    monkeypatch.setattr(main.tmdb, "get_tv_details", details)
+    monkeypatch.setattr(main.tmdb, "get_tv_external_ids", external)
+    [record] = compare(client, "tv", {"id": 1396, "source": "tmdb"})
+    assert (record["title"], record["year"]) == ("Breaking Bad", 2008)
+    assert record["imdb_id"] == ("tt0903747" if mode == "appended" else None)
+    assert record.get("imdb_warning") == ("IMDb lookup failed" if mode == "timeout" else None)
+    assert record["provenance"]["provider"] == "tmdb"

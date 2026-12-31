@@ -3,10 +3,11 @@
 # Access via web browser at http://localhost:8888
 #
 # Python version: override at build time with --build-arg PYTHON_VERSION=3.12
-# Supported range: 3.9 – 3.13  (3.11 is the tested default)
+# Supported range: 3.11 – 3.13  (3.11 is the tested default)
 
 ARG PYTHON_VERSION=3.11
 FROM python:${PYTHON_VERSION}-slim
+RUN python -c "import sys; sys.exit(sys.version_info < (3, 11))"
 
 # Version comes from app/__init__.py via the npm docker:build / docker:release
 # scripts (--build-arg APP_VERSION=$npm_package_version). A plain `docker build .`
@@ -89,9 +90,6 @@ RUN pip install --no-cache-dir --require-hashes -r requirements.lock && \
 # Copy application code
 COPY app/ ./app/
 
-# Copy application icon
-COPY app/CineSort.png ./app/
-
 # The image label is metadata a user (and `docker inspect`) trusts; fail the
 # build rather than ship one that disagrees with the code above it.
 RUN [ "$APP_VERSION" = "dev" ] || \
@@ -113,7 +111,7 @@ RUN [ "$APP_VERSION" = "dev" ] || \
 #     entrypoint notices it cannot change identity, says PUID/PGID do not
 #     apply, and checks the state directory is writable by whoever it is.
 #   * it never chowns the volume recursively. Only the state directory, its
-#     config/ and history.json — anything else an operator put in /data is
+#     private directories, known stores and locks. Other volume contents are
 #     theirs.
 RUN groupadd -g 1000 cinesort && \
     useradd -u 1000 -g cinesort -s /bin/bash -m cinesort && \

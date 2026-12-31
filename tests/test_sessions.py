@@ -388,12 +388,13 @@ def test_the_new_detection_fields_survive_and_older_reviews_do_without_them(clie
 
 # ── CS-020: a saved review keeps a per-file correction ───────────────────
 
-CORRECTION = {"datasource": "tmdb", "show_id": "1396", "positions": [[2, 1]], "size": 4}
+CORRECTION = {"datasource": "tmdb", "show_id": "1396", "positions": [[2, 1]], "size": 10}
 
 
 def corrected_review(client, media, correction):
     files, matches = rows(media)
-    files[1]["correction"] = correction
+    files[1]["size"] = media[1].stat().st_size
+    files[1]["correction"] = {**correction, "version": main.corrections.file_version(media[1].stat())}
     matches[1]["corrected"] = {**CORRECTION, "detected": "S01E02"}
     saved = save(client, media, files=files, matches=matches)
     return client.get(f"/api/sessions/{saved['id']}").json()
@@ -402,7 +403,7 @@ def corrected_review(client, media, correction):
 def test_a_correction_comes_back_with_the_review_on_its_own_file(client, media):
     resumed = corrected_review(client, media, CORRECTION)
 
-    assert resumed["files"][1]["correction"] == CORRECTION
+    assert resumed["files"][1]["correction"] == {**CORRECTION, "version": main.corrections.file_version(media[1].stat())}
     assert resumed["matches"][1]["corrected"]["detected"] == "S01E02"
     assert "correction" not in resumed["files"][0] and "correction" not in resumed["files"][2]
 
@@ -413,7 +414,7 @@ def test_a_saved_correction_is_bounded_not_stored_as_sent(client, media):
 
     resumed = corrected_review(client, media, padded)
 
-    assert resumed["files"][1]["correction"] == CORRECTION
+    assert resumed["files"][1]["correction"] == {**CORRECTION, "version": main.corrections.file_version(media[1].stat())}
 
 
 def test_something_that_is_not_a_correction_is_not_saved(client, media):
@@ -422,8 +423,9 @@ def test_something_that_is_not_a_correction_is_not_saved(client, media):
     assert "correction" not in resumed["files"][1]
 
 
+@pytest.mark.parametrize("change", ["unchanged", "same-size", "before-save", "no-size", "legacy"])
 def test_a_resumed_correction_matches_as_it_did_before_the_review_was_saved(client, media,
-                                                                             monkeypatch):
+                                                                             monkeypatch, change):
     """Resume, then Match again: the corrected file is still the chosen
     episode, and its siblings are still what they detect as."""
     import asyncio
@@ -436,8 +438,20 @@ def test_a_resumed_correction_matches_as_it_did_before_the_review_was_saved(clie
               "clean_name": "Breaking Bad", "season": 1, "episode": index, "year": None,
               "size": path.stat().st_size}
              for index, path in enumerate(media, start=1)]
-    files[1]["correction"] = {**CORRECTION, "size": files[1]["size"]}
+    files[1]["file_version"] = main.corrections.file_version(media[1].stat())
+    choice = {**CORRECTION, "version": files[1]["file_version"]}
+    if change == "no-size":
+        del choice["size"]
+    if change == "legacy":
+        del choice["version"]
+    files[1]["correction"] = choice
+    replacement = media[1].with_suffix(".new")
+    replacement.write_bytes(b"y" * 10)
+    if change == "before-save":
+        replacement.replace(media[1])
     saved = save(client, media, files=files)
+    if change == "same-size":
+        replacement.replace(media[1])
     resumed = client.get(f"/api/sessions/{saved['id']}").json()
 
     data = asyncio.run(main._match_files_impl(main.MatchRequest(
@@ -446,4 +460,131 @@ def test_a_resumed_correction_matches_as_it_did_before_the_review_was_saved(clie
                 for row in sorted(data["results"], key=lambda row: row["original"])]
     provider_cache.clear()
 
-    assert sorted(episodes) == sorted([(1, 1), (2, 1), (1, 3)])
+    if change == "unchanged":
+        assert sorted(episodes) == sorted([(1, 1), (2, 1), (1, 3)])
+    else:
+        assert "correction" not in resumed["files"][1]
+        assert resumed["matches"][1]["stale"]
+        assert sorted(episodes) == [(1, 1), (1, 2), (1, 3)]
+
+
+def test_legacy_session_cannot_restore_replacement_consent(monkeypatch):
+    old = {"version": sessions.SESSION_VERSION, "matches": [
+        None, {"matched": True, "replace_existing": True, "replacement_review": "old"}]}
+    monkeypatch.setattr(sessions, "_read_one", lambda _: old)
+    assert sessions.load_session("legacy")["matches"] == [None, {"matched": True}]
+
+
+def test_old_review_holds_unverified_positions_and_truncated_runs(client, media):
+    files, matches = rows(media)
+    files[1].update(episode=1, episode_end=2)
+    files[2].update(season=1, episode=1)
+    for row in matches:
+        row["metadata"] = {"show": "Orbit", "season": 1, "episode": 1}
+    saved = save(client, media, files=files, matches=matches)
+    resumed = client.get(f"/api/sessions/{saved['id']}").json()
+    assert resumed["held"] == 2
+    assert [bool(row.get("stale")) for row in resumed["matches"]] == [True, True, False]
+
+
+def test_legacy_mp3_recording_is_rechecked_before_resume(client, tmp_path):
+    from tests.test_audio_tags import id3, RECORDING_ID
+    path = id3(tmp_path / "01.mp3", [("TXXX", b"\x03MusicBrainz Release Track Id\x00"
+                                     + RECORDING_ID.encode())])
+    files, matches = rows([path])
+    files[0].update(media_type="music", tags={"musicbrainz_recording_id": RECORDING_ID})
+    saved = save(client, [path], files=files, matches=matches)
+    resumed = client.get(f"/api/sessions/{saved['id']}").json()
+    assert resumed["held"] == 1 and resumed["matches"][0]["stale"]
+    assert resumed["files"][0]["tags"] == {"musicbrainz_release_track_id": RECORDING_ID}
+
+
+@pytest.mark.parametrize("index", [0, 10, 19])
+def test_resave_at_quota_keeps_all_other_ids(client, media, index, monkeypatch):
+    from types import SimpleNamespace
+    ticks = iter(range(1, 23))
+    monkeypatch.setattr(sessions, "time", SimpleNamespace(time=lambda: next(ticks)))
+    ids = [save(client, media, name=f"Review {i}")["id"] for i in range(20)]
+    assert save(client, media, name=f"Review {index}")["id"] == ids[index]
+    assert {r["id"] for r in sessions.list_sessions()} == set(ids)
+    added = save(client, media, name="Another")["id"]
+    assert {r["id"] for r in sessions.list_sessions()} == (set(ids) - {ids[int(index == 0)]}) | {added}
+
+
+def test_resumed_pinned_subtitle_bumps_and_skips_sidecar(client, media, monkeypatch):
+    import asyncio
+    video = media[0]
+    sub = video.with_suffix(".srt")
+    sub.write_text("caption")
+    files, matches = rows([video, sub])
+    for row in matches:
+        row.update(pinned=True, decision="confirmed", metadata={"title": "Film"})
+    matches[1].update(unique=True, is_subtitle=True, companion=str(video),
+                      replace_existing=True, replacement_review="expired")
+    saved = save(client, [video, sub], files=files, matches=matches)
+    restored = client.get(f"/api/sessions/{saved['id']}").json()["matches"]
+    caption = restored[1]
+    assert caption["pinned"] and caption["is_subtitle"] and caption["companion"] == str(video)
+    assert "replace_existing" not in caption and "replacement_review" not in caption
+    wanted = sub.with_name("Film.srt")
+    wanted.write_text("occupied")
+    planned = client.post("/api/plan", json={"template": "{n}", "rows": [
+        {"original": str(sub), "path": str(wanted), "unique": caption["unique"]}]}).json()
+    assert Path(planned["rows"][0]["new_path"]).name == "Film (2).srt"
+    written = []
+
+    async def record(destination, metadata, http):
+        written.append(destination)
+        return None, []
+
+    monkeypatch.setattr(main, "write_sidecars_for", record)
+    asyncio.run(main._write_batch_sidecars(restored, [
+        {"success": True, "destination": r["new_path"]} for r in restored]))
+    assert written == [Path(restored[0]["new_path"])]
+
+
+def test_old_caption_inferred_and_unverified_identity_held(client, media):
+    path = media[0].with_suffix(".SRT")
+    path.write_text("caption")
+    saved = save(client, [path])
+    file = sessions.sessions_dir() / (saved["id"] + ".json")
+    doc = json.loads(file.read_text())
+    doc["files"][0].pop("identity")
+    file.write_text(json.dumps(doc))
+    row = client.get(f"/api/sessions/{saved['id']}").json()["matches"][0]
+    assert row["is_subtitle"] and row["stale"]
+    assert not row.get("unique") and not row.get("pinned")
+
+
+def test_held_show_survives_resume_without_becoming_a_match(client, media):
+    _, matches = rows(media)
+    show = {"show": "Show", "datasource": "tvmaze", "show_id": "42"}
+    matches[1] = {"original": str(media[1]), "matched": False, "show_context": show}
+    saved = save(client, media, matches=matches)
+    row = client.get(f"/api/sessions/{saved['id']}").json()["matches"][1]
+    assert not row["matched"] and not row.get("metadata")
+    assert row["show_context"] == show
+
+
+@pytest.mark.parametrize("replace_video", [False, True])
+@pytest.mark.parametrize("subtitle_first", [False, True])
+def test_saved_subtitle_depends_on_live_episode_choice(client, media, replace_video, subtitle_first):
+    video = media[1]
+    sub = video.with_suffix(".en.srt")
+    sub.write_text("subtitles")
+    paths = [sub, video] if subtitle_first else [video, sub]
+    paths.append(media[2])
+    files, matches = rows(paths)
+    v, s = paths.index(video), paths.index(sub)
+    files[v].update(size=10, correction={**CORRECTION, "version": main.corrections.file_version(video.stat())})
+    matches[v]["corrected"] = CORRECTION
+    matches[s].update(companion=str(video), is_subtitle=True, pinned=True)
+    saved = save(client, paths, files=files, matches=matches)
+    if replace_video:
+        replacement = video.with_suffix(".new")
+        replacement.write_bytes(b"y" * 10)
+        replacement.replace(video)
+    resumed = client.get(f"/api/sessions/{saved['id']}").json()
+    assert resumed["held"] == (2 if replace_video else 0)
+    assert bool(resumed["matches"][s].get("stale")) == replace_video
+    assert not resumed["matches"][2].get("stale")

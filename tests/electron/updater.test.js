@@ -559,3 +559,215 @@ test("the shell checks the signature before downloading the package", () => {
     assert.ok(signatureCheck > 0, "the download handler no longer checks signatures");
     assert.ok(signatureCheck < packageDownload, "the signature is checked after the download");
 });
+
+const { EventEmitter } = require("node:events");
+const desktop = fs.readFileSync(path.join(__dirname, "../../electron/main.js"), "utf8");
+const section = (start, end) => desktop.slice(desktop.indexOf(start), desktop.indexOf(end, desktop.indexOf(start)));
+
+for (const scenario of ["throw", "error", "exit", "wrong image", "success"]) {
+    test("restart handoff: " + scenario, async t => {
+        const dir = tmpdir();
+        t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+        const target = path.join(dir, "Cine Sort.AppImage");
+        const file = path.join(dir, "stage");
+        const marker = path.join(dir, "pending-restart.json");
+        fs.writeFileSync(target, "old");
+        fs.writeFileSync(file, "new", { mode: 0o400 });
+        const backup = updater.replaceExecutable(file, target);
+        assert.throws(() => updater.replaceExecutable(file, target), /awaiting confirmation/);
+        fs.writeFileSync(marker, JSON.stringify({ version: "2", target, backup }));
+        assert.equal(updater.confirmLaunch(marker, file, "2"), false);
+        assert.equal(updater.confirmLaunch(marker, target, "1"), false);
+        const calls = [];
+        let restart;
+        const backend = new EventEmitter();
+        backend.kill = () => calls.push("drain");
+        const context = {
+            ...updater, fs, setTimeout, clearTimeout, console,
+            process: { env: {} }, fromOwnPage: () => true, hasFuse2: () => false,
+            pendingRestart: { mode: "spawn", latest: "2", target, backup },
+            ipcMain: { handle: (_, fn) => { restart = fn; } },
+            restartMarkerPath: () => marker, pyProc: backend, currentPython: "python",
+            quitting: false, recovering: false, backendUp: true, mainWindow: null,
+            dialog: { showErrorBox: () => calls.push("report") },
+            startPython: () => calls.push("recover"), waitForServer: async () => {},
+            app: {
+                releaseSingleInstanceLock: () => calls.push("release"),
+                requestSingleInstanceLock: () => calls.push("lock") > 0,
+                quit: () => calls.push("quit"),
+            },
+            spawn(command, args, options) {
+                calls.push("launch");
+                if (scenario === "throw") throw new Error("denied");
+                const child = new EventEmitter();
+                child.unref = () => calls.push("ready");
+                setImmediate(() => {
+                    assert.ok(fs.existsSync(backup) && fs.existsSync(marker));
+                    if (scenario === "error") return child.emit("error", new Error("denied"));
+                    if (scenario === "exit") return child.emit("exit", 0);
+                    const ok = updater.confirmLaunch(marker, scenario === "success" ? command : file,
+                                                     "2", options.env.CINESORT_RESTART_ATTEMPT);
+                    assert.ok(fs.existsSync(backup));
+                    if (!ok) child.emit("exit", 1);
+                });
+                return child;
+            },
+        };
+        require("node:vm").runInNewContext(section("let handingOff =", "// ──") +
+            section("const BACKEND_STOP_TIMEOUT_MS =", 'app.on("before-quit"'), context);
+        const run = restart();
+        assert.deepEqual(calls, ["drain"]);
+        assert.equal((await restart()).ok, false);
+        backend.emit("close");
+        const success = scenario === "success";
+        assert.equal((await run).ok, success);
+        assert.deepEqual(calls, ["drain", "release", "launch", ...(success
+            ? ["ready", "quit"] : ["lock", "recover", "report"])]);
+        assert.equal(fs.readFileSync(target, "utf8"), success ? "new" : "old");
+        fs.accessSync(target, fs.constants.X_OK);
+        assert.ok(!fs.existsSync(backup) && !fs.existsSync(marker));
+    });
+}
+
+test("tray hides ordinary closes but lets intentional quit finish after drain", async () => {
+    const app = new EventEmitter();
+    const mainWindow = new EventEmitter();
+    let hidden = 0;
+    mainWindow.hide = () => hidden++;
+    const context = { app, mainWindow, trayEnabled: true, handingOff: false,
+        pyProc: null, quitting: false };
+    require("node:vm").runInNewContext(section('mainWindow.on("close",', 'mainWindow.on("closed",')
+        + desktop.slice(desktop.indexOf("const BACKEND_STOP_TIMEOUT_MS =")), context);
+    const event = { preventDefault() {} };
+    mainWindow.emit("close", event);
+    assert.equal(hidden, 1);
+    app.emit("before-quit", event);
+    mainWindow.emit("close", event);
+    assert.equal(hidden, 1);
+});
+
+test("timeout waits for the failed launcher to exit", async () => {
+    const child = new EventEmitter();
+    let stopped = false;
+    child.kill = () => setImmediate(() => {
+        stopped = true;
+        child.emit("exit", null);
+    });
+    await assert.rejects(updater.superviseLaunch(() => child, "unused", {}, "unused", 10), /timed out/);
+    assert.ok(stopped);
+});
+
+test("opening a retained legacy backup restores an unusable target", t => {
+    const dir = tmpdir();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const target = path.join(dir, "CineSort.AppImage");
+    const backup = target + ".backup";
+    const marker = path.join(dir, "pending-restart.json");
+    fs.writeFileSync(target, "broken");
+    fs.writeFileSync(backup, "working");
+    fs.writeFileSync(marker, JSON.stringify({ version: "2", target, backup }));
+    updater.confirmLaunch(marker, backup, "1");
+    assert.equal(fs.readFileSync(target, "utf8"), "working");
+    assert.ok(!fs.existsSync(marker));
+});
+
+test("external install is announced once and the shell keeps restart state", () => {
+    const messages = [];
+    let read;
+    const context = {
+        app: { getVersion: () => "1" }, pendingRestart: null,
+        ipcMain: { handle: (channel, fn) => { assert.equal(channel, "update:pending"); read = fn; } },
+        fromOwnPage: event => event.own, fs: { readFileSync: () => '{"version":"2"}' },
+        path, process: { resourcesPath: "/test" },
+        mainWindow: { webContents: { send: (...args) => messages.push(args) } },
+    };
+    require("node:vm").runInNewContext(section("let updatePromptShown", "function findCwd"), context);
+    assert.equal(read({ own: true }), null);
+    context.checkInstalledVersionChanged();
+    context.checkInstalledVersionChanged();
+    assert.equal(messages.length, 1);
+    assert.equal(read({ own: false }), null);
+    assert.deepEqual(structuredClone(read({ own: true })), { latest: "2", running: "1", mode: "relaunch" });
+    context.pendingRestart = { latest: "3", mode: "spawn", target: "/private", backup: "/backup" };
+    assert.deepEqual(structuredClone(read({ own: true })), { latest: "3", running: "1", mode: "spawn" });
+});
+
+test("desktop help hands only named destinations to the OS browser", async () => {
+    const opened = [], handlers = {};
+    const context = { ipcMain: { handle: (key, fn) => { handlers[key] = fn; } },
+        shell: { openExternal: url => opened.push(url) }, fromOwnPage: event => event.own,
+        process: { arch: 'x64', env: { APPIMAGE: '/example' } }, pickAsset: updater.pickAsset };
+    require("node:vm").runInNewContext(section("const HELP_LINKS", "// ── Update download")
+        + section("function detectPackageType", 'ipcMain.handle("update:download"'), context);
+    const open = handlers['shell:openHelp'], own = { own: true };
+    for (const name of ['tmdb', 'omdb', 'acoustid', 'releases']) assert.ok(await open(own, name, '2.0.0'));
+    assert.equal(await open({}, 'tmdb'), false);
+    assert.equal(await open(own, 'unknown'), false);
+    assert.deepEqual(opened, ['https://www.themoviedb.org/settings/api', 'https://www.omdbapi.com/apikey.aspx',
+        'https://acoustid.org/new-application', 'https://github.com/aiulian25/cinesort/releases/tag/v2.0.0']);
+    assert.equal(handlers['update:supports'](own, ['other.rpm']), false);
+    assert.equal(handlers['update:supports'](own, ['CineSort.AppImage']), true);
+});
+
+test("tray Open recreates one window on the running backend and then focuses it", () => {
+    const windows = [];
+    const context = {
+        mainWindow: null, trayEnabled: true, quitting: false, handingOff: false,
+        backendUp: true, pyProc: {}, PORT: 49123, getIconPath: () => null,
+        path, __dirname, checkInstalledVersionChanged() {}, console,
+        BrowserWindow: class extends EventEmitter {
+            constructor(options) { super(); windows.push(this); this.options = options; }
+            isDestroyed() { return false; }
+            isMinimized() { return false; }
+            show() {}
+            focus() { this.focused = true; }
+            async loadURL(url) { this.url = url; }
+        },
+    };
+    require("node:vm").runInNewContext(section("function createMainWindow(", "app.whenReady()")
+        + section("function showMainWindow()", "function buildTrayMenu"), context);
+    context.showMainWindow();
+    windows[0].emit("closed");
+    context.showMainWindow();
+    context.showMainWindow();
+    assert.equal(windows.length, 2);
+    assert.equal(windows[1].url, "http://127.0.0.1:49123");
+    assert.equal(windows[1].options.webPreferences.sandbox, true);
+    assert.ok(windows[1].focused);
+    assert.equal(windows[1].listenerCount("focus"), 1);
+});
+
+test("AppImage registration respects system installs and packaged icon dimensions", t => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "cinesort-icons-"));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    const icons = path.join(home, "usr/share/icons/hicolor");
+    const resourcesPath = path.join(home, "resources");
+    const sizes = [16, 24, 32, 48, 64, 96, 128, 256, 512];
+    for (const size of sizes) {
+        const dir = path.join(icons, size + "x" + size, "apps");
+        fs.mkdirSync(dir, { recursive: true });
+        fs.copyFileSync(path.join(__dirname, "../../build/icons", size + "x" + size + ".png"),
+            path.join(dir, "cinesort.png"));
+    }
+    let system = false;
+    const context = {
+        path, os: { homedir: () => home }, console, __dirname: path.join(home, "electron"),
+        process: { resourcesPath, env: { APPIMAGE: path.join(home, ".local/bin/CineSort.AppImage") } },
+        hasFuse2: () => true, desktopExecArg: updater.desktopExecArg, execFileSync() {},
+        fs: { ...fs, existsSync: file => file.startsWith(home) ? fs.existsSync(file) : system },
+    };
+    fs.mkdirSync(resourcesPath);
+    fs.writeFileSync(path.join(resourcesPath, "CineSort.png"), "fallback");
+    require("node:vm").runInNewContext(section("function installDesktopEntry()", "// Shown the instant"), context);
+    context.installDesktopEntry();
+    const launcher = path.join(home, ".local/share/applications/cinesort.desktop");
+    assert.match(fs.readFileSync(launcher, "utf8"), /Exec=.*CineSort\.AppImage/);
+    for (const size of sizes) {
+        const png = fs.readFileSync(path.join(home, ".local/share/icons/hicolor",
+            size + "x" + size, "apps/cinesort.png"));
+        assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [size, size]);
+    }
+    system = true;
+    context.installDesktopEntry();
+    assert.ok(!fs.existsSync(launcher));
+});

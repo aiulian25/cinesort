@@ -1028,3 +1028,65 @@ def test_codes_with_no_sentence_of_their_own_are_worded():
     assert decisions.explain([decisions.NEEDS_REVIEW, decisions.TRACK_CLAIMED_TWICE]) == (
         "The file could not be placed for certain. Another file was placed on the same track.")
     assert decisions.explain(["not a code"]) == ""
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("missing", ["failure", "empty", "untitled"])
+def test_incomplete_rival_cannot_prove_a_unique_show(monkeypatch, reverse, missing):
+    class Incomplete(TwoOffices):
+        async def get_tv_season(self, tv_id, season):
+            if tv_id == UK and season == 2:
+                if missing == "failure":
+                    raise ValueError("season unavailable")
+                if missing == "empty":
+                    return []
+                return [Episode14(season=2, episode=3, title="")]
+            return await super().get_tv_season(tv_id, season)
+
+    files = [office_file(2, "Diversity Day"), office_file(3, "Health Care", season=2)]
+    # Ranking sorts by year. Reverse the actual comparison order as well.
+    shows = ((US, 2001), (UK, 2005)) if reverse else ((UK, 2001), (US, 2005))
+    answer, _ = match_offices(monkeypatch, files[::-1] if reverse else files,
+                              Incomplete(shows=shows))
+    assert chosen_show(answer) == ASK
+    candidates = {c["id"]: c for c in answer["selections"][0]["candidates"]}
+    assert candidates[US]["title_agreements"] == 2
+    assert candidates[UK]["title_disagreements"] == 1
+    assert candidates[UK]["incomplete_seasons"] == [2]
+    if missing == "failure":
+        assert answer["provider_failures"][0]["provider"] == "tmdb"
+    assert all(not r["matched"] for r in answer["results"])
+
+
+def test_an_unchecked_fourth_lookalike_keeps_the_prompt(monkeypatch):
+    files = [office_file(2, "Diversity Day"), office_file(3, "Health Care")]
+    shows = ((UK, 2001), (US, 2005), (3, 2008), (4, 2010))
+    titles = {**OFFICE_EPISODES, 3: OFFICE_EPISODES[UK], 4: OFFICE_EPISODES[US]}
+    answer, provider = match_offices(monkeypatch, files, TwoOffices(titles, shows))
+    assert chosen_show(answer) == ASK
+    assert len(provider.season_calls) == main.MAX_VERIFIED_CANDIDATES
+
+
+def test_tvmaze_comparison_failure_keeps_evidence(monkeypatch):
+    class Maze:
+        async def get_episodes(self, show_id):
+            if show_id == UK:
+                raise ValueError("unavailable")
+            return await TwoOffices().get_tv_season(show_id, 1)
+
+    monkeypatch.setattr(main, "tvmaze", Maze())
+    provider_cache.clear()
+    prompt = {"source": "tvmaze", "total_candidates": 2,
+              "candidates": [{"id": i, "name": "The Office"} for i in (US, UK)]}
+    files = [office_file(2, "Diversity Day"), office_file(3, "Health Care")]
+    outcome = {"provider_failures": [], "source_errors": {}}
+    assert asyncio.run(main._verified_by_titles(prompt, files, "{n}", outcome, {})) is None
+    assert outcome["provider_failures"][0]["provider"] == "tvmaze"
+    assert prompt["candidates"][0]["title_agreements"] == 2
+    assert prompt["candidates"][1]["incomplete_seasons"] == [1]
+
+
+def test_show_name_alone_cannot_identify_an_episode(monkeypatch):
+    row = series_result(monkeypatch, 2005, "Fresh.Unique.Title.mkv", episode=None)
+    assert not row["matched"] and not row.get("new_path")
+    assert row["metadata"]["show_id"]

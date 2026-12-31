@@ -32,8 +32,8 @@ from typing import Optional
 
 # Locks live beside history.json, so two instances pointed at different data
 # directories are genuinely independent and two pointed at the same one are
-# not. The library lock covers a rename batch; the history lock covers one
-# read-modify-write of the log.
+# not. Always acquire library before history. Rename, recovery and Undo
+# retain both through history persistence and journal completion.
 LIBRARY_LOCK_NAME = "library.lock"
 HISTORY_LOCK_NAME = "history.lock"
 
@@ -185,7 +185,8 @@ class FileLock:
     (the Docker image's /data volume is).
     """
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, required: bool = False):
+        self.required = required
         self.path = Path(path)
         self.unsupported = False
         self._warned = False
@@ -197,7 +198,9 @@ class FileLock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             handle = open(self.path, "a+")
         except OSError:
-            # Nowhere to put the lock file; proceed rather than fail the work.
+            if self.required:
+                raise
+            # Other stores retain their existing best-effort behavior.
             yield False
             return
         try:
@@ -239,11 +242,11 @@ class FileLock:
 
 
 def library_lock(data_dir: Path) -> FileLock:
-    return FileLock(Path(data_dir) / LIBRARY_LOCK_NAME)
+    return FileLock(Path(data_dir) / LIBRARY_LOCK_NAME, required=True)
 
 
 def history_lock(history_file: Path) -> FileLock:
-    return FileLock(Path(history_file).parent / HISTORY_LOCK_NAME)
+    return FileLock(Path(history_file).parent / HISTORY_LOCK_NAME, required=True)
 
 
 def store_lock(store_file: Path) -> FileLock:

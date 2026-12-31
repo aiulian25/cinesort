@@ -327,13 +327,14 @@ def test_changing_the_template_keeps_the_position_the_order_corrected(client, mo
 
 # ── CS-020: a corrected file keeps its correction through a template edit ─
 
-def test_editing_the_template_does_not_restore_the_detected_range(client, monkeypatch):
+def test_editing_the_template_does_not_restore_the_detected_range(client, monkeypatch, tmp_path):
     """The file says E01-E02; a person chose E03-E04. Re-planning renders the
     chosen run — it used to be possible only by re-detecting, which brought
     the wrong range back."""
     from tests.test_match_overrides import SeasonsTMDb, choice, numbered
 
     monkeypatch.setattr(main, "tmdb", SeasonsTMDb())
+    monkeypatch.chdir(tmp_path)
     file = numbered(1, episode_end=2, correction=choice((1, 3), (1, 4)))
     matched = run_match(files=[file], datasource="tmdb", template=SERIES_TEMPLATE)["results"][0]
     assert "S01E03-E04" in matched["new_name"]
@@ -345,10 +346,11 @@ def test_editing_the_template_does_not_restore_the_detected_range(client, monkey
     assert plan["new_name"] == "Breaking Bad S01E03-E04.mkv"
 
 
-def test_a_corrected_single_episode_replans_without_the_files_old_range_end(client, monkeypatch):
+def test_a_corrected_single_episode_replans_without_the_files_old_range_end(client, monkeypatch, tmp_path):
     from tests.test_match_overrides import SeasonsTMDb, choice, numbered
 
     monkeypatch.setattr(main, "tmdb", SeasonsTMDb())
+    monkeypatch.chdir(tmp_path)
     file = numbered(1, episode_end=2, correction=choice((2, 1)))
     matched = run_match(files=[file], datasource="tmdb", template=SERIES_TEMPLATE)["results"][0]
 
@@ -475,3 +477,87 @@ def test_a_relative_path_is_still_checked_the_long_way(client, tmp_path, monkeyp
     row = planned_row(client, Path("../../etc/passwd"))
 
     assert "restricted to the configured roots" in row["error"]
+
+
+@pytest.mark.parametrize("source", ["tvmaze", "tmdb", "omdb"])
+@pytest.mark.parametrize("external", [None, "tt0903747"])
+def test_tvmaze_id_survives_replan_and_replay(client, monkeypatch, source, external):
+    from types import SimpleNamespace
+    from app.api.tvmaze import TVMazeShow, TVMazeEpisode
+
+    async def search(query):
+        return [TVMazeShow(169, "Breaking Bad", 2008, imdb_id=external)]
+
+    async def episodes(show_id):
+        return [TVMazeEpisode(1, 1, "Pilot")]
+
+    monkeypatch.setattr(main.tvmaze, "search_shows", search)
+    monkeypatch.setattr(main.tvmaze, "get_episodes", episodes)
+    template = "{n} [{id}] [tmdbid-{tmdbid}] [imdbid-{imdbid}]"
+    live = run_match(files=[episode_file()], datasource=source, template=template)["results"][0]
+    meta = live["metadata"]
+    assert meta["datasource"] == "tvmaze" and meta["fallback"] == (source != "tvmaze")
+    assert "[169]" in live["new_name"]
+    _, planned = replan(client, live["original"], episode_file(), meta, template)
+    assert planned["new_name"] == live["new_name"]
+    for naming in (None, live["naming"]):
+        entry = SimpleNamespace(metadata=main._history_metadata(meta), naming=naming,
+                                destination=live["new_path"])
+        bindings, _, _ = main._reapply_inputs(entry, template)
+        assert str(bindings["id"]) == "169" and not bindings.get("tmdbid")
+        assert bindings.get("imdbid", "") == (external or "")
+    remembered = main._row_from_store(episode_file(), {"metadata": meta, "saved": "now",
+                                      "evidence": "renamed"}, "{n} [{id}]", None)
+    assert "[169]" in remembered["new_name"]
+
+
+def test_legacy_tvmaze_missing_id_requires_rematch_only_for_id(client):
+    meta = {"show": "Show", "datasource": "tvmaze", "imdbid": "tt1234567"}
+    _, held = replan(client, episode_file()["path"], episode_file(), meta, "{n} {id}")
+    assert "again" in held["error"]
+    _, ok = replan(client, episode_file()["path"], episode_file(), meta, "{n} {imdbid}")
+    assert ok["new_name"] == "Show tt1234567.mkv"
+
+
+@pytest.mark.parametrize("meta,expected", [
+    ({"datasource": "tmdb", "show": "Show", "show_id": "42", "imdbid": "tt1"}, "42"),
+    ({"datasource": "tmdb", "title": "Film", "tmdbid": "31", "imdbid": "tt2"}, "31"),
+    ({"datasource": "omdb", "title": "Film", "imdbid": "tt3"}, "tt3"),
+])
+def test_provider_record_ids_for_other_sources(meta, expected):
+    assert main.bindings_from_metadata(meta)["id"] == expected
+
+
+@pytest.mark.parametrize("kind", ["regular", "remapped", "imported"])
+def test_replay_after_edit(client, tmp_path, monkeypatch, kind):
+    (tmp_path / "A").mkdir()
+    (tmp_path / "B").mkdir()
+    monkeypatch.setattr(main, "history", main.RenameHistory(tmp_path / "history.json"))
+    monkeypatch.setenv("CINESORT_DATA_DIR", str(tmp_path))
+    source = tmp_path / "Breaking.Bad.S01E01.mkv"
+    source.write_bytes(b"film")
+    file = episode_file(str(source))
+    live = run_match(files=[file], datasource="tmdb", selected_show_id=1396,
+                     selected_show_name="Breaking Bad", template=SERIES_TEMPLATE,
+                     output_dir=str(tmp_path / "A"))["results"][0]
+    assert live["matched"]
+    template = "{n} [{vf}]"
+    base = tmp_path / "B"
+    row = {"original": str(source), "file": dict(file, video_format="1080p"),
+           "metadata": live["metadata"], "naming": live["naming"]}
+    if kind == "remapped":
+        row["metadata"] = dict(row["metadata"], show="Another")
+    planned = client.post("/api/plan", json={"rows": [row], "template": template,
+                           "output_dir": str(base)}).json()["rows"][0]
+    if kind == "imported":
+        fixed = dict(row, path=planned["new_path"], naming=planned["naming"], metadata=None)
+        planned = client.post("/api/plan", json={"rows": [fixed], "template": SERIES_TEMPLATE}
+                              ).json()["rows"][0]
+    title = "Another" if kind == "remapped" else "Breaking Bad"
+    assert planned["new_path"] == str(base / f"{title} [1080p].mkv")
+    op = {**row, **planned, "template": template}
+    assert client.post("/api/rename", json={"operations": [op], "action": "move"}).json()["success"]
+    saved = main.history.get_recent()[0]
+    assert saved.naming["base"] == str(base)
+    replay = client.post("/api/history/reapply", json={"id": saved.id, "template": template})
+    assert replay.json()["unchanged"]

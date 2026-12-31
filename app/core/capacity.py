@@ -63,7 +63,7 @@ class Destination:
         None is a real answer and the caller must show it as one: "unknown"
         and "yes" are not the same promise.
         """
-        if self.free is None:
+        if self.free is None or self.device is None or self.unknown_files:
             return None
         return self.bytes_needed <= self.free
 
@@ -124,7 +124,7 @@ def operation_cost(source: Path, destination: Path, action: str,
     The SOURCE is always asked about itself: a link, or a file mounted into
     its folder, is not on its folder's filesystem.
     """
-    if action == "rename":
+    if action in ("rename", "test"):
         return IN_PLACE, 0
     if action in ("hardlink", "symlink", "reflink"):
         # A link or a clone is a directory entry. Both hardlink and reflink
@@ -138,7 +138,7 @@ def operation_cost(source: Path, destination: Path, action: str,
         except OSError:
             return UNKNOWN, 0
 
-    if action == "move":
+    if action in ("move", "keeplink"):
         source_device = device_of(source)
         target_device = (folder_device(destination.parent) if folder_device
                          else device_of(destination))
@@ -205,8 +205,24 @@ def forecast(operations: list, action: str) -> dict:
             entry.unknown_files += 1
             unknown_total += 1
 
+    # Folders on a common device compete for one pool. Unknown devices
+    # cannot safely be combined. Keep the lowest reported availability.
+    pools = {}
+    for folder in destinations.values():
+        key = folder.device if folder.device is not None else folder.path
+        if key not in pools:
+            pools[key] = Destination(path=folder.path, device=folder.device,
+                                     free=folder.free, total=folder.total)
+        pool = pools[key]
+        pool.files += folder.files
+        pool.bytes_needed += folder.bytes_needed
+        pool.unknown_files += folder.unknown_files
+        pool.free = (min(pool.free, folder.free)
+                     if pool.free is not None and folder.free is not None else None)
+
     return {
         "action": action,
+        "devices": [_as_dict(pool) for pool in pools.values()],
         "destinations": [_as_dict(d) for d in destinations.values()],
         "bytes_needed": sum(d.bytes_needed for d in destinations.values()),
         "unknown_files": unknown_total,

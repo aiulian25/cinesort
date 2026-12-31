@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from app import __version__
+from app.api import retry
 
 
 API_BASE = "https://musicbrainz.org/ws/2"
@@ -32,7 +33,7 @@ MIN_REQUEST_INTERVAL = 1.0   # seconds — MusicBrainz hard rate limit
 # without that header.
 BUSY_STATUS = 503
 MAX_BUSY_RETRIES = 2
-MAX_RETRY_AFTER = 5.0        # seconds — the longest wait it is allowed to ask for
+MAX_RETRY_AFTER = retry.MAX_RETRY_AFTER
 
 
 @dataclass
@@ -69,6 +70,7 @@ class MBTrack:
     recording_id: Optional[str] = None
     length_ms: Optional[int] = None
     artist: Optional[str] = None     # differs from the album artist on compilations
+    release_track_id: Optional[str] = None
 
 
 @dataclass
@@ -194,6 +196,7 @@ def _medium_from(payload: dict, *, with_tracks: bool) -> MBMedium:
                 number=str(track.get("number") or track.get("position") or ""),
                 title=track.get("title") or recording.get("title") or "",
                 recording_id=recording.get("id"),
+                release_track_id=track.get("id"),
                 length_ms=track.get("length") or recording.get("length"),
                 artist=_credit_name(track.get("artist-credit")) or None,
             ))
@@ -208,13 +211,9 @@ def _medium_from(payload: dict, *, with_tracks: bool) -> MBMedium:
 def _busy_wait(response: httpx.Response) -> Optional[float]:
     """Seconds to wait before asking again, when `response` is MusicBrainz
     saying it is busy and naming a wait; None for anything else."""
-    if response.status_code != BUSY_STATUS:
+    if response.status_code not in (BUSY_STATUS, 429):
         return None
-    try:
-        asked = float(response.headers.get("Retry-After", ""))
-    except ValueError:
-        return None
-    return min(max(asked, 0.0), MAX_RETRY_AFTER)
+    return retry.retry_after(response)
 
 
 class MusicBrainzClient:
@@ -234,6 +233,7 @@ class MusicBrainzClient:
         if wait > 0:
             await asyncio.sleep(wait)
         try:
+            retry.check_ready("musicbrainz")
             return await self._client.get(url, params=params)
         finally:
             self._last_request = time.monotonic()
@@ -242,14 +242,16 @@ class MusicBrainzClient:
         """GET with the mandatory ≥1 s spacing between requests, repeated when
         the server says it is busy and says when to come back."""
         async with self._lock:
-            response = await self._spaced_get(url, params)
-            for _attempt in range(MAX_BUSY_RETRIES):
-                come_back_in = _busy_wait(response)
-                if come_back_in is None:
-                    break
-                await asyncio.sleep(come_back_in)
+            retry.check_ready("musicbrainz")
+            for attempt in range(MAX_BUSY_RETRIES + 1):
                 response = await self._spaced_get(url, params)
-            return response
+                delay = _busy_wait(response)
+                if delay is None:
+                    return response
+                retry.defer("musicbrainz", delay)
+                if delay > MAX_RETRY_AFTER or attempt == MAX_BUSY_RETRIES:
+                    return response
+                await asyncio.sleep(delay)
 
     async def search_recording(
         self,
@@ -346,8 +348,8 @@ class MusicBrainzClient:
     async def lookup_recording(self, recording_id: str) -> Optional[MBRecording]:
         """The recording with this MBID, or None when it is not one/not found.
 
-        A bad id is not an error worth a failed match: the caller falls back
-        to searching, which is what it would have done anyway.
+        Only an inferred tag may fall back to text search. A user choice
+        must be checked against the ID returned by MusicBrainz.
         """
         recording_id = (recording_id or "").strip()
         if len(recording_id) != self.MBID_LENGTH or not _looks_like_mbid(recording_id):
@@ -377,7 +379,7 @@ class MusicBrainzClient:
             score=100,
             album_is_studio=album_is_studio,
             exact=True,
-            recording_id=rec.get("id") or recording_id,
+            recording_id=rec.get("id"),
             release_id=release.get("id") if release else None,
             release_group_id=((release.get("release-group") or {}).get("id")
                               if release else None),

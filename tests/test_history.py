@@ -244,7 +244,7 @@ def test_undoing_an_upgrade_restores_both_files(tmp_path, monkeypatch):
     replay moves the incoming file back out of the way BEFORE restoring the
     original on top of it. Wrong order and the restore lands on an occupied
     destination."""
-    from app.core.renamer import RenameAction, execute_rename
+    from app.core.renamer import RenameAction, execute_rename, replacement_review
 
     library = tmp_path / "lib"
     library.mkdir()
@@ -254,7 +254,8 @@ def test_undoing_an_upgrade_restores_both_files(tmp_path, monkeypatch):
     destination = library / "Movie (2010).mkv"
     destination.write_bytes(b"old 720p")
 
-    result = execute_rename(incoming, destination, RenameAction.MOVE, replace_existing=True)
+    review = replacement_review(incoming, destination, RenameAction.MOVE)
+    result = execute_rename(incoming, destination, RenameAction.MOVE, replace_existing=review)
     assert result.success and result.parked
 
     store = RenameHistory(tmp_path / "h.json")
@@ -284,7 +285,7 @@ def record(store, result, batch_id="b1", entry_id="op"):
         id=entry_id, timestamp="2026-11-03T10:00:00", action=result.action.value,
         original=str(result.original), destination=str(result.destination),
         success=result.success, batch_id=batch_id,
-        noop=result.noop, identity=result.identity,
+        noop=result.noop, identity=result.identity, source_identity=result.source_identity,
     )])
     return entry_id
 
@@ -789,8 +790,8 @@ def test_the_export_says_which_naming_schema_each_row_carries(store, monkeypatch
 
     rows = list(main._history_rows(store.get_recent(10)))
 
-    assert rows[0][-1] == "naming_version"
-    versions = {row[0]: row[-1] for row in rows[1:]}
+    assert rows[0][17] == "naming_version"
+    versions = {row[0]: row[17] for row in rows[1:]}
     assert versions["with"] == str(main.NAMING_SNAPSHOT_VERSION)
     assert versions["without"] == ""
 
@@ -890,3 +891,149 @@ def test_a_store_failure_during_undo_does_not_fail_the_undo(tmp_path, monkeypatc
     undone = asyncio.run(main.undo_batch("batch-9"))
 
     assert undone["success"] == 1 and Path(sources[0]).is_file()
+
+
+def test_retained_stage_survives_journal_recovery(store, tmp_path, monkeypatch):
+    import errno
+    from app.core.renamer import RenameAction
+
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.write_bytes(b"complete")
+    replace = os.replace
+
+    def deny(staged, destination):
+        if Path(destination) == target:
+            raise PermissionError(errno.EACCES, "permission denied")
+        replace(staged, destination)
+
+    monkeypatch.setattr(os, "replace", deny)
+    results, _ = main._rename_sync([{"original": str(source), "new_path": str(target)}],
+                                   RenameAction.MOVE, "batch", {"current": 0}, journal=store.journal)
+    assert not results[0]["success"]
+    retained = results[0]["retained_path"]
+    assert results[0]["failure_phase"] == "commit"
+    assert store.recover()
+    monkeypatch.setattr(main, "history", RenameHistory(store.history_file))
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
+    row = client.get("/api/history").json()["history"][0]
+    assert row["retained_path"] == retained and row["failure_phase"] == "commit"
+    assert retained in row["error"] and not row["success"]
+    assert not store.undo(row["id"])[0]
+    assert Path(retained).read_bytes() == b"complete"
+
+
+@pytest.mark.parametrize("action", ["move", "rename", "copy"])
+def test_final_plan_replays_actual_root_tag_and_suffix(tmp_path, monkeypatch, store, action):
+    monkeypatch.setattr(main, "history", store)
+    monkeypatch.setenv("CINESORT_DATA_DIR", str(tmp_path))
+    source = tmp_path / "incoming.eng.srt"
+    source.write_bytes(b"caption")
+    target = tmp_path / "B"
+    target.mkdir()
+    base = tmp_path if action == "rename" else target
+    template = "{n} [{vf}]"
+    (base / "Film [1080p].en.srt").write_bytes(b"occupied")
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
+    row = {"original": str(source), "file": {"video_format": "1080p"},
+           "metadata": {"title": "Film"}, "unique": True, "naming": snapshot(tmp_path / "A")}
+    planned = client.post("/api/plan", json={"rows": [row], "template": template,
+                          "action": action, "output_dir": str(target)}).json()["rows"][0]
+    assert planned["new_name"] == "Film [1080p].en (2).srt"
+    assert planned["naming"]["base"] == str(base)
+    assert planned["naming"]["bindings"]["vf"] == "1080p"
+    op = {**row, **planned, "template": template, "is_subtitle": True}
+    result = client.post("/api/rename", json={"operations": [op], "action": action}).json()
+    assert result["success"] == 1
+    saved = store.get_recent()[0]
+    same = reapply({"id": saved.id, "template": template}).json()
+    assert same["unchanged"] and same["action"] == action
+    changed = reapply({"id": saved.id, "template": "{n} New", "output_dir": str(tmp_path / "C")}).json()
+    assert changed["new_name"] == "Film New.en (2).srt"
+    assert changed["naming"]["base"] == str(tmp_path if action == "rename" else tmp_path / "C")
+
+
+def test_legacy_snapshot_with_wrong_base_requires_local_choice(recorded):
+    row = recorded(naming_extra={"version": 1, "base": "/old"})
+    assert reapply({"id": row.id, "template": FOLDER_TEMPLATE}).status_code == 409
+
+
+def test_health_during_reverse_move_and_history_save(tmp_path, store, monkeypatch):
+    import asyncio
+    import shutil
+    import time
+    from app.core.renamer import RenameAction, execute_rename
+
+    source = tmp_path / "old.mkv"
+    source.write_bytes(b"movie")
+    operation = record(store, execute_rename(source, tmp_path / "new.mkv", RenameAction.MOVE))
+    monkeypatch.setattr(main, "history", store)
+    stages = []
+
+    def slow(fn):
+        def delayed(*args, **kwargs):
+            stages.append(fn.__name__)
+            time.sleep(.15)
+            stages.clear()
+            return fn(*args, **kwargs)
+        return delayed
+
+    import errno
+    rename = os.rename
+
+    def cross_device(src, dst, *args, **kwargs):
+        if Path(src) == tmp_path / "new.mkv" and Path(dst) == source:
+            raise OSError(errno.EXDEV, "cross-device move")
+        return rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "rename", cross_device)
+    monkeypatch.setattr(shutil, "move", slow(shutil.move))
+    monkeypatch.setattr(store, "_save", slow(store._save))
+
+    async def run():
+        request = asyncio.create_task(main.undo_operation(operation))
+        seen = set()
+        while not request.done():
+            assert (await main.health())["status"] == "ok"
+            seen.update(stages)
+            await asyncio.sleep(.01)
+        assert (await request)["success"]
+        assert {"move", "_save"} <= seen
+
+    asyncio.run(run())
+    assert source.read_bytes() == b"movie"
+    assert sum(e.action == "undo" for e in store.get_recent(10)) == 1
+
+
+def test_csv_reports_retained_outcomes_and_preserves_column_order(store, monkeypatch):
+    monkeypatch.setattr(main, "history", store)
+    legacy = dict(id="legacy", timestamp="2020-01-01", action="copy", original="a",
+                  destination="b", success=True)
+    store.history_file.write_text(json.dumps([legacy]))
+    detail = 'Link refused, "missing"\nsecond line'
+    store.add_batch([
+        entry(id="partial", action="keeplink", partial=detail),
+        entry(id="noop", noop=True),
+        entry(id="undo", undone_at="2026-09-07", partial=detail),
+        entry(id="reverse", action="undo"),
+        entry(id="failed", success=False, failure_phase="restore", error='bad, "file"',
+              retained_path="/hold/a,b", watch_rule="@rule"),
+    ])
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
+    api = {row["id"]: row for row in client.get("/api/history").json()["history"]}
+    reader = csv.DictReader(io.StringIO(client.get("/api/history/export.csv").text))
+    assert reader.fieldnames == (
+        "id timestamp action original destination success error batch_id template datasource "
+        "confidence title year season episode tmdbid imdbid naming_version "
+        "outcome partial noop undone_at failure_phase retained_path watch_rule").split()
+    rows = {row["id"]: row for row in reader}
+    assert {key: row["outcome"] for key, row in rows.items()} == {
+        "legacy": "success", "partial": "partial", "noop": "noop", "undo": "undone",
+        "reverse": "success", "failed": "failed"}
+    assert rows["reverse"]["action"] == "undo"
+    assert rows["partial"]["success"] == "True"
+    assert rows["undo"]["partial"] == detail
+    assert rows["failed"]["watch_rule"] == "'@rule"
+    for key, row in rows.items():
+        for field in ("partial", "noop", "error", "undone_at", "failure_phase", "retained_path"):
+            value = api[key][field]
+            assert row[field] == ("" if value is None else str(value))

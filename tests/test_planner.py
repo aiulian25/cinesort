@@ -21,7 +21,7 @@ from conftest import LOOPBACK_BASE_URL, LOOPBACK_CLIENT          # noqa: E402
 
 import app.main as main                          # noqa: E402
 from app.core import planner                     # noqa: E402
-from app.core.renamer import RenameAction, execute_rename   # noqa: E402
+from app.core.renamer import RenameAction, execute_rename, replacement_review   # noqa: E402
 
 MOVIE = {"title": "Inception", "year": 2010, "datasource": "tmdb"}
 
@@ -105,7 +105,10 @@ def test_replace_consent_covers_a_file_but_not_a_folder(tmp_path):
         return [{"original": str(source), "new_path": str(destination),
                  "replace_existing": True}]
 
-    assert planner.find_conflicts(ops(taken), RenameAction.MOVE) == []
+    reviewed = ops(taken)
+    conflict = planner.find_conflicts(reviewed, RenameAction.MOVE)[0]
+    reviewed[0]["replacement_review"] = conflict["replacement_review"]
+    assert planner.find_conflicts(reviewed, RenameAction.MOVE) == []
     assert planner.find_conflicts(ops(folder), RenameAction.MOVE)[0]["type"] == "file_exists"
 
 
@@ -272,7 +275,8 @@ def test_a_dry_run_honours_replace_consent_but_not_for_a_folder(tmp_path):
     folder = tmp_path / "folder.mkv"
     folder.mkdir()
 
-    assert execute_rename(source, taken, RenameAction.TEST, replace_existing=True).success
+    review = replacement_review(source, taken, RenameAction.TEST)
+    assert execute_rename(source, taken, RenameAction.TEST, replace_existing=review).success
     assert not execute_rename(source, folder, RenameAction.TEST,
                               replace_existing=True).success
 
@@ -347,8 +351,8 @@ def test_rename_asks_for_a_fresh_plan_and_records_its_template():
     """Static, not runtime — the browser run is that — but it fails if Rename
     goes back to trusting paths drawn under earlier settings."""
     body = function_body("async function doRename()")
-    assert body.index("await refreshPlan()") < body.index('api("/api/rename"')
-    assert "template: plan.template," in body
+    assert body.index("await refreshPlan()") < body.index('jobRequest(job, "/api/rename"')
+    assert "template: m.naming?.template || plan.template," in body
     assert "template: elTemplate.value" not in body
 
 
@@ -521,3 +525,124 @@ def test_a_destination_that_became_occupied_is_found_by_the_next_plan(client, tm
     # And the rename itself still refuses, whatever any plan said.
     refused = execute_rename(source, library / "Inception (2010).mkv", RenameAction.MOVE)
     assert refused.success is False and source.exists()
+
+
+def test_replace_review_is_specific_to_paths_versions_and_action(client, tmp_path):
+    source = tmp_path / "incoming.mkv"
+    source.write_bytes(b"incoming")
+    target = tmp_path / "Inception (2010).mkv"
+    target.write_bytes(b"old")
+    row = movie_row(source, replace_existing=True)
+
+    def conflicts(root=tmp_path, **settings):
+        return plan(client, [row], output_dir=str(root), **settings)["conflicts"]
+
+    proof = conflicts()[0]["replacement_review"]
+    row["replacement_review"] = proof
+    assert not conflicts()
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / target.name).hardlink_to(target)
+    (tmp_path / "Inception.mkv").hardlink_to(target)
+    assert conflicts(other) and conflicts(template="{n}") and conflicts(action="copy")
+    assert not execute_rename(source, target, RenameAction.COPY, replace_existing=proof).success
+    source.write_bytes(b"changed incoming")
+    assert conflicts()[0]["incoming"]["size"] == len(b"changed incoming")
+    row["replacement_review"] = conflicts()[0]["replacement_review"]
+    target.write_bytes(b"changed occupant")
+    assert conflicts()
+    op = dict(row, new_path=str(target))
+    response = client.post("/api/rename", json={"operations": [op], "action": "move"})
+    assert response.status_code == 200, response.text
+    assert not response.json()["results"][0]["success"]
+    assert target.read_bytes() == b"changed occupant" and source.exists()
+    assert not list(tmp_path.glob("*.replaced-*"))
+    op["replacement_review"] = conflicts()[0]["replacement_review"]
+    response = client.post("/api/rename", json={"operations": [op], "action": "move"})
+    assert response.json()["results"][0]["success"]
+    assert target.read_bytes() == b"changed incoming"
+    assert next(tmp_path.glob("*.replaced-*")).read_bytes() == b"changed occupant"
+
+
+@pytest.mark.parametrize("action", list(RenameAction))
+@pytest.mark.parametrize("kind", ["regular", "folder", "link", "dangling", "alias", "same"])
+@pytest.mark.parametrize("approve", [False, True])
+def test_occupied_destination_agrees_with_writer(tmp_path, monkeypatch, action, kind, approve):
+    if action == RenameAction.REFLINK:
+        # Exercise the real occupancy and staging path independently of CoW support.
+        import shutil
+        monkeypatch.setattr("app.core.renamer._reflink_copy", shutil.copyfile)
+    source = tmp_path / "source"
+    source.write_bytes(b"incoming")
+    target = source if kind == "same" else tmp_path / "target"
+    if kind == "regular":
+        target.write_bytes(b"old")
+    elif kind == "folder":
+        target.mkdir()
+    elif kind == "link":
+        target.symlink_to(source)
+    elif kind == "dangling":
+        target.symlink_to(tmp_path / "absent")
+    elif kind == "alias":
+        target.hardlink_to(source)
+
+    noop = kind == "same" or (kind == "alias" and action == RenameAction.HARDLINK)
+    replaceable = kind == "regular" and action != RenameAction.RENAME
+    op = {"original": str(source), "new_path": str(target)}
+    conflicts = planner.find_conflicts([op], action)
+    assert bool(conflicts) == (not noop)
+    if conflicts:
+        assert bool(conflicts[0]["replacement_review"]) == replaceable
+    review = replacement_review(source, target, action) if approve else None
+    op.update(replace_existing=approve, replacement_review=review)
+    allowed = noop or (approve and replaceable)
+    assert bool(planner.find_conflicts([op], action)) == (not allowed)
+    result = execute_rename(source, target, action, replace_existing=review)
+    assert result.success == allowed and result.noop == noop
+    if not allowed or noop or action == RenameAction.TEST:
+        assert not list(tmp_path.glob("*.replaced-*"))
+        assert source.read_bytes() == b"incoming"
+    else:
+        assert result.parked.read_bytes() == b"old"
+
+
+def test_suffix_avoids_destination_link_but_preserves_source_link_noop(tmp_path):
+    source = tmp_path / "file.mkv"
+    source.touch()
+    link = tmp_path / "alias.mkv"
+    link.symlink_to(source)
+    assert planner.unique_destination(source, link, RenameAction.MOVE, set(),
+                                      planner.occupied_on_disk) == tmp_path / "alias (2).mkv"
+    result = execute_rename(link, source, RenameAction.MOVE)
+    assert result.noop and source.exists() and link.is_symlink()
+
+
+@pytest.mark.parametrize("stem", ["x" * 251, "猫" * 83 + "ab"])
+def test_unique_limit_preserves_extension_and_replay_suffix(client, tmp_path, stem):
+    wanted = tmp_path / (stem + ".mkv")
+    wanted.write_bytes(b"old")
+    source = tmp_path / "incoming.mkv"
+    source.write_bytes(b"new")
+    for n in range(2, 10):
+        planner.suffixed(wanted, n).write_bytes(b"taken")
+    result = plan(client, [{"original": str(source), "path": str(wanted),
+                            "selected": True, "unique": True}])
+    [row] = result["rows"]
+    assert row["new_name"].endswith(" (10).mkv")
+    assert len(row["new_name"].encode()) <= 255
+    assert row["naming"]["suffix"] == 10
+    assert planner.suffixed(wanted, row["naming"]["suffix"]).name == row["new_name"]
+
+
+def test_manual_overlong_component_is_a_plan_error(client, tmp_path):
+    row = {"original": str(tmp_path / "in.mkv"), "path": str(tmp_path / ("a" * 256) / "out.mkv")}
+    [result] = plan(client, [row])["rows"]
+    assert "255" in result["error"]
+    with pytest.raises(ValueError, match="255"):
+        main._validate_plan([{"original": row["original"], "new_path": row["path"]}], RenameAction.MOVE)
+
+
+def test_long_subtitle_suffix_keeps_the_language(tmp_path):
+    path = planner.suffixed(tmp_path / ("x" * 248 + ".en.srt"), 2)
+    assert path.name.endswith(".en (2).srt")
+    assert len(path.name.encode()) == 255

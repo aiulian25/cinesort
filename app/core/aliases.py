@@ -28,7 +28,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from app.core.config import config_file, write_private
+from app.core.config import config_file, preserve_before_rewrite, write_private
 from app.core.jobs import STORE_LOCK_TIMEOUT, store_lock
 from app.core.matcher import normalize
 
@@ -132,17 +132,17 @@ def _clean(entry) -> Optional[dict]:
     name = entry.get("name")
     identifier = entry.get("id")
 
-    if media not in ALIAS_MEDIA:
+    if not isinstance(media, str) or media not in ALIAS_MEDIA:
         return None
-    if datasource not in ALIAS_SOURCES[media]:
+    if not isinstance(datasource, str) or datasource not in ALIAS_SOURCES[media]:
         return None
     if not isinstance(name, str) or not name.strip():
         return None
-    if not isinstance(identifier, (int, str)) or not str(identifier).strip():
+    if type(identifier) not in (int, str) or not str(identifier).strip():
         return None
 
     year = entry.get("year")
-    if not isinstance(year, int):
+    if type(year) is not int:
         year = None
 
     return {
@@ -155,13 +155,17 @@ def _clean(entry) -> Optional[dict]:
     }
 
 
-def load_aliases() -> dict:
+def load_aliases(*, writing=False) -> dict:
     f = aliases_file()
     if not f.is_file():
         return {}
     try:
         raw = json.loads(f.read_text(encoding="utf-8"))
-    except Exception:
+    except OSError:
+        if writing:
+            raise
+        return {}
+    except (ValueError, RecursionError):
         return {}   # malformed file degrades to no aliases, never a crash
     if not isinstance(raw, dict):
         return {}
@@ -180,6 +184,14 @@ def _write(aliases: dict) -> None:
     which failed the whole match that was trying to remember a pick."""
     f = aliases_file()
     f.parent.mkdir(parents=True, exist_ok=True)
+
+    def recognized(raw):
+        if any(k in raw and not isinstance(raw[k], dict) for k in ("schema", "version")):
+            raise OSError("Unsupported aliases format. Open it with a compatible CineSort.")
+        return len(raw) <= MAX_ALIASES and all(
+            key and _clean(row) == row and row is not None for key, row in raw.items())
+
+    preserve_before_rewrite(f, recognized)
     write_private(f, json.dumps(aliases, indent=2))
 
 
@@ -202,7 +214,7 @@ def save_alias(clean_name: str, media_type: str, year: Optional[int],
     cleaned["saved"] = datetime.now().isoformat(timespec="seconds")
 
     with _write_lock():
-        aliases = load_aliases()
+        aliases = load_aliases(writing=True)
         aliases.pop(key, None)          # re-insert at the end: newest last
         aliases[key] = cleaned
         while len(aliases) > MAX_ALIASES:
@@ -216,7 +228,7 @@ def forget_alias(key: str) -> bool:
     key, which may be given un-normalized. True when something was removed."""
     candidates = [key] if is_context_key(key) else [key, alias_key(key)]
     with _write_lock():
-        aliases = load_aliases()
+        aliases = load_aliases(writing=True)
         target = next((k for k in candidates if k in aliases), None)
         if target is None:
             return False

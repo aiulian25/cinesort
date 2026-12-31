@@ -14,19 +14,30 @@ Exit codes: 0 success · 1 error · 2 partial (something unmatched or failed) ·
 3 ambiguous (a group needs --show-id / --movie-id).
 """
 
+import sys
+
+if sys.version_info < (3, 11):
+    sys.exit("CineSort requires Python 3.11 or later.")
+
 import argparse
 import asyncio
 import contextlib
+import functools
 import json
-import sys
 import uuid
 from pathlib import Path
 from typing import Optional
+
+# Packaged launchers execute this absolute file under isolated Python.
+# Import from the installation while relative arguments stay in the caller's cwd.
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app import __version__
 from app import main as backend
 from app.core import decision, plan_io, planner, scope
 from app.core.jobs import Busy
+from app.core.history import HistoryCommitError
 from app.core.renamer import RenameAction
 
 EXIT_OK = 0
@@ -89,6 +100,29 @@ def _resolve_input_path(raw: str, action: str) -> Path:
 
 # ── scan ──────────────────────────────────────────────────────────────────
 
+def _command(handler):
+    """Keep diagnostics (including interactive prompts) off JSON stdout."""
+    @functools.wraps(handler)
+    def run(args):
+        args.document = None
+        with _json_safe_stdout(args.json):
+            try:
+                code = handler(args)
+            except (Exception, KeyboardInterrupt) as exc:
+                reason = ("Interrupted." if isinstance(exc, KeyboardInterrupt)
+                          else backend._sanitize_error(exc))
+                _err(reason)
+                args.document = {"error": reason}
+                code = EXIT_ERROR
+        if args.json:
+            document = args.document if args.document is not None else {
+                "error": "Command failed. See stderr.", "exit_code": code}
+            _out(json.dumps(document, indent=2, default=str))
+        return code
+    return run
+
+
+@_command
 def cmd_scan(args) -> int:
     target = _resolve_input_path(args.path, "Scanning")
     data = backend._scan_dir_sync(str(target), not args.no_recursive,
@@ -96,7 +130,7 @@ def cmd_scan(args) -> int:
     files = data["files"]
 
     if args.json:
-        _out(json.dumps(data, indent=2, default=str))
+        args.document = data
         return EXIT_OK
 
     if not files:
@@ -117,7 +151,7 @@ def cmd_scan(args) -> int:
 
 # ── match ─────────────────────────────────────────────────────────────────
 
-def _match(args) -> tuple[dict, int]:
+def _match(args, *, scanned=None) -> tuple[dict, int]:
     """Scan + match. Returns (response, exit_code) using the same response
     shape as POST /api/match."""
     target = _resolve_input_path(args.path, "Scanning")
@@ -134,6 +168,8 @@ def _match(args) -> tuple[dict, int]:
         _note("No media files found.", args.json)
         return {"results": [], "conflicts": [], "source_errors": {}}, EXIT_OK
 
+    if scanned is not None:
+        scanned.update((f["path"], f) for f in scan["files"])
     request = backend.MatchRequest(
         files=scan["files"],
         datasource=args.datasource,
@@ -176,16 +212,19 @@ def _print_candidates(data: dict, as_json: bool) -> None:
               f"  ({candidate.get('year') or '?'})"
               + (f"  --movie-source {provider}" if provider else ""), as_json)
     if total and total > shown:
-        _note(f"  … {total - shown} more not shown; narrow the name or pick one above.",
+        _note(f"  … {total - shown} more local choices not shown; narrow the name or pick one above.",
               as_json)
+    if data.get("tmdb_more_available"):
+        _note("  TMDb reports more search results. Only the first page was fetched.", as_json)
 
 
+@_command
 def cmd_match(args) -> int:
     with _json_safe_stdout(args.json):
         data, code = _match(args)
 
     if args.json:
-        _out(json.dumps(data, indent=2, default=str))
+        args.document = data
         if code == EXIT_AMBIGUOUS:
             _print_candidates(data, True)
         return code
@@ -233,10 +272,12 @@ def _confirm(prompt: str) -> bool:
         return False
 
 
+@_command
 def cmd_rename(args) -> int:
     with _json_safe_stdout(args.json):
         data, code = _match(args)
     if code == EXIT_AMBIGUOUS:
+        args.document = data
         _print_candidates(data, args.json)
         return code
 
@@ -297,6 +338,9 @@ def cmd_rename(args) -> int:
             _out(f"  left in place: {Path(left['original']).name}\n      {left['reason']}")
 
     if not operations:
+        args.document = {"action": action.value, "batch_id": None,
+                         **backend.operation_counts([]), "held": held,
+                         "held_files": held_files, "results": [], "sidecar_errors": []}
         _note(f"Nothing to rename ({held} file(s) left in place).", args.json)
         return EXIT_PARTIAL if held else EXIT_OK
 
@@ -309,46 +353,47 @@ def cmd_rename(args) -> int:
             _out(f"  {Path(op['original']).name}\n      → {op['new_path']}")
 
     if not args.yes and not _confirm(f"Proceed with {action.value}? [y/N] "):
+        args.document = {"error": "Aborted.", "aborted": True}
         _note("Aborted.", args.json)
         return EXIT_ERROR
-
-    # Same reconciliation the server does at startup: a batch the desktop app
-    # or a previous CLI run left unfinished has files on disk whose history
-    # rows are still only in the journal.
-    for note in backend.history.recover():
-        _note(f"recovered from an interrupted run — {note}", args.json)
 
     batch_id = str(uuid.uuid4())
     # The same library claim the UI and the watcher take. The CLI is a second
     # process, so the in-process coordinator cannot see it: without this, a
     # `cinesort rename` and a desktop rename interleave over one library.
     try:
-        results, history_entries = backend._rename_sync(
+        for note in backend.history.recover():
+            _note(f"recovered from an interrupted run — {note}", args.json)
+        results, _ = backend._rename_sync(
             operations, action, batch_id,
             {"current": 0, "total": len(operations), "file": ""},
-            None, backend.history.journal, backend.history.library)
+            store=backend.history)
+    except HistoryCommitError as exc:
+        _err(str(exc))
+        return EXIT_ERROR
     except Busy as exc:
         _err(f"Nothing was renamed: {exc}")
         return EXIT_ERROR
     except (OSError, ValueError) as exc:
         _err(f"Nothing was renamed: {exc}")
         return EXIT_ERROR
-    if history_entries:
-        backend.history.add_batch(history_entries)
     backend._remember_renamed(operations, results, action)
 
     sidecar_errors: list = []
     if args.write_sidecars and action != RenameAction.TEST:
         sidecar_errors = asyncio.run(backend._write_batch_sidecars(operations, results))
 
-    succeeded = sum(1 for r in results if r["success"])
-    payload = {"action": action.value, "batch_id": batch_id, "total": len(results),
-               "success": succeeded, "failed": len(results) - succeeded,
+    counts = backend.operation_counts(results)
+    succeeded = counts["success"]
+    for result in results:
+        if result.get("partial"):
+            _err(f"  {result['original']}: {result['partial']}")
+    payload = {"action": action.value, "batch_id": batch_id, **counts,
                "held": held, "held_files": held_files, "results": results,
                "sidecar_errors": sidecar_errors}
 
     if args.json:
-        _out(json.dumps(payload, indent=2, default=str))
+        args.document = payload
     else:
         for r in results:
             if not r["success"]:
@@ -357,12 +402,12 @@ def cmd_rename(args) -> int:
         for error in sidecar_errors:
             _err(f"  sidecar: {error}")
 
-    return EXIT_OK if succeeded == len(results) and not held else EXIT_PARTIAL
+    return EXIT_OK if succeeded == len(operations) and not held else EXIT_PARTIAL
 
 
 # ── watch ─────────────────────────────────────────────────────────────────
 
-async def _watch_once(settle_seconds: float) -> None:
+async def _watch_once(settle_seconds: float, rules=None) -> list:
     """One pass over every enabled rule.
 
     The backend acts on a file whose fingerprint has been unchanged for
@@ -371,42 +416,53 @@ async def _watch_once(settle_seconds: float) -> None:
     `settle_seconds` apart. Skipping the wait would either do nothing at all or
     defeat the half-finished-download guard.
     """
-    rules = [rule for rule in backend.load_watches() if rule.get("enabled", True)]
+    if rules is None:
+        rules = backend.enabled_rules(backend.load_watches())
+    outcomes = []
     if not rules:
-        return
+        return outcomes
     polls = backend._watch_settle_polls() + 1
     for poll in range(polls):
         if poll and settle_seconds > 0:
             await asyncio.sleep(settle_seconds)
         for rule in rules:
-            await backend._watch_one(rule)
+            outcomes.extend(await backend._watch_one(rule))
         if settle_seconds <= 0:
             break
+    return outcomes
 
 
+@_command
 def cmd_watch(args) -> int:
     if not args.once:
         _err("Only --once is supported: the always-on loop belongs to the server "
              "(run the app, or schedule this command from cron/systemd).")
         return EXIT_ERROR
 
-    rules = [rule for rule in backend.load_watches() if rule.get("enabled", True)]
+    rules = backend.enabled_rules(backend.load_watches())
     if not rules:
+        args.document = {"rules": 0, "log": [], "outcomes": []}
         _note("No enabled watch rules.", args.json)
         return EXIT_OK
 
-    before = len(backend._watch_log)
-    with _json_safe_stdout(args.json):
-        asyncio.run(_watch_once(args.settle_seconds))
-    entries = backend._watch_log[before:]
+    previous = list(backend._watch_log)
+    outcomes = asyncio.run(_watch_once(args.settle_seconds, rules))
+    entries = [entry for entry in backend._watch_log if all(entry is not old for old in previous)]
 
     if args.json:
-        _out(json.dumps({"rules": len(rules), "log": entries}, indent=2, default=str))
+        args.document = {"rules": len(rules), "log": entries, "outcomes": outcomes}
     else:
         for entry in entries:
             _out(f"  {entry['ts']}  {entry['folder']}: {entry['message']}")
         if not entries:
             _out(f"  {len(rules)} rule(s) checked, nothing to do.")
+    statuses = {item["status"] for item in outcomes}
+    if "error" in statuses:
+        return EXIT_ERROR
+    if "ambiguous" in statuses:
+        return EXIT_AMBIGUOUS
+    if statuses.intersection({"retry", "exhausted", "retained", "held", "partial"}):
+        return EXIT_PARTIAL
     return EXIT_OK
 
 
@@ -444,6 +500,7 @@ def _add_match_options(parser: argparse.ArgumentParser) -> None:
 
 # ── portable plans ────────────────────────────────────────────────────────
 
+@_command
 def cmd_export_plan(args) -> int:
     """Match, then write the result as a document instead of renaming."""
     target = _resolve_input_path(args.path, "Scanning")
@@ -452,16 +509,17 @@ def cmd_export_plan(args) -> int:
         _err(f"Source root is not a folder: {source_root}")
         return EXIT_ERROR
 
+    scanned = {}
     with _json_safe_stdout(True):
-        data, code = _match(args)
+        data, code = _match(args, scanned=scanned)
     if code == EXIT_AMBIGUOUS:
+        args.document = data
         _print_candidates(data, args.json)
         return code
 
     destination = Path(args.destination).expanduser() if args.destination else None
-    # /api/match answers with `results`, not with the scan rows: every result
-    # names the file it is about, which is all a plan row needs.
-    files = [{"path": result["original"], "filename": result["filename"]}
+    # The matcher can reorder rows. Carry the scan evidence by source path.
+    files = [scanned.get(result["original"], {"path": result["original"]})
              for result in data["results"]]
     try:
         document = plan_io.build_plan(
@@ -475,12 +533,17 @@ def cmd_export_plan(args) -> int:
     text = json.dumps(document, indent=2, default=str)
     if args.out:
         Path(args.out).expanduser().write_text(text, encoding="utf-8")
+        args.document = {"out": args.out, "counts": document["counts"],
+                         "skipped": document["skipped"]}
         _note(f"Wrote {document['counts']['rows']} row(s) to {args.out}", args.json)
+    elif args.json:
+        args.document = document
     else:
         _out(text)
-    return EXIT_OK
+    return EXIT_PARTIAL if document["skipped"] else code
 
 
+@_command
 def cmd_import_plan(args) -> int:
     """Read a plan and report what it would do here. Renames nothing."""
     source_root = Path(args.source_root).expanduser()
@@ -489,6 +552,9 @@ def cmd_import_plan(args) -> int:
         return EXIT_ERROR
     destination = Path(args.destination).expanduser() if args.destination else None
 
+    if destination is not None and not destination.is_dir():
+        _err(f"Destination is not a folder: {destination}")
+        return EXIT_ERROR
     try:
         document = plan_io.parse_plan(Path(args.plan).expanduser().read_text(encoding="utf-8"))
         resolved = plan_io.resolve_plan(document, source_root, destination)
@@ -497,7 +563,7 @@ def cmd_import_plan(args) -> int:
         return EXIT_ERROR
 
     if args.json:
-        _out(json.dumps(resolved, indent=2, default=str))
+        args.document = resolved
     else:
         for entry, match in zip(resolved["files"], resolved["matches"]):
             if entry["state"] != "ok":
@@ -579,16 +645,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[list] = None) -> int:
     args = build_parser().parse_args(argv)
-    try:
-        return args.func(args)
-    except KeyboardInterrupt:
-        _err("Interrupted.")
-        return EXIT_ERROR
-    except Exception as exc:
-        # _sanitize_error strips provider key params: a failing TMDb URL must
-        # not put the user's API key into a cron mail or a CI log.
-        _err(backend._sanitize_error(exc))
-        return EXIT_ERROR
+    return args.func(args)
 
 
 if __name__ == "__main__":

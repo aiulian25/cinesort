@@ -63,7 +63,8 @@ find_system_python() {
 
     if [ -n "$want_ver" ]; then
         for pre in $prefixes; do
-            if trusted="$(resolve_trusted_executable "$pre/python$want_ver")"; then
+            if trusted="$(resolve_trusted_executable "$pre/python$want_ver")" &&
+               "$trusted" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
                 echo "$trusted"; return 0
             fi
         done
@@ -74,16 +75,17 @@ find_system_python() {
     # missed Python 3.14 on Fedora 44). Executed only once trusted.
     for pre in $prefixes; do
         trusted="$(resolve_trusted_executable "$pre/python3")" || continue
-        if "$trusted" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
+        if "$trusted" -I -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
             echo "$trusted"; return 0
         fi
     done
 
     # Last resort: explicit versioned names (covers systems where python3
-    # itself is <3.9 but a newer versioned interpreter is installed).
-    for minor in 20 19 18 17 16 15 14 13 12 11 10 9; do
+    # itself is <3.11 but a newer versioned interpreter is installed).
+    for minor in 20 19 18 17 16 15 14 13 12 11; do
         for pre in $prefixes; do
-            if trusted="$(resolve_trusted_executable "$pre/python3.$minor")"; then
+            if trusted="$(resolve_trusted_executable "$pre/python3.$minor")" &&
+               "$trusted" -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
                 echo "$trusted"; return 0
             fi
         done
@@ -115,8 +117,8 @@ if [ -d "$VENV" ]; then
     SYS_PY=$(find_system_python "$VENV_VER" || true)
 
     if [ -z "$SYS_PY" ]; then
-        echo "WARNING: CineSort could not find Python 3.9+ on this system." >&2
-        echo "         Install Python 3.9 or later, then re-run this setup:" >&2
+        echo "WARNING: CineSort could not find Python 3.11+ on this system." >&2
+        echo "         Install Python 3.11 or later, then re-run this setup:" >&2
         echo "           deb:  sudo dpkg --configure cinesort" >&2
         echo "           rpm:  sudo dnf reinstall cinesort   (or just relaunch the app)" >&2
     else
@@ -176,36 +178,7 @@ fi
 # ─────────────────────────────────────────────────────────────────────────────
 
 # ── Headless CLI launcher ────────────────────────────────────────────────────
-# The CLI is the same Python package the app already ships; it just needs the
-# bundled interpreter and the right cwd. A generated shim keeps that knowledge
-# in the packaging layer instead of inside the application.
-CLI_BIN=/usr/bin/cinesort-cli
-if [ -x /opt/CineSort/resources/venv/bin/python3 ]; then
-  cat > "$CLI_BIN" <<'CLI_EOF'
-#!/bin/sh
-# CineSort headless CLI — installed by the cinesort package.
-#
-# The interpreter is CHOSEN, not assumed. This used to exec the bundled venv
-# unconditionally, so on a machine where that venv cannot run the app — a
-# different Python minor version, or an arm64 install carrying the build
-# machine's x86_64 extensions — the window worked (it had rebuilt a runtime in
-# the user's home) and the CLI died on an ImportError. Same order and same
-# check as the app: the user-local rebuild first, because it only exists when
-# the bundled one could not be used, and each candidate must import what the
-# backend imports before it is used. Mirrors electron/runtime.js.
-cd /opt/CineSort/resources/app || exit 1
-for py in "$HOME/.local/share/cinesort/venv/bin/python3" \
-          /opt/CineSort/resources/venv/bin/python3; do
-  [ -x "$py" ] || continue
-  "$py" -c 'import pydantic_core, uvicorn, httpx, fastapi' 2>/dev/null || continue
-  exec "$py" -m app.cli "$@"
-done
-echo "cinesort-cli: no usable Python runtime." >&2
-echo "Launch the CineSort app once so it can build its runtime, then retry." >&2
-exit 1
-CLI_EOF
-  chmod 755 "$CLI_BIN"
-fi
+install -m 755 /opt/CineSort/resources/cinesort-cli /usr/bin/cinesort-cli
 
 # Refresh icon cache and desktop database
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then

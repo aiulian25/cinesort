@@ -10,13 +10,16 @@ are left as they were, so reverting is deleting the correction. What it
 names is checked on the server each time it is used.
 
   * bound to a provider and a show — positions mean nothing without them;
-  * bound to the file it was made for by that file's size, so a file
+  * bound to the file it was made for by a scan-time version, so a file
     replaced since does not inherit a choice made for another;
   * one episode, or one continuous run within a season: that is all a
     filename can say. Anything else is held, with the reason.
 """
 
+from pathlib import Path
 from typing import Optional
+
+from app.core import scope
 
 PROVIDERS = ("tmdb", "tvmaze")
 MAX_SHOW_ID_LENGTH = 64
@@ -59,7 +62,9 @@ def clean(raw) -> Optional[dict]:
     positions = [_position(item) for item in listed]
     if None in positions:
         return None
+    version = raw.get("version")
     return {
+        **({"version": version} if isinstance(version, str) and 0 < len(version) <= 160 else {}),
         "datasource": datasource,
         "show_id": show_id,
         "positions": [list(position) for position in sorted(set(positions))],
@@ -67,9 +72,21 @@ def clean(raw) -> Optional[dict]:
     }
 
 
-def made_for(correction: dict, file_size) -> bool:
-    """Is this still the file the correction was made for?"""
-    return correction["size"] is None or correction["size"] == file_size
+def file_version(info) -> str:
+    """Keep inode and nanosecond precision through browser JSON."""
+    return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+
+
+def made_for(correction: dict, path: Path) -> bool:
+    """Compare with disk, never with a second copy of the scan response."""
+    if not scope.permits(path):
+        return False
+    try:
+        info = path.stat()
+    except (OSError, ValueError):
+        return False
+    return (correction["size"] == info.st_size
+            and correction.get("version") == file_version(info))
 
 
 def label(position) -> str:

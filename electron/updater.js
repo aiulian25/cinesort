@@ -378,6 +378,7 @@ function verifyFile(file, { expectedSize, digest } = {}) {
  *  that can be launched.
  */
 function replaceExecutable(source, target, { mode = 0o755 } = {}) {
+    if (fs.existsSync(target + ".backup")) throw new Error("Previous update still awaiting confirmation.");
     const dir = path.dirname(target);
     const staged = openExclusive(dir, path.basename(target));
     fs.closeSync(staged.fd);
@@ -391,7 +392,6 @@ function replaceExecutable(source, target, { mode = 0o755 } = {}) {
     let backup = null;
     if (fs.existsSync(target)) {
         backup = `${target}.backup`;
-        fs.rmSync(backup, { force: true });
         fs.renameSync(target, backup);
     }
     try {
@@ -408,9 +408,8 @@ function replaceExecutable(source, target, { mode = 0o755 } = {}) {
 function restoreExecutable(backup, target) {
     try {
         if (!backup || !fs.existsSync(backup)) return false;
-        fs.rmSync(target, { force: true });
+        fs.chmodSync(backup, 0o755);
         fs.renameSync(backup, target);
-        fs.chmodSync(target, 0o755);
         return true;
     } catch {
         return false;
@@ -459,7 +458,70 @@ function stageStable(source, stablePath, markerPath, version) {
     fs.writeFileSync(markerPath, `${version}\n`, { mode: 0o644 });
 }
 
+// Called only after the authenticated backend and main page have loaded.
+// A supervised launch signals its parent. A deferred launch settles its own
+// marker, including markers left by older releases.
+function confirmLaunch(marker, image, version, attempt) {
+    if (!fs.existsSync(marker)) return !attempt;
+    const record = JSON.parse(fs.readFileSync(marker, "utf8"));
+    const { target, backup } = record;
+    if (!target || !path.isAbsolute(target) || (backup && backup !== target + ".backup"))
+        return false;
+    // Opening the retained backup is also an explicit recovery path for
+    // deferred updates whose replacement exists but cannot start.
+    if (!fs.existsSync(target) || (backup && image === backup)) {
+        if (!attempt && restoreExecutable(backup, target)) fs.unlinkSync(marker);
+        return false;
+    }
+    if (!image || version !== record.version ||
+        fs.realpathSync(image) !== fs.realpathSync(target)) return false;
+    if (attempt) {
+        if (!/^[a-f0-9]{32}$/.test(attempt)) return false;
+        fs.writeFileSync(marker + "." + attempt, "", { flag: "wx", mode: 0o600 });
+    } else {
+        if (backup) fs.rmSync(backup, { force: true });
+        fs.unlinkSync(marker);
+    }
+    return true;
+}
+
+function superviseLaunch(spawn, target, env, marker, timeout = 120000) {
+    const attempt = crypto.randomBytes(16).toString("hex");
+    const ready = marker + "." + attempt;
+    return new Promise((resolve, reject) => {
+        const child = spawn(target, [], { detached: true, stdio: "ignore",
+            env: { ...env, CINESORT_RESTART_ATTEMPT: attempt } });
+        let expired = false;
+        const poll = setInterval(() => {
+            if (expired || !fs.existsSync(ready)) return;
+            cleanup();
+            child.unref();
+            resolve();
+        }, 100);
+        const deadline = setTimeout(() => {
+            expired = true;
+            // Extract-and-run can have a wrapper and a backend in the group.
+            if (!child.pid) return child.kill("SIGKILL");
+            try { process.kill(-child.pid, "SIGKILL"); }
+            catch { child.kill("SIGKILL"); }
+        }, timeout);
+        function cleanup() {
+            clearInterval(poll);
+            clearTimeout(deadline);
+            child.removeListener("exit", exited);
+            try { fs.unlinkSync(ready); } catch { /* absent before readiness */ }
+        }
+        function exited(code) {
+            cleanup();
+            reject(new Error(expired ? "Startup timed out" : "Exited before readiness (" + code + ")"));
+        }
+        child.once("error", err => { cleanup(); reject(err); });
+        child.once("exit", exited);
+    });
+}
+
 module.exports = {
+    confirmLaunch, superviseLaunch,
     pickAsset, downloadAsset, verifyFile, stagingDir, openExclusive,
     normalizeDigest, requireMetadata, replaceExecutable, restoreExecutable,
     desktopExecArg, needsRestage, stageStable,

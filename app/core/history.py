@@ -8,12 +8,13 @@ import json
 import os
 import shutil
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime
 from typing import List, Optional
 from dataclasses import dataclass, asdict, fields as dataclass_fields
 
-from app.core.jobs import HISTORY_LOCK_TIMEOUT, history_lock, library_lock
+from app.core.jobs import HISTORY_LOCK_TIMEOUT, LIBRARY_LOCK_TIMEOUT, history_lock, library_lock
 from app.core.journal import Journal
 from app.core.renamer import describe_path
 from app.core.scope import OutsideRoots, require_pair
@@ -46,7 +47,7 @@ def _identity_matches(recorded: Optional[dict], current: Optional[dict]) -> bool
     outright. Both sides must be present: an absent path is a different
     question, answered by the caller's existence checks.
     """
-    if not recorded or not current:
+    if not isinstance(recorded, dict) or not recorded or not current:
         return False
     return all(current.get(key) == value for key, value in recorded.items())
 
@@ -146,6 +147,14 @@ class HistoryEntry:
     # for every entry written before this existed: a reapply says so rather
     # than inventing the missing values.
     naming: Optional[dict] = None
+    source_identity: Optional[dict] = None
+    retained_path: Optional[str] = None
+    failure_phase: Optional[str] = None
+    watch_rule: Optional[str] = None
+
+
+class HistoryCommitError(Exception):
+    """Operations ran, but their history could not be persisted."""
 
 
 class RenameHistory:
@@ -294,25 +303,44 @@ class RenameHistory:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(staged, self.history_file)
+            # Persist the directory entry before journal.saved can retire the batch.
+            directory = os.open(self.history_file.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            except OSError as exc:
+                if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+                    raise
+            finally:
+                os.close(directory)
         except OSError:
             staged.unlink(missing_ok=True)
             raise
     
-    def add_batch(self, operations: List[HistoryEntry]):
-        """Add a batch of rename operations to history.
+    @contextmanager
+    def transaction(self, label: str, timeout: float = LIBRARY_LOCK_TIMEOUT):
+        """Single ownership order shared by all journal and history writers."""
+        with self.library.hold(timeout, label):
+            with self.lock.hold(HISTORY_LOCK_TIMEOUT, "history write"):
+                yield
 
-        Once they are on disk the journal's copy of them is spent, so this is
-        also where a batch stops being recoverable — any caller that renames
-        gets that for free, rather than having to remember a second call.
-        """
-        with self.lock.hold(HISTORY_LOCK_TIMEOUT, "history write"):
-            entries = self._load()
-            entries.extend(operations)
-            # Keep only last 1000 entries to prevent file growth
-            entries = entries[-1000:]
-            self._save(entries)
+    def add_batch(self, operations: List[HistoryEntry]):
+        with self.transaction("history write", HISTORY_LOCK_TIMEOUT):
+            self.commit_locked(operations)
+
+    def commit_locked(self, operations: List[HistoryEntry]):
+        """Caller owns transaction(). Save before retiring any journal lines."""
+        entries = self._load()
+        entries.extend(operations)
+        # A rollback is a separate durable outcome. Recovery may have only
+        # the original (pre-rollback) snapshot of the parking operation.
+        restored = {e.id[5:]: e.timestamp for e in operations
+                    if e.success and e.action == "undo" and e.id.startswith("undo-")}
+        for entry in entries:
+            if entry.id in restored:
+                entry.undone_at = restored[entry.id]
+        self._save(entries[-1000:])
         self.journal.saved({op.batch_id for op in operations if op.batch_id})
-    
+
     def get_recent(self, limit: int = 50) -> List[HistoryEntry]:
         """Get recent rename operations."""
         entries = self._load()
@@ -417,6 +445,21 @@ class RenameHistory:
                 return False, (f"This entry predates undo identity checks, so CineSort "
                                f"cannot confirm {dest.name} is still the copy it made. "
                                f"Delete it manually if it is: {dest}")
+            if op.action != "symlink":
+                source = describe_path(orig)
+                target = describe_path(dest)
+                if (not source or source["kind"] != "file" or not source["inode"]
+                        or source != op.source_identity or not target
+                        or target["kind"] != "file" or target != op.identity):
+                    return False, (f"Cannot verify the original and copy are unchanged. "
+                                   f"Keeping {dest}")
+                if op.action == "hardlink":
+                    try:
+                        linked = source == target and orig.lstat().st_nlink >= 2
+                    except OSError:
+                        linked = False
+                    if not linked:
+                        return False, f"Cannot verify both hard links. Keeping {dest}"
             try:
                 dest.unlink()
             except OSError as e:
@@ -470,7 +513,7 @@ class RenameHistory:
 
     def undo(self, operation_id: str) -> tuple[bool, str]:
         """Undo a single rename operation. Returns (success, message)."""
-        with self.lock.hold(HISTORY_LOCK_TIMEOUT, "history write"):
+        with self.transaction("undo"):
             entries = self._load()
             op = next((e for e in entries if e.id == operation_id), None)
             if not op:
@@ -488,7 +531,7 @@ class RenameHistory:
         Returns [] when the batch id is unknown/has nothing undoable, else a
         per-entry list of {"id", "success", "message"}.
         """
-        with self.lock.hold(HISTORY_LOCK_TIMEOUT, "history write"):
+        with self.transaction("undo"):
             entries = self._load()
             ops = [
                 e for e in entries
@@ -515,6 +558,10 @@ class RenameHistory:
         visible failed row, because its state on disk is genuinely unknown and
         a failed row carries no authority to undo anything.
         """
+        with self.transaction("recovery"):
+            return self._recover_locked()
+
+    def _recover_locked(self) -> List[str]:
         notes: List[str] = []
         for batch in self.journal.unfinished():
             known = {entry.id for entry in self._load()}
@@ -528,9 +575,14 @@ class RenameHistory:
                         **{k: v for k, v in row.items() if k in fields}))
                 except TypeError:
                     continue   # missing a required field — the same tolerance _load has
+                known.add(restored[-1].id)
             for started in batch["interrupted"]:
+                operation_id = started.get("op") or str(uuid.uuid4())
+                if operation_id in known:
+                    continue
+                known.add(operation_id)
                 restored.append(HistoryEntry(
-                    id=started.get("op") or str(uuid.uuid4()),
+                    id=operation_id,
                     timestamp=started.get("ts") or datetime.now().isoformat(),
                     action="interrupted",
                     original=started.get("original", ""),
@@ -543,7 +595,7 @@ class RenameHistory:
             if not restored:
                 self.journal.saved([batch["batch"]])
                 continue
-            self.add_batch(restored)
+            self.commit_locked(restored)
             notes.append(
                 f"batch {batch['batch']}: recovered {len(batch['entries'])} "
                 f"recorded operation(s), {len(batch['interrupted'])} interrupted")
@@ -551,7 +603,7 @@ class RenameHistory:
 
     def clear_history(self):
         """Clear all history."""
-        with self.lock.hold(HISTORY_LOCK_TIMEOUT, "history write"):
+        with self.transaction("history clear"):
             self._save([])
 
 

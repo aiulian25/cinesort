@@ -260,13 +260,13 @@ def _reset_shared_state() -> None:
 @contextmanager
 def isolated(case: dict, root: Path):
     """The case's own providers, data directory, history and rename recorder.
-    Yields (provider call log, renamed source paths)."""
+    Yields (provider call log, submitted source/destination pairs)."""
     calls: list = []
     renamed: list = []
     catalogue = CATALOGUES[case["catalogue"]]
 
     def record_rename(ops, action, batch_id, progress, *args, **kwargs):
-        renamed.extend(op["original"] for op in ops)
+        renamed.extend((op["original"], op["new_path"]) for op in ops)
         return [{"original": op["original"], "new_path": op["new_path"],
                  "success": True} for op in ops], []
 
@@ -306,14 +306,20 @@ def _watched(case: dict, library: Path, renamed: list) -> dict:
         answered.update(await real_match(request, progress=progress, **kwargs))
         return answered
 
+    destination = library.parent / "organized" if case.get("separate_destination") else None
+    if destination:
+        destination.mkdir()
     rule = _clean({"folder": str(library), "template": case.get("template", DEFAULT_TEMPLATE),
+                   "output_dir": str(destination) if destination else "",
                    "datasource": case["datasource"], "action": "move"}, check_fs=False)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(main, "_match_files_impl", capturing_match)
         for _ in range(main._watch_settle_polls() + 1):
             asyncio.run(main._watch_one(rule))
-    automatic = {str(Path(path).resolve()) for path in renamed}
-    return {**answered, "automatic": automatic}
+    submitted = {str(Path(src).resolve()): dest for src, dest in renamed}
+    if len(submitted) != len(renamed):
+        raise ValueError("duplicate submitted source")
+    return {**answered, "automatic": set(submitted), "submitted": submitted}
 
 
 def _matched(case: dict, library: Path, relative_paths: list) -> dict:
@@ -371,6 +377,8 @@ def _row(result: dict, answered: dict, calls: list) -> dict:
         "prompt": path in prompted,
         "provider": metadata.get("datasource"),
         "id": _provider_id(metadata),
+        **{key: metadata.get(key) for key in
+           ("recording_id", "release_id", "disc", "track", "album", "artist")},
         "episodes": _episodes(result),
         # The name the file would get: a right record under a wrong name is
         # still a wrong destination.
@@ -393,9 +401,32 @@ def observe(case: dict, root: Path, reverse_files: bool = False) -> dict:
     with isolated(case, root) as (calls, renamed):
         answered = (_watched(case, library, renamed) if case["run"] == WATCH
                     else _matched(case, library, relative_paths))
-    rows = {str(Path(r["original"]).resolve().relative_to(library.resolve())):
-            _row(r, answered, calls) for r in answered.get("results") or []}
-    assert sorted(rows) == sorted(case["rows"]), "every file gets exactly one answer"
+    return _index_answers(case, library, answered, calls)
+
+
+def _index_answers(case, library, answered, calls):
+    results = answered.get("results") or []
+    sources = [str(Path(r["original"]).resolve()) for r in results]
+    expected = sorted(str((library / p).resolve()) for p in case["rows"])
+    if sorted(sources) != expected:
+        raise ValueError("every file must get exactly one answer")
+    submitted = answered.get("submitted", {})
+    if set(submitted) - set(sources):
+        raise ValueError("unexpected submitted source")
+    rows = {}
+    destinations = set()
+    for source, result in zip(sources, results):
+        row = _row(result, answered, calls)
+        row["submitted"] = source in submitted
+        if row["automatic"]:
+            target = Path(submitted.get(source, result["new_path"])).resolve()
+            if target in destinations:
+                raise ValueError("duplicate destination")
+            destinations.add(target)
+            row["destination"] = target.relative_to(library.parent.resolve()).as_posix()
+            if target != Path(result["new_path"]).resolve():
+                raise ValueError("submitted destination differs from the match")
+        rows[str(Path(source).relative_to(library.resolve()))] = row
     return rows
 
 

@@ -1,11 +1,4 @@
-# The gate that runs on someone else's machine.
-#
-# Deliberately small: the suites that exist today, on the Python the Docker
-# image uses, plus a build of that image from the tracked lock. A full
-# distro/architecture artifact matrix is the expensive half of this and is not
-# here yet — see FIX-029 in the audit. What this does buy is that a pull
-# request cannot be green while the regression suite is red, and that the
-# hash-pinned lock is proven installable before a release is cut from it.
+# Regression, artifact and dependency checks. No publication.
 name: CI
 
 on:
@@ -52,49 +45,47 @@ jobs:
         run: node --test tests/electron/*.test.js tests/frontend/*.test.js
 
   image:
-    name: Docker image builds and answers
-    runs-on: ubuntu-latest
+    name: Docker image ${{ matrix.runner }} / Python ${{ matrix.python }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        python: ["3.11", "3.12", "3.13"]
+    runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-
-      - name: Build from the tracked lock
-        run: docker build --build-arg PYTHON_VERSION=${{ env.PYTHON_VERSION }} -t cinesort:ci .
-
-      # Artifact smoke test: the CLI runs and the backend answers, with its
-      # state in a directory created for this run and thrown away after it.
-      - name: CLI starts
-        run: docker run --rm --entrypoint python cinesort:ci -m app.cli --version
-
-      - name: Backend answers with isolated state
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Build and check the CLI, health and entrypoint
         run: |
-          mkdir -p "$RUNNER_TEMP/cinesort-data"
-          docker run -d --rm --name cinesort-ci -p 8888:8888 \
-            -v "$RUNNER_TEMP/cinesort-data:/data" cinesort:ci
-          # The health check is served to loopback only, judged by where the
-          # connection comes from — so it is probed from INSIDE, as the
-          # image's own HEALTHCHECK does. From the runner the request arrives
-          # from the bridge gateway and is refused: that refusal is the
-          # v1.7.2 fix, not a failure.
-          for attempt in $(seq 1 30); do
-            docker exec cinesort-ci curl -fsS http://127.0.0.1:8888/api/health && break
-            sleep 2
-          done
-          docker exec cinesort-ci curl -fsS http://127.0.0.1:8888/api/health
-          # From outside, the API asks for a sign-in; the password the app
-          # generated on that first refusal is in the log, and signs in.
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8888/api/prefs)" = 401
-          password="$(docker logs cinesort-ci 2>&1 | sed -n 's/.*Sign-in password.*: //p' | tail -1)"
-          token="$(curl -fsS -H 'Content-Type: application/json' \
-            -d "{\"password\": \"$password\"}" http://127.0.0.1:8888/api/login \
-            | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
-          curl -fsS -H "X-CineSort-Token: $token" http://127.0.0.1:8888/api/prefs >/dev/null
-          docker stop cinesort-ci
+          image="cinesort:ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-${{ matrix.python }}-$RUNNER_ARCH"
+          docker build --build-arg PYTHON_VERSION=${{ matrix.python }} -t "$image" .
+          trap 'docker image rm "$image"' EXIT
+          tools/smoke_image.sh "$image"
+          tests/test_entrypoint.sh "$image"
 
-      # Identity and state handling, in real containers: invalid and root
-      # ids, a moved CINESORT_DATA_DIR, an unwritable volume, an explicit
-      # `user:`, and somebody else's files left alone.
-      - name: Entrypoint behaviour
-        run: tests/test_entrypoint.sh cinesort:ci
+  desktop:
+    name: Desktop ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, arch: x64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Build native packages and report their installed dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-venv rpm cpio squashfs-tools ruby-dev
+          gem install --user-install --no-document fpm
+          python3 -m venv .venv
+          .venv/bin/pip install --require-hashes -r requirements.lock
+          npm ci
+          npm run build -- --${{ matrix.arch }} --publish never
+          npm run verify:desktop -- --arch ${{ matrix.arch }}
 
   dependencies:
     name: Dependency inventory

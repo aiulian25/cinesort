@@ -402,3 +402,24 @@ def test_matching_an_album_computes_no_fingerprint_and_asks_acoustid_nothing(mon
 
     assert len(data["results"]) == 24
     assert len(catalogue.made("search_recording")) == 12      # the fallback is a title search
+
+
+def test_unavailable_acoustic_pick_does_not_search_the_filename(client, enabled, audio, monkeypatch):
+    answer = client.post("/api/music/identify", json={"files": [{"path": str(audio)}]}).json()
+    picked = answer["results"][0]["candidates"][0]["recording_id"]
+    searches = []
+
+    async def missing(recording_id):
+        return None
+
+    async def search(*args):
+        searches.append(args)
+        return []
+
+    monkeypatch.setattr(main, "cached", lambda key, factory: factory())
+    monkeypatch.setattr(main.mb, "lookup_recording", missing)
+    monkeypatch.setattr(main.mb, "search_recording", search)
+    response = client.post("/api/match", json={"selected_recording_id": picked,
+        "files": [{"path": str(audio), "filename": audio.name, "media_type": "music"}]})
+    assert response.status_code == 200
+    assert not searches and not response.json()["results"][0]["matched"]

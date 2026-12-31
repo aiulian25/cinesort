@@ -55,6 +55,9 @@ def isolated_config(monkeypatch, tmp_path):
     provider_cache.clear()
     monkeypatch.setattr(main, "tmdb", StubTMDb())
     monkeypatch.setattr(main, "omdb", StubOMDb())
+    from tests.test_matching_corpus import FakeTVmaze, FakeMusicBrainz
+    monkeypatch.setattr(main, "tvmaze", FakeTVmaze({}, []))
+    monkeypatch.setattr(main, "mb", FakeMusicBrainz({}, []))
     yield
     provider_cache.clear()
 
@@ -147,15 +150,23 @@ def test_a_remembered_show_matches_without_being_asked_again():
     assert result["new_name"] == "Breaking Bad - S01E01 - Pilot.mkv"
 
 
-def test_forgetting_restores_the_prompt():
+def test_forgetting_restores_the_prompt(monkeypatch):
     remember()
     assert run_match(files=[episode_file()], datasource="tmdb")["results"][0]["pinned"] is True
 
     forget_alias(BB_KEY)
+    from tests.test_match_overrides import AmbiguousShow
+
+    async def ambiguous(query, year=None):
+        results = [AmbiguousShow(1, 2001), AmbiguousShow(2, 2011)]
+        for item in results:
+            item.title = "Breaking Bad"
+        return results
+
+    monkeypatch.setattr(main.tmdb, "search_tv", ambiguous)
     after = run_match(files=[episode_file()], datasource="tmdb")
-    row = after["results"][0] if after.get("results") else None
-    if row is not None:
-        assert row.get("pinned") is not True
+    assert after["needs_selection"]
+    assert after["results"][0]["needs_selection"]
 
 
 def test_an_auto_match_is_never_remembered():
@@ -336,6 +347,7 @@ def test_a_music_only_match_never_reads_the_store(store_activity):
     run_match(files=[track], datasource="musicbrainz")
 
     assert store_activity["reads"] == 0
+    assert main.mb.calls == ["musicbrainz.search_recording"]
 
 
 def test_a_lone_subtitle_still_finds_its_remembered_show(store_activity):
@@ -468,3 +480,16 @@ def test_a_pick_that_overrode_the_id_stays_in_force_and_is_not_a_conflict(monkey
     assert again["pinned"] is True
     assert again["metadata"]["datasource"] == "omdb"
     assert (again["decision"], again["reason_codes"]) == ("confirmed", [])
+
+
+@pytest.mark.parametrize("bad", [{"media": []}, {"datasource": {}}, {"id": True}])
+def test_invalid_alias_keeps_neighbor_and_preserves_original(bad):
+    remember()
+    path = aliases_file()
+    rows = json.loads(path.read_text())
+    rows["bad"] = {**SERIES_ALIAS, **bad}
+    path.write_text(json.dumps(rows))
+    before = path.read_bytes()
+    assert list(load_aliases()) == [BB_KEY]
+    remember("Another")
+    assert any(p.read_bytes() == before for p in path.parent.glob("aliases.json.recovery-*"))

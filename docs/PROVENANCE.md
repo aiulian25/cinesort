@@ -31,7 +31,7 @@ media servers people run.
 
 What a reader can check in this tree:
 
-- `git ls-files` contains Python, JavaScript, shell and documentation only.
+- Tracked files include Python, JavaScript, shell, CSS, PNG assets and documentation.
   No vendored third-party source tree exists under `app/`, and no
   third-party source, resource or binary is redistributed in the packages
   except the dependencies inventoried in section 2.
@@ -51,7 +51,7 @@ These are dependencies installed from their publishers, and their licences trave
 | Electron (and its bundled Chromium and Node.js) | 43.8.7 | MIT (plus the licences of its own bundled components, in the package's `LICENSES.chromium.html`) | The shell the packages are built around |
 | The Python environment in `.venv` | see the table below | see the table below | `package.json` → `extraResources` copies the whole venv into every package |
 
-`electron-builder` (26.18, MIT) and the rest of `devDependencies` are build
+`electron-builder` (26.18.1, MIT) and the rest of `devDependencies` are build
 tools: `package.json` packs only `electron/**` and `app/**`, so nothing from
 `node_modules` reaches a user.
 
@@ -77,6 +77,8 @@ after changing `requirements.lock`.
 All are permissive and compatible with redistribution under this project's
 MIT licence; none is copyleft beyond MPL-2.0's file-level terms, which
 `certifi` satisfies as an unmodified dependency.
+
+Image figures below use the historical 284 MB baseline. An earlier record gave 276 MB and 481 MB with fpcalc. Exact revisions and platforms are unknown. These figures do not predict current build sizes.
 
 ### Deliberately not taken as a dependency
 
@@ -133,8 +135,8 @@ says what is missing and nothing else happens.
 
 | Tool | For | Licence | Why it is not bundled |
 |---|---|---|---|
-| `ffprobe` (FFmpeg) | FEAT-005, reading what a media file actually is | FFmpeg is LGPL-2.1-or-later, with GPL parts depending on build options — the user installs their distribution's build, so no licence travels with CineSort | Measured: the image goes 276 MB → **895 MB** |
-| `fpcalc` (Chromaprint) | FEAT-011, acoustic fingerprinting | MIT/Expat | Measured: the image goes 276 MB → **481 MB** |
+| `ffprobe` (FFmpeg) | FEAT-005, reading what a media file actually is | FFmpeg is LGPL-2.1-or-later, with GPL parts depending on build options — the user installs their distribution's build, so no licence travels with CineSort | Measured: the image goes 284 MB → **895 MB** |
+| `fpcalc` (Chromaprint) | FEAT-011, acoustic fingerprinting | MIT/Expat | Measured: the image goes 284 MB → **488 MB** |
 
 ### Optional native tool: fpcalc
 
@@ -145,7 +147,7 @@ is **MIT/Expat** — read from the Debian package's own
 It is **not bundled and not installed by the image**: the user installs it,
 and CineSort detects it at runtime. Nothing is redistributed, so no notice
 travels with CineSort. The measured reason for not installing it is in
-README.md ("Identify from audio"): 276 MB → 481 MB.
+README.md ("Identify from audio"): 284 MB → 488 MB.
 
 ## 3. Metadata providers
 
@@ -174,7 +176,4 @@ repository and covered by `LICENSE` (MIT, © 2026 Iulian).
 
 ## Keeping this file honest
 
-`tests/test_docs_consistency.py` fails when a module claims a source that
-this file does not record, so a new "ported from …" header cannot be added
-without an entry here. It does not and cannot check the licence questions
-above; those are for a person.
+`tests/test_docs_consistency.py` checks selected Python header phrases for module names here and checks locked distribution names in the Python table. It cannot verify origin, licences or measured sizes. Artifact checks separately compare installed versions against the lock.

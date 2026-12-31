@@ -369,3 +369,21 @@ def test_with_the_cache_off_a_match_keeps_nothing_either():
 
 def test_the_per_match_set_is_bounded():
     assert 300 < JOB_LOCAL_MAX_ENTRIES < 100_000
+
+
+def test_late_response_cannot_repopulate_running_job():
+    cache, old, fresh = TTLCache(ttl=60), Provider("old"), Provider("fresh")
+
+    @job_local
+    async def scenario():
+        old.release = asyncio.Event()
+        waiting = asyncio.create_task(cached(SEARCH, old.fetch, cache))
+        while not old.calls:
+            await asyncio.sleep(0)
+        cache.clear()
+        old.release.set()
+        assert await waiting == "old"
+        assert await cached(SEARCH, fresh.fetch, cache) == "fresh"
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+    assert fresh.calls == 1

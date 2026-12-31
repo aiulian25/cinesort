@@ -22,7 +22,7 @@ import json
 from pathlib import Path
 from typing import Optional
 
-from app.core.config import config_file, write_private
+from app.core.config import config_file, write_private, read_document, StoredDocumentError
 from app.core.jobs import STORE_LOCK_TIMEOUT, store_lock
 
 # Matches CUSTOM_PRESETS_MAX in app/static/app.js — the UI refuses a 13th, and
@@ -95,7 +95,7 @@ def _clean(raw: dict) -> dict:
         return out
 
     datasource = raw.get("datasource")
-    if datasource in ALLOWED_DATASOURCES:
+    if isinstance(datasource, str) and datasource in ALLOWED_DATASOURCES:
         out["datasource"] = datasource
 
     action = raw.get("action")
@@ -129,21 +129,18 @@ def _stored_revision(raw: dict) -> int:
     as revision 1 rather than being discarded or treated as a conflict.
     """
     revision = raw.get("revision")
-    if isinstance(revision, int) and revision > 0:
+    if type(revision) is int and revision > 0:
         return revision
     return INITIAL_REVISION
 
 
 def load_prefs() -> dict:
-    f = prefs_file()
-    if not f.is_file():
-        return {}
     try:
-        raw = json.loads(f.read_text(encoding="utf-8"))
-    except Exception:
-        return {}   # malformed file degrades to no prefs, never a crash
-    if not isinstance(raw, dict):
+        raw = read_document(prefs_file(), version=1, legacy=True)
+    except StoredDocumentError:
         return {}
+    if raw is None:
+        return {"revision": INITIAL_REVISION}
     return {**_clean(raw), "revision": _stored_revision(raw)}
 
 
@@ -166,13 +163,18 @@ def save_prefs(raw: dict) -> dict:
 
     quoted = raw.get("revision")
     with store_lock(prefs_file()).hold(STORE_LOCK_TIMEOUT, "preferences write"):
-        stored = load_prefs()
-        current = stored.get("revision", INITIAL_REVISION)
+        original = read_document(prefs_file(), version=1, legacy=True) or {}
+        current = _stored_revision(original)
+        stored = {**_clean(original), "revision": current}
         if isinstance(quoted, int) and quoted != current:
             raise PrefsConflict(stored)
 
-        merged = {**stored, **_clean(raw), "revision": current + 1}
+        changes = _clean(raw)
+        if "custom_presets" in changes and "custom_presets" in original:
+            if original["custom_presets"] != stored.get("custom_presets", []):
+                raise StoredDocumentError("Repair the unavailable presets in prefs.json before replacing them.")
+        merged = {**original, **changes, "revision": current + 1}
         f = prefs_file()
         f.parent.mkdir(parents=True, exist_ok=True)
         write_private(f, json.dumps(merged, indent=2))
-    return merged
+    return {**_clean(merged), "revision": current + 1}

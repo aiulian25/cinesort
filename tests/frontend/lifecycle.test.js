@@ -50,6 +50,7 @@ class Element {
     append() {}
     appendChild() {}
     setAttribute() {}
+    getAttribute() { return null; }
     focus() {}
     select() {}
     scrollIntoView() {}
@@ -102,7 +103,10 @@ class RowPane extends Element {
     watch() { this.rebuilds = 0; this.replaced = []; return this; }
 }
 
-function app({ patchable = false } = {}) {
+const markup = fs.readFileSync(path.join(__dirname, '../../app/static/index.html'), 'utf8');
+const staticIds = new Set([...markup.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]));
+
+function app({ patchable = false, naming = name, electronAPI, film } = {}) {
     const elements = new Map(), intervals = new Map(), timeouts = new Map();
     const requests = [];
     let clockId = 0, handler = () => new Promise(() => {});
@@ -113,12 +117,21 @@ function app({ patchable = false } = {}) {
     if (patchable) ['left-list', 'right-list'].forEach(id => elements.set(id, new RowPane()));
     const document = Object.assign(new Element(), {
         body: new Element(), documentElement: new Element(),
-        getElementById: el, querySelector: () => null,
-        querySelectorAll: () => [], createElement: () => new Element(),
+        getElementById(id) {
+            if (elements.has(id) || staticIds.has(id)) return el(id);
+            // Dialog controls are mounted by the renderer after startup.
+            for (const node of elements.values()) {
+                if (node.innerHTML?.includes(`id="${id}"`)) return el(id);
+            }
+            return null;
+        },
+        querySelector: () => null,
+        querySelectorAll: selector => film && selector.endsWith(".preset-btn[data-template]") ? [film] : [], createElement: () => new Element(),
     });
+    document.body.appendChild = node => { if (node.id) elements.set(node.id, node); return node; };
     const sandbox = {
-        document, console, URLSearchParams, structuredClone,
-        location: { hash: '', search: '', pathname: '/' },
+        electronAPI, document, console, URL, URLSearchParams, structuredClone,
+        location: { origin: 'http://127.0.0.1:8888', hash: '', search: '', pathname: '/' },
         history: { replaceState() {} }, navigator: {},
         localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
         matchMedia: () => ({ matches: false, addEventListener() {} }),
@@ -128,14 +141,14 @@ function app({ patchable = false } = {}) {
         clearInterval: id => intervals.delete(id), requestAnimationFrame: cb => cb(),
         addEventListener() {},
         fetch: async (url, options = {}) => {
-            const req = { url, body: options.body ? JSON.parse(options.body) : null };
+            const req = { url, headers: options.headers, body: options.body ? JSON.parse(options.body) : null };
             requests.push(req);
             // Naming is infrastructure now, not a per-test endpoint: a manual
             // edit asks the backend where the name lands (FIX-021), and every
             // test here is about ordering rather than about naming rules.
             // Answered centrally so each test keeps routing only what it
             // exercises, with the shape app/main.py returns.
-            const body = url === '/api/name' ? name(req) : await handler(req);
+            const body = url === '/api/name' ? await naming(req) : await handler(req);
             // A handler answers { refusal: { status, statusText, body } } to
             // play a server that said no.
             if (body && body.refusal) {
@@ -148,15 +161,22 @@ function app({ patchable = false } = {}) {
     sandbox.window = sandbox;
     const context = vm.createContext(sandbox);
     const staticDir = path.resolve(__dirname, '../../app/static');
+    if (film) el("template").value = film.initial;
     vm.runInContext(fs.readFileSync(path.join(staticDir, 'escape.js'), 'utf8'), context);
     const source = fs.readFileSync(process.env.CINESORT_LIFECYCLE_SOURCE || path.join(staticDir, 'app.js'), 'utf8');
     const end = source.lastIndexOf('})();');
     // Expose closure state to fixtures; all handlers remain production code.
     vm.runInContext(source.slice(0, end) + `
         window.fixture = {
-            doScan, scanPaths, handleDroppedPaths, doMatch, doRename,
-            startOver, refreshPlan, remapRows, updateFooter, updateTemplatePreview,
+            renderUpdateCard, updCheckNow,
+            doScan, scanPaths, handleDroppedPaths, doMatch, doRename, takeInventory, findIdenticalFiles, showConflictsDialog, showDuplicateGroups,
+            startOver, refreshPlan, onPlanSettingsChanged, remapRows, updateFooter, updateTemplatePreview,
             status, statusDone, removeSingleFile,
+            reapplyHistoryEntry, historySummary, loadProfiles, showBrowseDialog, showSettings, closeModal, applyImportedPlan, keyboardRemap, planRow,
+            prompt(answer) { promptDialog = async () => answer; },
+            consent(answer) { confirmDialog = async message => typeof answer === "function" ? answer(message) : answer; },
+            saved() { window._savedReviews = [{ id: 'old' }]; },
+            remap() { return remapSource; },
             correctEpisode, previewCorrection, episodeFilterMatches, companionsOf,
             lookUpAgain, onViewportChange, moveRowFocus,
             filter(text) { paneFilterText = text; renderLeft(); renderRight(); },
@@ -171,7 +191,7 @@ function app({ patchable = false } = {}) {
                 selected: [...selectedSet], focused: focusedIdx }; },
         };
     ` + source.slice(end), context);
-    el('action').value = 'move'; el('template').value = '{n}'; el('scan-path').value = '/media';
+    el('action').value = 'move'; if (!film) el('template').value = '{n}'; el('scan-path').value = '/media';
     return { ...context.fixture, R: context.R, el, document, intervals, timeouts, requests,
         route: fn => { handler = fn; },
         count: url => requests.filter(r => r.url === url).length,
@@ -1476,4 +1496,841 @@ test('rows are drawn without script in their attributes', async () => {
 
     assert.ok(drawn.includes('data-on-contextmenu="showContextMenu event 0 left"'));
     assert.strictEqual((drawn.match(/\son[a-z]+="/g) || []).length, 0);
+});
+
+test('Replace requires a fresh click after settings edits or occupant drift', async () => {
+    const a = app();
+    const { files, matches } = a.rows(['a'], [0]);
+    let version = 'first';
+    a.route(req => {
+        if (req.url === '/api/rename') return batch([result(files[0].path, false)]);
+        const response = plan(req);
+        const row = req.body.rows[0];
+        if (!row.replace_existing || row.replacement_review !== version) {
+            response.conflicts.push({ type: 'file_exists', file: files[0].path,
+                destination: matches[0].new_path, message: 'Occupied', existing: {},
+                incoming: {}, replacement_review: version });
+        }
+        return response;
+    });
+    for (const [id, value] of [['dest-path', '/new'], ['template', '{y}'], ['action', 'copy']]) {
+        await a.doRename();
+        await a.R.conflictReplace(0);
+        assert.equal(a.requests.at(-1).body.rows[0].replacement_review, version);
+        const old = a.el(id).value;
+        a.el(id).value = value;
+        a.onPlanSettingsChanged();
+        a.el(id).value = old;
+        await a.doRename();
+        assert.equal(a.count('/api/rename'), 0);
+    }
+    await a.R.conflictReplace(0);
+    version = 'second';
+    await a.doRename();
+    await a.doRename();
+    assert.equal(a.count('/api/rename'), 0);
+    await a.R.conflictReplace(0);
+    await a.doRename();
+    assert.equal(a.requests.find(r => r.url === '/api/rename').body.operations[0].replacement_review, version);
+    await a.doRename();
+    assert.equal(a.count('/api/rename'), 1);
+});
+
+test('complete stages show a recovery path and leave the retry list', async () => {
+    const a = app();
+    a.rows(['movie'], [0]);
+    const retained = '/media/.cinesort-partial-<movie>';
+    a.route(req => req.url === '/api/plan' ? plan(req) : batch([
+        result('/media/movie.mkv', false, { retained_path: retained,
+            failure_phase: 'commit', error: 'Complete file at ' + retained }),
+    ]));
+    await a.doRename();
+    assert.deepEqual(paths(a), []);
+    assert.match(a.el('modal-body').innerHTML, /Copy recovery path/);
+    assert.match(a.el('modal-body').innerHTML, /&lt;movie&gt;/);
+});
+
+test('unsupported conflicts offer neither individual nor bulk replacement', async () => {
+    const a = app();
+    const { files, matches } = a.rows(['movie'], [0]);
+    a.route(req => ({ ...plan(req), conflicts: [{ type: 'file_exists',
+        file: files[0].path, destination: matches[0].new_path, message: 'Symbolic link',
+        incoming: { video_format: '2160p' }, existing: { video_format: '720p' },
+        replacement_review: null }] }));
+    await a.doRename();
+    const dialog = a.el('modal-body').innerHTML;
+    assert.match(dialog, /Symbolic link/);
+    assert.doesNotMatch(dialog, /conflictReplace|prefer-quality|Replace moves/);
+    await a.R.conflictReplace(0);
+    assert.ok(!matches[0].replace_existing);
+    assert.equal(a.count('/api/rename'), 0);
+});
+
+test('a pinned title conflict holds its video and subtitle through bulk selection', async () => {
+    const a = app();
+    const files = ['show.mkv', 'show.srt'].map(filename => ({ filename, path: '/media/' + filename }));
+    a.setRows(files, [null, null], [0, 1]);
+    const results = files.map((f, i) => ({ original: f.path, matched: true,
+        new_path: '/out/' + f.filename, new_name: f.filename, metadata: { show: 'Show' },
+        score: 1, pinned: true, decision: 'review', approved: true,
+        reason_codes: i ? ['companion_held', 'title_position_conflict'] : ['title_position_conflict'],
+        ...(i ? { is_subtitle: true, companion: files[0].path } : {}) }));
+    a.route(req => req.url === '/api/match' ? { results } : ordinary(req));
+    await a.doMatch();
+    assert.deepEqual(Array.from(a.state().selected), []);
+    assert.match(a.el('right-list').innerHTML, /episode title belongs to a different episode/);
+    await a.el('bulk-high').dispatch('click');
+    assert.equal(a.state().selected.length, 0);
+    await a.el('bulk-matched').dispatch('click');
+    await a.refreshPlan();
+    assert.ok(a.requests.at(-1).body.rows.every(row => !row.selected));
+    await a.doRename();
+    assert.equal(a.count('/api/rename'), 0);
+});
+
+test('pins exempt score alone and imported manual names need a local decision', async () => {
+    const a = app();
+    suggested(a, [
+        { name: 'clean', match: { ...CONFIRMED, pinned: true, score: 0.1 } },
+        { name: 'unknown', match: { score: 1, pinned: true } },
+        { name: 'mixed', match: { ...WEAK, pinned: true, reason_codes: ['below_floor', 'id_unresolved'] } },
+        { name: 'typed', match: { score: 1, manual: true } },
+        { name: 'import', match: { score: 1, manual: true, decision: 'review', reason_codes: ['imported_plan'] } },
+        { name: 'contradiction', match: { ...CONFIRMED, pinned: true, reason_codes: ['id_conflict'] } },
+    ]);
+    a.route(ordinary);
+    await a.el('bulk-matched').dispatch('click');
+    await a.doRename();
+    assert.deepEqual(renamed(a), ['/media/clean.mkv', '/media/typed.mkv']);
+});
+
+test('individual approval can resolve an approvable pinned hold', async () => {
+    const a = app();
+    suggested(a, [{ name: 'picked', match: { ...WEAK, pinned: true, reason_codes: ['id_unresolved'] } }]);
+    a.route(ordinary);
+    const cb = a.el('left-list').checkboxes[0];
+    cb.checked = true;
+    await cb.dispatch('change');
+    assert.equal(a.state().matches[0].approved, true);
+    await a.doRename();
+    assert.deepEqual(renamed(a), ['/media/picked.mkv']);
+});
+
+test('delayed name follows a surviving source and never its old index', async () => {
+    for (const idx of [0, 1]) {
+        const reply = deferred();
+        const a = app({ naming: () => reply.promise }); a.rows(['a', 'b'], []);
+        const work = a.R.commitInlineEdit(idx, 'Edited');
+        a.removeSingleFile(0);
+        reply.resolve({ new_name: 'Edited.mkv', new_path: '/media/Edited.mkv' });
+        await work;
+        assert.equal(a.state().matches[0].new_name, idx ? 'Edited.mkv' : 'new-b.mkv');
+        assert.equal(a.state().selected.includes(0), !!idx);
+    }
+});
+
+test('delayed name loses to a newer submission even if it returns first', async () => {
+    const replies = [deferred(), deferred()];
+    const a = app({ naming: req => replies[Number(req.body.stem)].promise }); a.rows();
+    const edits = [0, 1].map(i => a.R.commitInlineEdit(0, String(i)));
+    for (const i of [0, 1]) {
+        replies[i].resolve({ new_name: i + '.mkv', new_path: '/media/' + i + '.mkv' });
+        await edits[i];
+        assert.equal(a.state().matches[0].new_name, i ? '1.mkv' : 'new-a.mkv');
+    }
+});
+
+test('delayed audio availability and consent never identify a replacement', async () => {
+    for (const delayConsent of [false, true]) {
+        const a = app(); a.rows(); const reply = deferred();
+        a.route(req => req.body ? { results: [] } : delayConsent ? { available: true } : reply.promise);
+        a.consent(delayConsent ? reply.promise : true);
+        const work = a.R.identifyFromAudio(0); await flush();
+        a.removeSingleFile(0);
+        reply.resolve(delayConsent ? true : { available: true });
+        await work;
+        assert.equal(a.count('/api/music/identify'), 1);
+    }
+});
+
+test('delayed import and resume respect dismissal and newer edits', async () => {
+    for (const resume of [true, false]) for (const dismiss of [true, false]) {
+        const a = app(); a.rows(); a.saved(); a.prompt({ source: '/media' });
+        const reply = deferred(); a.route(() => reply.promise);
+        const work = resume ? a.R.resumeReview(0) : a.applyImportedPlan('{}');
+        await flush();
+        assert.equal(a.count(resume ? "/api/sessions/old" : "/api/plan/import"), 1);
+        if (dismiss) a.closeModal();
+        else await a.R.commitInlineEdit(0, 'Current');
+        reply.resolve({ files: [], matches: [] });
+        await work;
+        assert.equal(a.state().matches[0].new_name, dismiss ? 'new-a.mkv' : 'Current.mkv');
+    }
+});
+
+test('delayed settings and browse roots cannot redraw a dismissed modal', async () => {
+    for (const settings of [true, false]) {
+        const a = app(); const reply = deferred(); a.route(() => reply.promise);
+        const work = settings ? a.showSettings() : a.showBrowseDialog();
+        a.closeModal(); a.el('modal-body').innerHTML = 'new dialog';
+        reply.resolve(settings ? { refusal: {} } : { note: 'No folders' });
+        await work;
+        assert.equal(a.el('modal-body').innerHTML, 'new dialog');
+        assert.ok(a.el('modal-overlay').classList.contains('hidden'));
+    }
+});
+
+test('delayed remap cannot retain a deleted source', () => {
+    const a = app(); a.rows(); a.moveRowFocus(1); a.keyboardRemap();
+    assert.notEqual(a.remap(), null);
+    a.removeSingleFile(0);
+    assert.equal(a.remap(), null);
+});
+
+test('folder navigation ignores a late error from the previous path', async () => {
+    const a = app(), old = deferred();
+    a.route(req => req.url === '/api/browse-roots' ? { shortcuts: [] }
+        : req.url.endsWith('slow') ? old.promise
+        : { items: [], path: req.url.endsWith('latest') ? '/latest' : '/initial' });
+    await a.showBrowseDialog('/initial');
+    const navigate = async path => {
+        a.el('browse-path-input').value = path;
+        await a.el('browse-go').dispatch('click');
+        await flush();
+    };
+    await navigate('/slow');
+    await navigate('/latest');
+    assert.match(a.el('modal-body').innerHTML, /latest/);
+    old.reject(new Error('late folder error'));
+    await flush();
+    assert.match(a.el('modal-body').innerHTML, /latest/);
+    assert.doesNotMatch(a.el('modal-body').innerHTML, /late folder error/);
+});
+
+test('settings badge refresh cannot reopen a dismissed dialog', async () => {
+    const a = app();
+    a.route(req => req.url === '/api/settings' ? { effective: {} } : new Promise(() => {}));
+    await a.showSettings();
+    await a.el('settings-save').dispatch('click');
+    assert.equal(a.el('settings-save').textContent, 'Saved!');
+    a.closeModal();
+    for (const timer of [...a.timeouts.values()]) timer();
+    assert.ok(a.el('modal-overlay').classList.contains('hidden'));
+});
+
+test('a fresh copy of the same path rejects an older name and mismatched plan', async () => {
+    const reply = deferred(), a = app({ naming: () => reply.promise });
+    a.rows();
+    const work = a.R.commitInlineEdit(0, 'Old');
+    const { matches } = a.rows();
+    reply.resolve({ new_name: 'Old.mkv', new_path: '/media/Old.mkv' });
+    await work;
+    assert.equal(matches[0].new_name, 'new-a.mkv');
+    matches[0].original = '/media/b.mkv';
+    assert.equal(a.planRow(0), null);
+});
+
+test('a late audio lookup cannot paint over a replacement modal', async () => {
+    const a = app(), reply = deferred(); a.rows(); a.consent(true);
+    a.route(req => req.body ? reply.promise : { available: true });
+    const work = a.R.identifyFromAudio(0); await flush();
+    assert.equal(a.count('/api/music/identify'), 2);
+    a.closeModal();
+    a.el('modal-body').innerHTML = 'replacement';
+    reply.reject(new Error('late failure'));
+    await work;
+    assert.equal(a.el('modal-body').innerHTML, 'replacement');
+});
+
+test('current resume and import still replace the review', async () => {
+    for (const resume of [true, false]) {
+        const a = app(); a.rows(); a.saved(); a.prompt({ source: '/media' });
+        a.route(() => ({ files: [{ path: '/media/new.mkv', filename: 'new.mkv' }],
+            matches: [null], selected: [], settings: {}, session: { name: 'new' } }));
+        if (resume) await a.R.resumeReview(0);
+        else await a.applyImportedPlan('{}');
+        assert.equal(a.state().files[0].path, '/media/new.mkv');
+    }
+});
+
+test('episode title correction targets the unchecked file and its caption', async () => {
+    const a = app(), files = corrected(a, { subtitles: true });
+    a.state().matches[1].title_evidence = { points_to: [2, 1] };
+    a.route(correcting);
+    await a.R.matchByEpisodeTitle(1); await flush();
+    const sent = a.requests.find(r => r.url === '/api/match').body.files;
+    assert.deepEqual(sent.map(f => f.path), [files[1].path, files[3].path]);
+    assert.deepEqual(sent[0].correction, CHOICE);
+    assert.equal(files[1].episode, 2);
+});
+
+test('episode shift isolates a namesake and rolls back on failure', async () => {
+    for (const fail of [true, false]) {
+        const a = app(), files = corrected(a);
+        a.state().matches[0].metadata.show_id = '88';
+        files[2].year = 2020;
+        a.prompt({ offset: '2', season: '' });
+        a.route(req => fail ? Promise.reject(new Error('offline')) : correcting(req));
+        await a.R.shiftEpisodes(1); await flush();
+        const sent = a.requests.find(r => r.url === '/api/match').body;
+        assert.deepEqual(sent.files.map(f => f.path), [files[1].path]);
+        assert.equal(String(sent.selected_show_id), '1396');
+        assert.deepEqual(a.state().files.map(f => f.episode), [1, fail ? 2 : 4, 3]);
+    }
+});
+
+function albums(a) {
+    const files = ['A/CD1/1', 'A/CD2/2', 'B/1', 'B/2', 'A/extra'].map(n => ({
+        path: '/music/' + n + '.flac', filename: n + '.flac', media_type: 'music',
+        album: 'Hits', artist: n[0] }));
+    a.setRows(files, files.map(() => null), [0, 1, 2, 3]);
+    return files;
+}
+function editions(files) {
+    return { results: files.slice(0, 4).map(f => ({ original: f.path, matched: true, ...CONFIRMED,
+        new_path: f.path + '.old', metadata: { album: 'Hits', artist: f.artist } })),
+        release_choices: [0, 2].map(i => ({ album: 'Hits', artist: files[i].artist,
+            files: files.slice(i, i + 2).map(f => f.path), editions: [{ id: files[i].artist }, { id: 'alt' }] })) };
+}
+function releaseReply(req) {
+    const { files, release_id: id } = req.body;
+    return { release: { id, title: id, artist: id }, needs_review: 1,
+        mapping: files.map((f, i) => ({ ...f, needs_review: i === 1 })),
+        results: files.map(f => ({ original: f.path, matched: true, ...CONFIRMED,
+            new_path: f.path + '.' + id, metadata: { artist: id, album: 'Hits' } })) };
+}
+
+test('release questions keep exact paths, disc membership and held ticks', async () => {
+    const a = app(), files = albums(a);
+    a.route(req => req.url === '/api/match' ? editions(files)
+        : req.url === '/api/music/release/apply' ? releaseReply(req) : ordinary(req));
+    await a.doMatch(); await flush();
+    const other = structuredClone(a.state().matches.slice(2));
+    await a.R.previewRelease(0);
+    const preview = a.requests.find(r => r.url === '/api/music/release/apply');
+    assert.deepEqual(preview.body.files.map(f => f.path), files.slice(0, 2).map(f => f.path));
+    a.R.applyRelease(); await flush();
+    assert.deepEqual(a.state().matches.slice(2), other);
+    assert.equal(a.state().matches[0].new_path, files[0].path + '.A');
+    assert.deepEqual([...a.state().selected], [0, 2, 3]);
+    await a.R.previewRelease(0);
+    assert.equal(a.requests.filter(r => r.url === '/api/music/release/apply')[1].body.release_id, 'B');
+});
+
+test('out of order release replies and intervening edits invalidate old previews', async () => {
+    const a = app(), files = albums(a), late = deferred();
+    a.route(req => req.url === '/api/match' ? editions(files)
+        : req.url === '/api/music/release/apply'
+            ? req.body.release_id === 'A' ? late.promise : releaseReply(req) : ordinary(req));
+    await a.doMatch(); await flush();
+    const first = a.R.previewRelease(0);
+    await a.R.previewRelease(1);
+    late.resolve(releaseReply(a.requests.find(r => r.url === '/api/music/release/apply')));
+    await first;
+    assert.match(a.el('release-results').innerHTML, /alt/);
+    await a.R.commitInlineEdit(0, 'Keep');
+    a.R.applyRelease();
+    assert.equal(a.state().matches[0].new_name, 'Keep.flac');
+});
+
+test('manual release preview uses the server group and rejects foreign tracks', async () => {
+    const a = app(), files = albums(a);
+    a.route(req => {
+        if (req.url === '/api/music/release/members') {
+            assert.equal(req.body.path, files[0].path);
+            return { files: files.slice(0, 2).map(f => f.path), artist: null, album: 'Hits' };
+        }
+        if (req.url === '/api/music/releases') {
+            assert.equal(req.body.artist, null);
+            return { results: [{ id: 'compilation' }] };
+        }
+        const data = releaseReply(req);
+        assert.deepEqual(req.body.files.map(f => f.path), files.slice(0, 2).map(f => f.path));
+        data.results[0].original = files[2].path;
+        return data;
+    });
+    await a.R.chooseRelease(0);
+    await a.R.previewRelease(0);
+    assert.match(a.el('release-results').textContent, /does not cover/);
+    a.R.applyRelease();
+    assert.ok(a.state().matches.every(m => m === null));
+});
+
+test('acoustic picks require a matching recording before replacing a reviewed row', async () => {
+    for (const outcome of ['missing', 'wrong', 'empty', 'timeout', 'changed', 'valid']) {
+        const a = app(), reply = deferred(); a.rows(['a'], []);
+        const before = structuredClone(a.state().matches[0]);
+        const id = '12345678-aaaa-4000-8000-000000000000';
+        a.route(req => req.url === '/api/music/identify' ? { results: [
+            { candidates: [{ recording_id: id, title: 'Picked', artist: 'Band' }] }
+        ] } : reply.promise);
+        await a.R.runIdentify(0);
+        const work = a.R.pickIdentified(0);
+        if (outcome === 'changed') a.setRows(a.state().files, a.state().matches, [0]);
+        if (outcome === 'timeout') reply.reject(new Error('timeout'));
+        else reply.resolve({ results: [{ original: before.original, ...CONFIRMED,
+            matched: outcome !== 'missing', new_path: '/music/selected.flac',
+            metadata: { artist: 'Band', recording_id: outcome === 'wrong' ? 'other'
+                : outcome === 'empty' ? null : id.toUpperCase() } }] });
+        await work;
+        const success = outcome === 'valid';
+        assert.equal(/Named from AcoustID/.test(a.el('status-text').textContent), success, outcome);
+        if (!success) assert.deepEqual(a.state().matches[0], before);
+        assert.equal(a.state().selected.includes(0), success || outcome === 'changed');
+    }
+});
+
+test('settings send only edits and preserve fractional and environment values', async () => {
+    for (const interval of [2.5, 5]) {
+        const a = app();
+        const current = { low_confidence: .4, review_confidence: .6, watch_interval: interval,
+            cache_ttl: 900, remember_matches: false, keep_in_tray: false, tmdb_language: 'en',
+            tuning_managed_in_env: { review_confidence: true, watch_interval: true } };
+        a.route(req => req.url === '/api/settings' ? current : new Promise(() => {}));
+        await a.showSettings();
+        const html = a.el('modal-body').innerHTML;
+        assert.match(html, /min="2" max="86400" step="any"/);
+        assert.ok(html.includes('value="' + interval + '"'));
+        for (const [id, value] of Object.entries({ 'low-conf': .4, 'review-conf': .6,
+            'watch-interval': interval, 'cache-ttl': 900, 'tmdb-lang': 'de' })) {
+            a.el('set-' + id).value = String(value);
+        }
+        await a.el('settings-save').dispatch('click');
+        assert.deepEqual(a.requests.find(r => r.url === '/api/settings' && r.body).body,
+                         { tmdb_language: 'de' });
+    }
+});
+
+test('bulk high respects the selected profile after a language save', async () => {
+    const a = app();
+    a.route(req => {
+        if (req.url === '/api/profiles') return { profiles: [{ name: 'Strict', review_confidence: .9 }] };
+        if (req.url === '/api/settings') return req.body ? { effective: { review_confidence: .6 } }
+            : { review_confidence: .6, tmdb_language: 'en' };
+        return new Promise(() => {});
+    });
+    await a.loadProfiles();
+    a.el('profile-select').value = 'Strict';
+    await a.el('profile-select').dispatch('change');
+    const { matches } = a.rows(['first', 'second']);
+    matches.forEach((m, i) => Object.assign(m, { manual: false, decision: 'confirmed', score: i ? .91 : .75 }));
+    await a.showSettings();
+    a.el('set-tmdb-lang').value = 'de';
+    await a.el('settings-save').dispatch('click');
+    assert.equal(a.el('settings-save').textContent, 'Saved!');
+    a.closeModal();
+    await a.el('bulk-high').dispatch('click');
+    assert.deepEqual([...a.state().selected], [1]);
+    a.el('profile-select').value = '';
+    await a.el('profile-select').dispatch('change');
+    await a.el('bulk-high').dispatch('click');
+    assert.deepEqual([...a.state().selected], [0, 1]);
+});
+
+test('desktop applies the effective tray value and distinguishes a still-active key', async () => {
+    const tray = [];
+    const a = app({ electronAPI: { isElectron: true, setTray: value => tray.push(value) } });
+    const remove = a.el('remove-tmdb');
+    remove.dataset.removeKey = 'tmdb';
+    a.el('modal-body').querySelectorAll = selector => selector === '.settings-remove' ? [remove] : [];
+    const state = { tmdb_enabled: true, tmdb_key_set: true, keep_in_tray: false };
+    a.route(req => req.url === '/api/settings'
+        ? { ...state, effective: state, not_applied: { tray: 'environment' } }
+        : new Promise(() => {}));
+    await a.showSettings();
+    a.el('set-keep-tray').checked = true;
+    await a.el('settings-save').dispatch('click');
+    assert.deepEqual(tray, [false]);
+    a.consent(true);
+    await remove.dispatch('click');
+    assert.match(a.el('settings-msg').textContent, /environment still supplies/);
+});
+
+test('resumed pinned caption keeps its suffix request and skips stale rows', async () => {
+    const a = app(); a.saved();
+    const files = ['film.mkv', 'caption.en.srt', 'held.mkv'].map(filename =>
+        ({ filename, path: '/media/' + filename, state: 'ok' }));
+    const matches = files.map((f, i) => ({ original: f.path, matched: true, pinned: true,
+        decision: 'confirmed', score: .35, metadata: { title: 'Film' }, stale: i === 2,
+        new_path: '/media/new-' + f.filename, new_name: 'new-' + f.filename }));
+    Object.assign(matches[1], { unique: true, companion: files[0].path, is_subtitle: true });
+    a.route(req => req.url === '/api/sessions/old' ? {
+        files, matches, selected: files.map(f => f.path), held: 1, settings: {} }
+        : req.url === '/api/plan' ? plan(req) : batch(files.slice(0, 2).map(f => result(f.path, true))));
+    await a.R.resumeReview(0);
+    assert.deepEqual([...a.state().selected], [0, 1]);
+    assert.equal(a.companionsOf(files[0])[0].path, files[1].path);
+    assert.equal(a.planRow(1).unique, true);
+    await a.doRename();
+    const ops = a.requests.find(r => r.url === '/api/rename').body.operations;
+    assert.equal(ops.length, 2);
+    assert.equal(ops[1].is_subtitle, true);
+    assert.ok(!ops[1].replace_existing);
+});
+
+test('blank portable destination clears old root and keeps imported proposal through refresh', async () => {
+    const a = app(); a.el('dest-path').value = '/old';
+    a.prompt({ source: '/new', destination: '' });
+    const original = '/new/split.mkv', proposal = '/new/Film Part 2.mkv';
+    a.route(req => req.url === '/api/plan/import' ? {
+        files: [{ path: original, filename: 'split.mkv', part: 2 }],
+        matches: [{ matched: true, original, imported_path: proposal, new_path: proposal,
+            new_name: 'Film Part 2.mkv', metadata: { title: 'Film' }, decision: 'review',
+            reason_codes: ['imported_plan'] }], settings: { template: '{n}' }
+    } : plan(req));
+    await a.applyImportedPlan('{}');
+    assert.equal(a.el('dest-path').value, '');
+    assert.equal(a.el('scan-path').value, '/new');
+    await a.refreshPlan();
+    assert.equal(a.state().matches[0].new_path, proposal);
+    assert.equal(a.planRow(0).selected, false);
+    a.onPlanSettingsChanged();
+    assert.equal(a.planRow(0).path, null);
+    assert.equal(a.count('/api/rename'), 0);
+});
+
+test('history labels fallback records with the serving catalogue ID', () => {
+    const a = app();
+    const entry = { datasource: 'tmdb', metadata: { show: 'Show', datasource: 'tvmaze',
+        show_id: '169', imdbid: 'tt12345' } };
+    assert.match(a.historySummary(entry), /tvmaze 169/);
+    delete entry.metadata.show_id;
+    assert.doesNotMatch(a.historySummary(entry), /tt12345/);
+});
+
+test('history replay confirms both paths and reports a failed operation', async () => {
+    const a = app();
+    const naming = { version: 2, base: '/B', template: '{n}' };
+    let prompt;
+    a.consent(message => { prompt = message; return true; });
+    a.route(req => req.url === '/api/history/reapply'
+        ? { original: '/A/Old.mkv', new_path: '/B/New.mkv', action: 'copy', naming }
+        : { results: [{ success: false, error: 'disk full', retained_path: '/B/stage' }] });
+    await a.reapplyHistoryEntry({ id: '1', naming: { base: '/A' } });
+    assert.ok(prompt.includes('/A/Old.mkv') && prompt.includes('/B/New.mkv'));
+    const body = a.requests.find(r => r.url === '/api/rename').body;
+    assert.equal(body.action, 'copy');
+    assert.deepEqual(body.operations[0].naming, naming);
+    assert.match(a.el('status-text').textContent, /disk full.*stage/);
+});
+
+test('final planning replaces stale naming even when the path did not change', async () => {
+    const a = app();
+    const { matches } = a.rows(['clip'], [0]);
+    const naming = { version: 2, base: '/B', bindings: { vf: '1080p' }, template: '{vf}' };
+    matches[0].naming = { base: '/A' };
+    a.route(req => {
+        if (req.url === '/api/plan') {
+            const response = plan(req);
+            response.rows[0].naming = naming;
+            return response;
+        }
+        return batch([result('/media/clip.mkv', true)]);
+    });
+    await a.doRename();
+    const op = a.requests.find(r => r.url === '/api/rename').body.operations[0];
+    assert.deepEqual(op.naming, naming);
+    assert.equal(op.template, naming.template);
+});
+
+for (const kind of ['match', 'scan', 'duplicates']) {
+    test(kind + ' queues an early stop and ignores another tab and failed polls', async () => {
+        const a = app(), reply = deferred();
+        a.rows(['one', 'two'], [0, 1]); a.consent(true);
+        let requestId, polls = 0;
+        a.route(req => {
+            if (req.url.endsWith('/estimate')) return { candidate_files: 2, bytes_to_read: 10 };
+            if (req.url.endsWith('-progress')) {
+                if (++polls === 2) throw Error('offline');
+                return { active: true, request_id: polls === 1 ? 'another' : requestId,
+                    job_id: polls === 1 ? 'stranger' : 'mine', seen: 3, media: 1 };
+            }
+            if (req.url.includes('-cancel')) return { ok: true };
+            if (req.url === '/api/plan') return plan(req);
+            requestId = req.headers['X-CineSort-Request'];
+            return reply.promise;
+        });
+        const work = kind === 'scan' ? a.scanPaths(['/media']) :
+            kind === 'match' ? a.doMatch() : a.findIdenticalFiles();
+        await flush();
+        assert.ok(requestId);
+        await a.el('status-cancel').dispatch('click');
+        const tick = [...a.intervals.values()].at(-1);
+        await tick(); await tick(); await tick();
+        assert.deepEqual(a.requests.filter(r => r.url.includes('-cancel')).map(r => r.url),
+            [`/api/${kind}-cancel?job_id=mine`]);
+        reply.resolve({ cancelled: true, results: [], files: [] });
+        await work;
+        assert.equal(a.el('status-cancel').classList.contains('hidden'), true);
+    });
+}
+
+test('a rejected single-row lookup drops a queued stop and stale admission', async () => {
+    const a = app(), work = deferred(), poll = deferred();
+    a.rows();
+    a.route(req => {
+        if (req.url === '/api/match-store/forget') return {};
+        if (req.url === '/api/match-progress') return poll.promise;
+        return work.promise;
+    });
+    const lookup = a.lookUpAgain(0);
+    await flush();
+    const requestId = a.requests.find(r => r.url === '/api/match').headers['X-CineSort-Request'];
+    const stop = a.el('status-cancel').dispatch('click');
+    work.resolve({ refusal: { status: 409, body: { detail: 'busy' } } });
+    await lookup;
+    poll.resolve({ request_id: requestId, job_id: 'late', active: true });
+    await stop;
+    assert.ok(!a.requests.some(r => r.url.includes('-cancel')));
+    assert.equal(a.el('status-cancel').classList.contains('hidden'), true);
+});
+
+test('conflict comparison is per group, expires on rescan and reports unknown files', async () => {
+    const a = app(); a.rows(['a', 'b'], [0, 1]);
+    const files = paths(a).map(path => ({ path }));
+    const conflict = { type: 'duplicate_destination', files: paths(a), message: 'Same target' };
+    const html = () => a.el('modal-body').innerHTML;
+    let button;
+    a.el('modal-body').querySelectorAll = selector => {
+        if (selector !== '.dup-check') return [];
+        button = new Element();
+        button.dataset.ci = html().match(/dup-check" data-ci="(\d+)"/)[1];
+        return [button];
+    };
+    a.showConflictsDialog([conflict]);
+    assert.match(html(), /dup-check.*data-ci="0".*Compare contents/);
+    a.route(() => ({ groups: [{ files, digest: 'same' }], failures: [] }));
+    await button.dispatch('click');
+    assert.match(html(), /byte-identical/);
+    a.route(() => ({ cancelled: true }));
+    await button.dispatch('click');
+    assert.doesNotMatch(html(), /byte-identical/);
+    assert.deepEqual(paths(a), conflict.files);
+    a.rows(['a', 'b'], [0, 1]);
+    a.showConflictsDialog([conflict]);
+    assert.doesNotMatch(html(), /byte-identical/);
+    const incomplete = { groups: [], failures: [{ path: files[0].path, error: 'gone <x>' }] };
+    a.route(() => incomplete);
+    await button.dispatch('click');
+    for (let i = 0; i < 2; i++) {
+        assert.match(html(), /unknown/i);
+        assert.match(html(), /gone &lt;x&gt;/);
+        assert.doesNotMatch(html(), /different contents|No byte-identical/);
+        a.showDuplicateGroups(incomplete);
+    }
+});
+
+test('capacity follows selected rows and warns once for shared space', async () => {
+    const a = app(); a.rows(['one', 'two'], [0, 1]);
+    const summary = a.el('capacity-summary'), bar = a.el('capacity-bar');
+    a.route(req => ({ ...plan(req), capacity: { action: 'copy', bytes_needed: 140,
+        destinations: [{ fits: true }, { fits: true }], devices: [{ fits: false, free: 100 }] } }));
+    await a.refreshPlan();
+    assert.match(summary.textContent, /not enough/);
+    const tick = a.el('left-list').checkboxes[0];
+    tick.checked = false;
+    await tick.dispatch('change');
+    assert.ok(bar.classList.contains('hidden'));
+    a.route(req => ({ ...plan(req), capacity: { action: 'copy', bytes_needed: 0,
+        destinations: [{ fits: null }], unknown_files: 1 } }));
+    for (const timer of [...a.timeouts.values()]) timer();
+    await flush();
+    assert.match(summary.textContent, /unknown/i);
+    assert.doesNotMatch(summary.textContent, /writes nothing/i);
+    assert.equal(a.requests.at(-1).body.rows.filter(r => r.selected).length, 1);
+    a.startOver();
+    assert.equal(summary.textContent, '');
+    assert.ok(bar.classList.contains('hidden'));
+});
+
+test('a stale capacity reply cannot repopulate a cleared or empty review', async () => {
+    const a = app(), reply = deferred();
+    const { matches } = a.rows();
+    const label = new Element();
+    a.el('btn-rename').querySelector = () => label;
+    matches[0].stale = true;
+    matches[1].plan_error = 'invalid';
+    a.updateFooter();
+    assert.equal(label.textContent, 'Rename');
+    a.route(() => reply.promise);
+    const pending = a.refreshPlan();
+    a.startOver();
+    reply.resolve({ rows: [], conflicts: [], capacity: { destinations: [{ fits: false }] } });
+    await assert.rejects(pending);
+    await a.refreshPlan();
+    assert.equal(a.el('capacity-summary').textContent, '');
+    assert.ok(a.el('capacity-bar').classList.contains('hidden'));
+});
+
+test('incomplete inventory does not announce a clean library', async () => {
+    const a = app();
+    a.route(() => ({ root: '/media', complete: false, note: 'Incomplete inventory',
+        summary: { files: 2, media: 1 }, observations: [], files: [] }));
+    await a.takeInventory('/media');
+    assert.match(a.el('modal-body').innerHTML, /Incomplete inventory/);
+    assert.doesNotMatch(a.el('modal-body').innerHTML, /Nothing looks wrong/);
+});
+
+test('a fresh template matches clicking Film', async () => {
+    const html = fs.readFileSync(path.join(__dirname, '../../app/static/index.html'), 'utf8');
+    const film = new Element();
+    film.textContent = 'Film';
+    film.initial = html.match(/id="template"[^>]*value="([^"]+)"/)[1];
+    film.dataset.template = html.match(/data-template="([^"]+)"[^>]*>Film<\/button>/)[1];
+    const a = app({ film });
+    const fresh = a.el('template').value;
+    a.el('template').value = '{n}';
+    await film.dispatch('click');
+    assert.equal(a.el('template').value, fresh);
+    assert.match(fresh, /\{partN\}$/);
+});
+
+test('removing TMDb keeps OMDb film guidance in this session', async () => {
+    const a = app();
+    const remove = a.el('remove-tmdb');
+    remove.dataset.removeKey = 'tmdb';
+    a.el('modal-body').querySelectorAll = selector => selector === '.settings-remove' ? [remove] : [];
+    let enabled = true;
+    a.route(req => {
+        if (req.url !== '/api/settings') return new Promise(() => {});
+        if (req.body?.clear_tmdb) enabled = false;
+        const state = { tmdb_enabled: enabled, tmdb_key_set: enabled, omdb_enabled: true };
+        return { ...state, effective: state };
+    });
+    await a.showSettings();
+    assert.ok(a.el('key-banner').classList.contains('hidden'));
+    a.consent(true);
+    await remove.dispatch('click');
+    assert.ok(!a.el('key-banner').classList.contains('hidden'));
+    assert.match(a.el('key-message').textContent, /OMDb is available for films/);
+});
+
+test('the update card needs an affirmative current check', async () => {
+    const a = app();
+    const slot = a.el('update-card-slot');
+    for (const [state, label] of [['failed', /failed/i], ['disabled', /disabled/i],
+                                  ['unknown', /unknown/i], ['current', /Up to date/]]) {
+        const reply = deferred();
+        a.route(() => reply.promise);
+        const checking = a.updCheckNow();
+        assert.match(slot.innerHTML, /Checking/);
+        reply.resolve({ version: '1', update: null, check_state: state });
+        await checking;
+        assert.match(slot.innerHTML, label);
+        if (state !== 'current') assert.doesNotMatch(slot.innerHTML, /Up to date|once per day/);
+    }
+});
+
+test('restart survives dismissal and a fresh renderer with checks offline', async () => {
+    let announce, restarts = 0;
+    const info = { mode: 'relaunch', latest: '2.0', running: '1.0' };
+    const electronAPI = { isElectron: true, onUpdateRestartPending: cb => { announce = cb; },
+        pendingRestart: async () => null, restartApp: async () => { restarts++; return { ok: true }; } };
+    const a = app({ electronAPI });
+    a.el("update-card-slot");
+    announce(info);
+    await a.el('restart-later').dispatch('click');
+    a.renderUpdateCard();
+    assert.match(a.el('update-card-slot').innerHTML, /Restart CineSort/);
+    const b = app({ electronAPI: { ...electronAPI, pendingRestart: async () => info } });
+    b.el("update-card-slot");
+    await flush();
+    b.route(() => { throw Error('offline'); });
+    await b.updCheckNow();
+    assert.match(b.el('update-card-slot').innerHTML, /2\.0/);
+    assert.doesNotMatch(b.el('update-card-slot').innerHTML, /Up to date/);
+    await b.el('btn-upd-restart').onclick({ target: b.el('btn-upd-restart') });
+    assert.equal(restarts, 1);
+});
+
+test('desktop help clicks are separate from CSV and unavailable assets link to releases', async () => {
+    const help = [], csv = [];
+    const a = app({ electronAPI: { isElectron: true,
+        openHelp: async key => { help.push(key); return true; },
+        openExternal: url => csv.push(url), downloadUpdate: () => assert.fail('no package'),
+        supportsUpdate: async () => false } });
+    let assets = [];
+    a.route(req => req.url.startsWith('/api/version')
+        ? { version: '1', update: { latest: '2.0.0', assets, unverified_assets: 1 } } : req.url === "/api/tokens" ? [] : {});
+    await a.showSettings();
+    await flush();
+    const slot = a.el('update-card-slot');
+    assert.doesNotMatch(slot.innerHTML, /Download update/);
+    assert.match(slot.innerHTML, /verifiable/);
+    let prevented = 0;
+    for (const key of ['tmdb', 'omdb', 'acoustid', 'releases']) {
+        const markup = key === 'releases' ? slot.innerHTML : a.el('modal-body').innerHTML;
+        const attr = markup.match(new RegExp('data-on-click="(openHelp event ' + key + ')"'))[1];
+        await a.document.dispatch('click', { type: 'click', target: declaring('data-on-click', attr),
+            preventDefault() { prevented++; } });
+    }
+    assert.deepEqual(help, ['tmdb', 'omdb', 'acoustid', 'releases']);
+    assert.equal(prevented, 4);
+    a.R.exportHistoryCsv();
+    assert.deepEqual(csv, ['http://127.0.0.1:8888/api/history/export.csv']);
+    assets = [{ name: 'other.rpm' }];
+    await a.updCheckNow();
+    assert.doesNotMatch(slot.innerHTML, /Download update/);
+    assert.match(slot.innerHTML, /platform/);
+});
+
+test('browser release link retains native navigation', async () => {
+    const a = app();
+    a.el("update-card-slot");
+    a.route(() => ({ version: '1', update: { latest: '2.0.0', assets: [] } }));
+    await a.updCheckNow();
+    assert.match(a.el('update-card-slot').innerHTML, /href="https:\/\/github.com\/aiulian25\/cinesort\/releases"/);
+    await a.document.dispatch('click', { type: 'click', target: declaring('data-on-click', 'openHelp event releases'),
+        preventDefault() { assert.fail('native browser navigation was prevented'); } });
+});
+
+test('episode choice keeps the exact scan version and rejects an expired apply', async () => {
+    const a = app();
+    const files = corrected(a);
+    const file = files[1];
+    file.file_version = '1:2:10:1730000000000000123:1730000000000000124';
+    const choice = a.correctionFor({ file, datasource: 'tmdb', show_id: '1396', chosen: new Set(['2:1']) });
+    a.route(req => req.url === '/api/match' ? { conflicts: [], results: [
+        { ...matchedAs(file, 1, 2), correction_outdated: true, stale: true },
+    ] } : ordinary(req));
+    assert.equal(await a.correctEpisode(file, choice), false);
+    assert.equal(a.requests.find(req => req.url === '/api/match').body.files[0].correction.version, file.file_version);
+    assert.equal(file.correction, undefined);
+    assert.equal(a.state().matches[1].stale, true);
+});
+
+test('buffered scroll reuses the filter and equal-size filter changes update both panes', async () => {
+    const { a, files, left, right } = largeReview(1000);
+    let reads = 0;
+    Object.defineProperty(files[999], 'filename', { get() { reads++; return 'f999.mkv'; } });
+    a.filter('f9');
+    reads = 0;
+    await left.scrollTo(ROW_PX);
+    assert.equal(reads, 0);
+    a.filter('f8');
+    assert.equal(left.mounted()[0], 8);
+    assert.deepEqual(left.mounted(), right.mounted());
+    a.moveRowFocus(1);
+    a.moveRowFocus(1);
+    assert.equal(a.state().focused, 80);
+});
+
+test('a plan changing filter membership in place updates both panes', async () => {
+    const { a, matches, left, right } = largeReview(300);
+    a.filter('film 1');
+    a.route(req => {
+        const plan = samePlan(matches)(req);
+        if (req.url === '/api/plan') plan.rows[1].new_name = 'Moved.mkv';
+        return plan;
+    });
+    await a.refreshPlan();
+    assert.equal(left.mounted()[0], 10);
+    assert.deepEqual(left.mounted(), right.mounted());
+});
+
+test('the review harness leaves absent markup absent', () => {
+    const a = app();
+    a.rows();
+    assert.equal(a.document.getElementById('gutter'), null);
+    assert.equal(a.document.getElementById('missing-control'), null);
 });

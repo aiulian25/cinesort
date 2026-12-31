@@ -21,15 +21,15 @@ CineSort automatically detects, matches, and renames your movies, TV shows, and 
 
 ![Landing page](docs/screenshots/landing.png)
 
-**Rename results** — every operation is confirmed and undoable from History:
+**Rename results** — five successful copies with batch Undo:
 
 ![Rename results](docs/screenshots/rename.png)
 
-**Settings** — API keys (stored masked), metadata language, dark and light themes:
+**Settings** — API key fields and theme choices:
 
 ![Settings](docs/screenshots/settings.png)
 
-*The example files shown are public-domain films. Metadata in the match view comes from the TMDb API.*
+*Screenshots use synthetic files, metadata, settings and operation results.*
 
 ---
 
@@ -40,7 +40,7 @@ CineSort automatically detects, matches, and renames your movies, TV shows, and 
 - **Folder-aware detection** — In Plex/Jellyfin/Sonarr layouts (`Show Name (Year)/Season NN/…`) the show name, year and season are read from the folders, so files named only `S01E01.mkv`, `E01.mkv` or `01.mkv` still match as episodes of the right series. A bare number is only an episode inside a season folder — `300.mkv` stays the film. A season in the filename always wins over the folder's.
 - **Multi-episode files** — both bounds are read, so a two-parter is named as a span (`… - S01E01-E02 - …`) rather than losing its second number. Supported: `S01E01E02`, `S01E01E02E03`, `S01E01.E02`, the seasonless `E01E02`, and the dash forms `S01E01-E02` / `S01E02-05` / `1x02-05`. A dash span means *everything between*; a listed form means *exactly these*, so a gap (`S01E01E03`) is **not** treated as a range — the file is read as episode 1 alone rather than claiming it holds episode 2.
 - **Multi-Source Metadata** — TMDb, TVMaze, and OMDb (IMDb), merged and ranked by confidence
-- **Honest provider failures** — a refused key, a rate limit, a timeout, an outage and a malformed reply are told apart and reported per file. A revoked key is asked **once** (it used to be re-asked with five broader queries), a rate limit or timeout gets one retry, and a failure on one show never costs the rest of the batch its results. API keys are redacted from every message and log line
+- **Honest provider failures** — a refused key, a rate limit, a timeout, an outage and a malformed reply are told apart and reported per file. A revoked key is asked **once** (it used to be re-asked with five broader queries), a short rate limit or timeout gets one retry, and a failure on one show never costs the rest of the batch its results. API keys are redacted from every message and log line
 - **Flexible Renaming** — Template-based naming with a **live preview** and a click-to-copy token reference in Settings, including flat in-place mode
 - **Rename In-Place** — Rename files without moving them — works on NAS/SMB shares
 - **Multiple Actions** — Rename, Move, Copy, Hard Link, Symlink, Dry-run (Test)
@@ -50,7 +50,7 @@ CineSort automatically detects, matches, and renames your movies, TV shows, and 
 - **Title first, episode second** — the score is the lower of *title identity* (name, word sequence, substring, year — against the display or original title, whichever the file resembles) and *all the evidence*. An exact `S01E01` confirms an episode within a show, not which show it is, so it can never lift an unrelated show a broad search returned into a confident match. A filename that adds words to the title (`Marvels Daredevil` for *Daredevil*) lands in **Review** — the same bar films have always met
 - **Suggestions are not decisions** — every match is **confirmed**, a suggestion to **review**, or **unmatched**, with the reason. A suggestion (below the 60% review threshold, or held for another reason) starts unchecked and is renamed only after you tick that row; one held for a contradiction has to be corrected by a pick or a typed name first, and bulk selection never includes either. Watch folders and `cinesort rename` use the same answer
 - **Smart fallback search** — Retries with the year dropped, then progressively trimmed titles, so noisy filenames still match
-- **Anime / absolute numbering** — Cumulative absolute episode numbers are computed and matched. An absolute number counts up from season 1, so it is only used while every earlier season is known: if a season fails to download, files numbered that way are **held** with the missing season named (match again once it loads) instead of being renumbered onto a later season. Explicit `SxxExx` files and air-date matches in the seasons that did arrive are unaffected
+- **Anime / absolute numbering** — Cumulative absolute episode numbers are computed and matched. An absolute number counts up from season 1, so it is only used while every earlier season is known: if a season fails to download, files numbered that way are **held** with the missing season named (watch rules retry even when the final season fails, and earlier known positions remain usable) instead of being renumbered onto a later season. A gap in a successfully loaded catalogue or an absolute number below 1 stays held without an outage retry. Explicit `SxxExx` files and air-date matches in the seasons that did arrive are unaffected
 - **Year disambiguation** — Auto-resolves same-named shows when the filename carries a year (skips an unnecessary prompt)
 - **Compare two candidates** — When the prompt offers several same-named records, tick two and **Compare selected**: their original titles, years, status, genres, **episode coverage**, IMDb and provider IDs go side by side, with the provider and endpoint each column came from. A field a provider does not publish says so rather than showing a blank, and rows where both agree are dimmed — the point is the difference. Pick either column from the comparison; it answers for that title only
 - **Manual rename** — inline edit when auto-match fails: double-click, F2, or right-click → Edit
@@ -72,7 +72,7 @@ CineSort automatically detects, matches, and renames your movies, TV shows, and 
 - **Settings Panel** — Enter API keys in-app; no terminal required for desktop installs
 
 ### Platform & reliability
-- **Docker Native** — ~284 MB image, runs anywhere
+- **Docker Native** — ~284 MB image (historical build)
 - **Desktop App** — `.deb`, `.rpm`, and AppImage packages for Linux, x86_64 **and** arm64 (Electron shell)
 - **Install updates without a terminal** — Double-clicking a downloaded package often dead-ends in the distro's app store ("Installed", no upgrade offered) — so CineSort installs it for you. After **Download update** (verified: size + sha256, GitHub hosts only), the button becomes **Install update**: deb/rpm are installed through your system's native authorization dialog (polkit) — you approve with your password, `apt`/`dnf` do the actual install; AppImages are replaced in place, no privileges needed. Then the familiar **Restart to finish** prompt completes the switch. Nothing ever installs without your explicit click + authorization.
 - **Conflict-free launch** — Picks a free port automatically, so a stale/duplicate instance can never block startup
@@ -127,22 +127,22 @@ cinesort
 chmod +x CineSort-1.7.3.AppImage # arm64: CineSort-1.7.3-arm64.AppImage
 ./CineSort-1.7.3.AppImage
 ```
-On first launch the app **automatically** installs itself into your application launcher (writes a `.desktop` entry and all icon sizes). No installer script needed — just double-click or right-click → Open.
+Unless a system installation already provides the launcher, on first launch the app **automatically** installs itself into your application launcher (writes a `.desktop` entry and all icon sizes). No installer script needed — just double-click or right-click → Open.
 
 ### The bundled Python runtime
 
-The desktop packages carry a Python environment so there is nothing to install. It is compiled **for the machine that built it**, and the package says so: a manifest beside it records the architecture, the Python version and the exact dependency set (`requirements.txt`, pinned). At launch the app checks that declaration against the machine, and checks that the environment can actually import what the backend needs, before using it:
+CineSort requires Python 3.11 or later. Desktop packages include a Python environment compiled **for the machine that built it**, and the package says so: a manifest beside it records the architecture, the Python version and a fingerprint of the direct pins (`requirements.txt`). Release checks compare installed distributions against `requirements.lock`. At launch the app checks that declaration against the machine, and checks that the environment can actually import what the backend needs, before using it:
 
-- **Right architecture, dependencies present** — used as is. The answer is cached against the interpreter, the app version and the dependency fingerprint, so a normal launch costs one `stat`; an app upgrade or a dependency change re-proves it.
+- **Right architecture, matching direct pins and imports** — used as is. The answer is cached against the interpreter, the app version, the dependency fingerprint and installed package metadata, so normal launches skip the Python probe; an app upgrade or a dependency change re-proves it.
 - **Same Python version, broken symlinks** — repaired in place (instant, no network).
-- **Different Python version, or a runtime built for another architecture** — the app builds its own in `~/.local/share/cinesort/venv` from the bundled `requirements.txt`. **This needs an internet connection, once.** It is built in a scratch directory and only swapped in after it passes the same import check, so a failed attempt never replaces a working environment and is simply retried on the next launch. Missing `ensurepip` (Debian's `python3-venv` package) is reported as the package to install rather than as a network error.
-- `cinesort-cli` and `--cli` resolve the runtime the same way and in the same order, so a machine whose window works has a working CLI.
+- **Different Python version, or a runtime built for another architecture** — the app builds its own in `~/.local/share/cinesort/venv` from the bundled `requirements.txt`. **This needs an internet connection, once.** It is built in a scratch directory and only swapped in after it passes the same version, architecture and import checks, so a failed attempt never replaces a working environment and is simply retried on the next launch. Missing `ensurepip` (Debian's `python3-venv` package) is reported as the package to install rather than as a network error.
+- `cinesort-cli` and `--cli` resolve the runtime the same way and in the same order, so a machine whose window works has a working CLI. The deb and rpm install the launcher even when the bundled Python link is broken. Launch the window once to repair the runtime if prompted. Both launchers resolve relative media, destination and plan paths from the directory where you ran the command.
 
 > **arm64 note:** the arm64 packages ship a **native arm64 runtime**, so they start offline like the x86_64 ones. The environment is compiled per build machine, so an arm64 package built on x86_64 used to carry x86_64 extensions that the app refused and rebuilt from the network on first launch. The build now installs the arm64 wheels of exactly the same package versions into the arm64 packages (pinned, hash-checked against PyPI, binary-only — `build/after-pack.js`) and checks every compiled extension by its ELF header. Only if those wheels cannot be fetched at build time does a package fall back to the old first-launch rebuild, and the build log says so.
 
 ### Updating the desktop app
 
-Settings shows the running version and, when a newer release exists, a **Download update** button. What it does, and what that is worth trusting:
+Settings shows the running version and, when a newer release has a compatible verifiable package, a **Download update** button. Otherwise the desktop app offers the release page in your browser. What it does, and what that is worth trusting:
 
 - **Only from GitHub, only over HTTPS.** The host is allow-listed (`github.com`, `*.githubusercontent.com`) on the original request *and on every redirect*, with a redirect cap. The asset name, URL, size and checksum come from CineSort's own backend reading the GitHub releases API — never from the page.
 - **Size and sha256 are mandatory.** An asset the release does not describe with both is **not offered and not downloaded**; the card says so and points at the release page instead of quietly installing something it could not check. The transfer is also cut off the moment it exceeds the declared size.
@@ -150,9 +150,9 @@ Settings shows the running version and, when a newer release exists, a **Downloa
 - **Signed releases.** A build that embeds a release public key (`RELEASE_PUBLIC_KEY` in `electron/updater.js`) installs a package only if the release also carries `<package>.sig`: an Ed25519 signature over the package's name and sha256, made by a key that is never on GitHub. Signing the name too means an old signed package cannot be republished under a newer version. The signature is checked from the release metadata **before** the package is downloaded, and the download is then tied to the signed checksum. Until a key is embedded nothing changes — every release so far has shipped unsigned.
 - **Staged privately, verified twice.** The package lands in a `0700` directory under the app's own data folder (not `~/Downloads`, where any local process could watch for the name), under a random name created exclusively, and becomes read-only once verified. It is re-hashed immediately before install, so a file swapped between the two clicks can never reach the package manager. One download and one install at a time.
 - **deb / rpm** are installed by your distro's own package manager under a polkit prompt — CineSort never runs as root itself. If the package manager refuses, **nothing has changed**: the verified file stays staged, your file manager opens on it, and the running version is intact.
-- **AppImage** is replaced in place, and the previous executable is kept as `CineSort.AppImage.backup` until the new one has actually started. If the new build will not launch, the old one is put back and CineSort keeps running; the backup is removed on the first successful launch of the new version. The copy in `~/.local/bin` that your menu entry points at is re-staged by **version**, so an update that happens to be the same size is no longer missed, and its `Exec=` line is quoted — an AppImage in a path with spaces launches correctly.
+- **AppImage** is replaced in place, and the previous executable is kept as `CineSort.AppImage.backup` until the new one has actually started. If the new build will not launch, the old one is put back and CineSort keeps running; the backup is removed after the expected AppImage loads its backend and main window. Keep the app open during this check. A deferred restart leaves the backup in place until that launch succeeds. If a deferred launch fails, open the backup to run the previous version. Older builds may require manually moving the backup back into place. The copy in `~/.local/bin` that your menu entry points at is re-staged by **version**, so an update that happens to be the same size is no longer missed, and its `Exec=` line is quoted — an AppImage in a path with spaces launches correctly.
 
-Disable the check entirely with `CINESORT_UPDATE_CHECK=0`. Nothing ever installs itself: every step is a button.
+Disable the check entirely with `CINESORT_UPDATE_CHECK=0`. Nothing ever installs itself: every step is a button. Settings distinguishes disabled and failed checks from a confirmed current version. After a desktop upgrade, Restart later leaves the restart button in Settings for the rest of the session, even offline.
 
 ---
 
@@ -162,9 +162,10 @@ Disable the check entirely with `CINESORT_UPDATE_CHECK=0`. Nothing ever installs
 
 | Source | Key required? | What it unlocks |
 |--------|:---:|---|
-| **TVMaze** | No | Free TV episode data, no limits |
-| **TMDb** | Optional | Movies + TV; your own key unlocks full API access. |
-| **OMDb** | Optional | IMDb data; automatically used as fallback when TMDb returns no results. Unlocks niche titles TMDb may miss. |
+| **TVmaze** | No | Series, episode lists and series lookup by IMDb ID |
+| **MusicBrainz** | No | Recording and release metadata |
+| **TMDb** | Yes | Films and TV. CineSort ships without a key. |
+| **OMDb** | Yes | IMDb records and film search. Automatic movie matching searches both configured film providers concurrently. |
 
 ### Getting a TMDb key (free)
 
@@ -189,14 +190,14 @@ Click the **Settings** button in the top-right of the app.
 - Paste your key into the relevant field (the eye button toggles visibility)
 - Click **Save & Apply**
 - Keys take effect immediately — **no restart required**
-- They are stored in `~/.config/cinesort/keys.env` with permissions `0600` (owner-read only) and survive app upgrades
+- They are stored in `~/.config/cinesort/keys.env` with permissions `0600` (owner read and write) and survive app upgrades
 
 **How that file is written**, for anyone sharing a host:
 
 - The directory (`~/.config/cinesort`, or `config/` under `CINESORT_DATA_DIR`) is created `0700` when CineSort creates it. An existing one is **left as you set it** — a shared volume may use group access deliberately — but Settings tells you when it is readable or writable by other accounts, because the keys live inside it.
 - Each save writes a fresh file created `0600` under a random name in that directory, flushes it to disk, and renames it into place. The key bytes are never in a file another account could read, not even for an instant and not even under a permissive `umask`; an interrupted save leaves the previous file exactly as it was and no readable leftover.
 - CineSort will **not** write credentials through a symbolic link at either path. If `keys.env` is a link, the save is refused with that reason — replace it with a regular file, or point `CINESORT_DATA_DIR` at the real location.
-- To recover from wrong ownership after moving a volume between hosts: `chown -R you:you ~/.config/cinesort && chmod 700 ~/.config/cinesort && chmod 600 ~/.config/cinesort/keys.env`. In Docker the entrypoint does the equivalent for `/data/config` on every start, using `PUID`/`PGID`.
+- To recover from wrong ownership after moving a volume between hosts: `chown -R you:you ~/.config/cinesort && chmod 700 ~/.config/cinesort && chmod 600 ~/.config/cinesort/keys.env`. For Docker, follow *Container identity and permissions* below.
 
 ### Option B — Docker Compose (server / NAS installs)
 
@@ -251,7 +252,7 @@ Restart the app for changes to take effect when editing the file manually.
 | `PUID` | `1000` | User ID for file permissions — run `id -u` on your host. Must be numeric and non-zero; see *Container identity and permissions* |
 | `PGID` | `1000` | Group ID for file permissions — run `id -g` on your host. Must be numeric and non-zero |
 | `CINESORT_ALLOW_ROOT` | *(unset)* | Set to `1` to allow `PUID=0`/`PGID=0`. Deliberate root mode — CineSort can then move and delete anything it can reach |
-| `TMDB_API_KEY` | *(bundled)* | Custom TMDb v3 API key |
+| `TMDB_API_KEY` | *(none)* | Your TMDb v3 API key |
 | `OMDB_API_KEY` | *(none)* | OMDb API key; OMDb is silently disabled without it |
 | `TMDB_LANGUAGE` | *(none — English)* | TMDb metadata language for titles/overviews used in filenames (ISO code, e.g. `de-DE`, `ro-RO`). Also settable in the app Settings. TVmaze/OMDb are English-only. |
 | `CINESORT_UPDATE_CHECK` | `1` | Set to `0` to disable update checks against the GitHub releases API — both the once-per-day automatic check and the Settings "Check for updates" button (the only non-metadata outbound request; nothing ever auto-installs) |
@@ -259,7 +260,7 @@ Restart the app for changes to take effect when editing the file manually.
 | `CINESORT_REVIEW_CONFIDENCE` | `0.6` | Matches below this score are suggestions: unchecked in the page until you tick them, counted in "Review N matches", never renamed by a watch folder, and left in place by `cinesort rename` unless `--min-confidence` lowers the floor (0–1) |
 | `CINESORT_CACHE_TTL` | `900` | Seconds that provider responses (searches, episode lists) are cached **in memory** — re-matching the same show costs zero requests within this window. `0` disables caching. Bounded (about 40 MB at most) and never written to disk; saving Settings empties it |
 | `CINESORT_REMEMBER_MATCHES` | `0` | Set to `1` to keep, on disk, which film or episode each renamed file was (`matches.json`), so scanning it again needs no lookup. Off by default because it stores file paths. Also in Settings. See *What CineSort stores* |
-| `CINESORT_WATCH_INTERVAL` | `60` | Seconds between watch-folder checks (Settings → Watch folders). Minimum 2 |
+| `CINESORT_WATCH_INTERVAL` | `60` | Seconds between watch-folder checks (Settings → Watch folders). 2 to 86400, including fractions |
 | `CINESORT_WATCH_SETTLE_POLLS` | `2` | Consecutive unchanged checks a file must survive before a watch rule touches it. Minimum 2 |
 | `CINESORT_HOST` | `0.0.0.0` | Server bind address |
 | `CINESORT_PORT` | `8888` | Server port |
@@ -348,11 +349,13 @@ A hand-typed name goes through **exactly the rules a generated one does**: the s
 | Preset | Template | Use for |
 |--------|----------|---------|
 | **TV** | `{n}/Season {s}/{n} - {s00e00} - {t}` | Plex/Jellyfin TV libraries |
-| **Film** (default) | `{n} ({y})/{n} ({y})` | Plex/Jellyfin movie libraries |
+| **Film** (default) | `{n} ({y})/{n} ({y}){partN}` | Plex/Jellyfin movie libraries |
 | **Anime** | `{n}/{n} - {absolute} - {t}` | Absolute-numbered anime |
+| **Film (collections)** | `{collectionN}{name} ({year})/{name} ({year}){partN}` | Group matched franchises |
+| **Music** | `{artist}/{album}/{track} - {title}` | Artist and album folders |
 | **Flat** | `{n} - {s00e00} - {t}` | Rename in-place, no folders |
 
-Or build your own: type tokens directly — the **tokens** link beside the template field opens the full click-to-copy reference (Settings → Template tokens) — and a **live preview** shows the resulting path for the first file as you edit, naming any token it does not recognise instead of leaving it in the name.
+Or build your own: type tokens directly — the **tokens** link beside the template field opens the full click-to-copy reference (Settings → Template tokens) — and a **live preview** shows an example before final filename cleanup, using the first selected file, first scanned file or a placeholder as you edit, naming any token it does not recognise instead of leaving it in the name.
 
 The table below is **generated** from `app/core/formatter.py` by `tools/gen_token_table.py`, and `tests/test_formatter.py` re-runs the generator and fails if the file on disk differs — the table, the Settings palette and the formatter cannot drift apart. Do not edit it by hand; run `.venv/bin/python3 tools/gen_token_table.py --write`.
 
@@ -400,9 +403,11 @@ The table below is **generated** from `app/core/formatter.py` by `tools/gen_toke
 | `{discN}` | "Disc 2/" — nests multi-disc releases one folder deeper, single-disc releases unchanged | `Disc 2/` |
 <!-- tokens:end -->
 
-**Separators are yours, text is the provider's.** The `/` you type in a template is what creates folders; a `/` inside a *value* is part of a name. The band **AC/DC** is one folder named `AC-DC`, and a film called **Face/Off** is `Face-Off (1997)` — neither splits into two levels, and no metadata can add a directory level or climb out of your Destination. The one exception is `{collectionN}`, which exists to nest franchise films one folder deeper: it may add that single level, and a slash inside the franchise *name* is still just text.
+**Separators are yours, text is the provider's.** The `/` you type in a template is what creates folders; a `/` inside a *value* is part of a name. The band **AC/DC** is one folder named `AC-DC`, and a film called **Face/Off** is `Face-Off (1997)` — neither splits into two levels, and no metadata can add a directory level or climb out of your Destination. Two tokens can add one folder each. `{collectionN}` adds a matched franchise folder and `{discN}` adds a folder such as `Disc 2/` on multi-disc releases. Slashes inside names remain text.
 
 **A template that names nothing is refused.** `{episode}` (a typo — the token is `{e}`) or a template whose tokens are all empty for a given file used to resolve to the destination *folder* and then fail the rename with "a folder already exists there". Such a row now says so, by name, while the rest of the batch proceeds; the live preview flags it as you type.
+
+`{id}` uses the ID of the provider that supplied the match, including a fallback. A TVmaze show keeps its TVmaze ID even when it also has an IMDb ID. Use `{imdbid}` for the external ID. If an older review lacks the provider ID, match again before using `{id}`.
 
 Empty tokens collapse cleanly — `{n} ({y}) [{edition}]` renders as `Movie (2010) [Extended]` for an extended cut and plain `Movie (2010)` otherwise, matching Jellyfin/Plex edition naming. The id tokens enable agent hints like `{n} ({y}) [imdbid-{imdbid}]`: `{tmdbid}` is set for TMDb matches, and `{imdbid}` is set for films matched via OMDb **and for series** (TMDb's external ids, or TVmaze's own — previously TV always rendered an empty hint). TVmaze's internal show ids still map to neither token; an empty id collapses the whole `[imdbid-…]` hint. `{id}` keeps its source-dependent value for existing templates.
 
@@ -417,7 +422,11 @@ Empty tokens collapse cleanly — `{n} ({y}) [{edition}]` renders as `Movie (201
 | **Hard Link** | Same-filesystem hard link at the new path |
 | **Symlink** | Symbolic link — not supported on SMB/FAT |
 
+Temporary names use a short random name beside the destination. Numbered conflicts and parked replacements reserve room for the marker and extension within the 255-byte UTF-8 limit, shortening the title where necessary.
+
 **What "finished" means.** A copy, a reflink and a move that has to cross filesystems all build their content in a temporary file beside the destination (`.cinesort-partial-…`), and only then commit it into the final name with a single rename. So a copy that runs out of space, or one you interrupt, leaves the original untouched and **no file under the finished name** — never a half-written file that looks like media. The source of a cross-device move is removed only after the full copy has landed. In the one case where the data is complete but the final rename itself fails, the temporary file is **kept** and the error names it, because by then it may be the only copy.
+
+For a failed final rename, choose **Copy recovery path** in Results or History. Inspect that file and the destination before moving anything, especially if the previous occupant was restored. The failed operation has no Undo. The CLI and API report `failure_phase` as `commit` and include `retained_path`. The watcher reports the location and skips retries for the unchanged file during this session.
 
 **Move + Keep Link is two steps**, and they can part company: the move succeeds and the symbolic link it should leave behind is refused (SMB, FAT, a read-only source folder). That is reported as **incomplete** rather than as a success — the results dialog and the History row both say which link is missing and where the file went, and the row is undoable like any other. Counts separate the three outcomes: *succeeded*, *incomplete*, *failed*.
 
@@ -444,6 +453,8 @@ Set **Destination** in the options card to build template paths under a target f
 
 **The file's own tags are read first.** A ripped library usually knows exactly what it holds, and a folder called `New Folder` full of `01.flac` is only uninformative from the outside. CineSort reads the embedded artist, album artist, album, title, track, disc, date and MusicBrainz IDs from **FLAC, MP3 and M4A/MP4** files, and uses them as the first evidence for the match — `01.flac` with proper tags now lands as `Radiohead/OK Computer/02 - Paranoid Android.flac` instead of scoring its own filename against itself.
 
+For MP3 files, the MusicBrainz UFID identifies the recording. Picard’s Release Track Id identifies a track on a particular edition and is used only for edition matching. A clearly conflicting tagged title holds an inferred recording for review. CineSort reads older MP3 identifiers again before reuse and asks for a fresh match if the recording evidence changed.
+
 A file carrying a **MusicBrainz recording ID** (anything tagged by Picard) is looked up by that ID rather than searched for: it already knows which recording it is.
 
 **Nothing is written back.** CineSort opens audio files read-only and never edits a tag — the bytes of your media are not its to change. Other audio formats, and files whose tags cannot be read, simply fall back to the filename and folders, exactly as before.
@@ -463,7 +474,9 @@ An automatic match answers *which song*. It does not answer *which pressing* —
 1. Search by artist and album (both prefilled from the row).
 2. Each edition is listed with what tells them apart — year, country, format (`2×CD`), track count, and MusicBrainz's own disambiguation (`EMI SWINDON`, `UDEN`).
 3. Picking one shows the **disc/track table** with every file in that album group placed on it, and *how* it was placed: by its own disc/track tags, by its title, or merely by file order.
-4. **Use this release** names them all — and only them. Nothing outside that album group is touched.
+4. **Use this release** applies the preview to that group alone. Tracks with uncertain placement stay unchecked. If you change the review or naming settings, preview the release again.
+
+Automatic questions use the exact tracks sent for matching. When you open **Choose release** yourself, CineSort groups tracks by their tagged MusicBrainz release ID, or by album folder, album name and album artist. Disc subfolders stay together, and individual track artists can differ on a compilation.
 
 **A placement nobody is sure of is applied but left unselected**, so Rename skips it until you say otherwise. Order is a guess, and renaming the wrong track of a 27-track box set is not a mistake you notice by looking at the result. The same goes for two files claiming one track.
 
@@ -489,7 +502,7 @@ Or mount an `fpcalc` you already trust and point `CINESORT_FPCALC` at it — [Ch
 
 **What leaves your machine, exactly:** the acoustic fingerprint and the track's length. Not the file, not its name, not its path, not its tags. The fingerprint is computed locally by `fpcalc` and cannot be turned back into audio. CineSort explains this once, before the first lookup, and does nothing if you decline. AcoustID is a free, community-run service **for non-commercial use**.
 
-**It answers, it does not act.** You get a list of candidate recordings with AcoustID's own confidence and how many people's submissions agree; picking one looks it up through MusicBrainz exactly as a tagged file would be. Nothing is renamed until you pick, an unrecognised track leaves the row untouched, and **no tag is ever written to your files**.
+**It answers, it does not act.** You get a list of candidate recordings with AcoustID's own confidence and how many people's submissions agree; picking one asks MusicBrainz for that exact recording ID. If MusicBrainz cannot confirm it, the previous name and selection stay in place. You can run **Match** separately to try the usual lookup. Nothing is renamed until you pick, an unrecognised track leaves the row untouched, and **no tag is ever written to your files**.
 
 Three tokens exist for this layout: `{albumartist}` (the release credit — on a compilation that is `Various Artists`, not the track's artist), `{disc}`, and `{discN}`, which adds `Disc 2/` **only** when the release actually has more than one disc, exactly like `{collectionN}` for film franchises. A template of `{albumartist}/{album}/{discN}{track} - {title}` therefore gives:
 
@@ -511,9 +524,10 @@ When the video **is** in the batch, nothing changes: it still supplies the name,
 **Which video a subtitle belongs to** is decided in order, and anything the order cannot settle is refused with the reason on the row rather than guessed:
 
 1. **The same folder, same name** — `/Film/Movie.mkv` for `/Film/Movie.en.srt`. A basename is not unique across a recursive scan, so a library laid out as one folder per film keeps each subtitle with its own video; `Movie.mkv` in two folders no longer pulls both `.srt` files into whichever was matched last.
-2. **One video of that name anywhere in the batch** — subtitles kept in a sibling `Subs/` folder still pair, because one candidate is not an ambiguity. Several videos with that name in different folders are **skipped**.
-3. **Same detected season/episode** — for subtitles from a different release, which share no name with the video. A candidate in the subtitle's own folder wins; otherwise several candidates (quality doubles) are **skipped**.
-4. **Nothing in the batch** — the subtitle is matched on its own, as above.
+2. **Same show and episode in the same folder** — a different release can still be the local owner. Subtitles stay with a held video even when another folder has a successful match.
+3. **One video of that name anywhere in the batch** — subtitles kept in a sibling `Subs/` folder still pair, because one candidate is not an ambiguity. Several videos with that name in different folders are **skipped**.
+4. **Same detected season/episode elsewhere** — for subtitles from a different release, which share no name with the video. A candidate in the subtitle's own folder wins; otherwise several candidates (quality doubles) are **skipped**.
+5. **Nothing in the batch** — the subtitle is matched on its own, as above.
 
 Two videos sharing a stem in one folder (`Movie.mkv` beside `Movie.avi`) are an ambiguity too, and are skipped for the same reason.
 
@@ -534,11 +548,11 @@ Inception (2010)/Inception (2010).mkv
 
 `{collection}` is the franchise name on its own; `{collectionN}` adds the trailing slash so one template serves both cases. The name is TMDb's verbatim, which is what Plex's collection agent matches on.
 
-TMDb keeps a film's collection — and its IMDb id — on the full movie record rather than in search results, so reading either costs one extra request per film. CineSort fetches it **only when your template mentions `{collection}`, `{collectionN}` or `{imdbid}`**: the default preset pays nothing for tokens you never typed. A side effect worth knowing: `{imdbid}` now resolves for TMDb-matched films too, not just OMDb ones.
+CineSort requests TMDb film details for `{collection}`, `{collectionN}` and `{imdbid}`. Even with the default template, matching may request details to compare IMDb IDs when TMDb and OMDb return the same title and year. An exact TMDb film pick also uses the details record. Cached results can avoid repeat requests.
 
 ### Split (multi-part) movies
 
-A film delivered as `Movie.2010.CD1.mkv` / `CD2.mkv` used to render one destination twice — one part was skipped, or renamed `Movie (2010) (2).mkv`, which no media server stacks back into a single entry. `CD1`, `Part1`, `pt2`, `Disc 1` and `Disk 2` are now detected and exposed as `{part}` / `{partN}`; the **Film** preset uses `{partN}`, so the parts land as `Movie (2010) - Part 1.mkv` and `- Part 2.mkv` and Plex/Jellyfin play them as one film. Single-file releases are unaffected — the token renders empty.
+A film delivered as `Movie.2010.CD1.mkv` / `CD2.mkv` used to render one destination twice — one part was skipped, or renamed `Movie (2010) (2).mkv`, which no media server stacks back into a single entry. `CD1`, `Part1`, `pt2`, `Disc 1` and `Disk 2` are now detected and exposed as `{part}` / `{partN}`; the fresh browser, **Film** preset and CLI or API movie matches without a template use `{partN}`, so the parts land as `Movie (2010) - Part 1.mkv` and `- Part 2.mkv` and Plex/Jellyfin play them as one film. Single-file releases are unaffected — the token renders empty. Existing saved and explicit templates keep their behavior.
 
 `Part` is only read as a part number when it follows the year: in `Harry.Potter.and.the.Deathly.Hallows.Part.1.2010.mkv` it belongs to the title, and CineSort leaves it there.
 
@@ -565,15 +579,17 @@ The scan and the match are repeatable. **The review is not** — the corrections
 Two things it deliberately does not do:
 
 - **Resuming renames nothing.** It fills the review and stops. Nothing is scanned, matched or moved by loading a session.
-- **It does not trust the snapshot about your disk.** Every path is checked when you resume. A file that has been deleted, moved or *replaced since you saved* comes back marked **Held**, with the reason on the row — it is left unselected and Rename skips it, because a decision made about a file that is no longer there is not a decision you can execute. Match it again and it is a normal row.
+- **It does not trust the snapshot about your disk.** Every path is checked when you resume. A file that has been deleted, moved or *replaced since you saved* comes back marked **Held**, with the reason on the row — it is left unselected and Rename skips it, because a decision made about a file that is no longer there is not a decision you can execute. If a video’s episode choice expires, any paired subtitle that inherited its name is held too. Rescan and match both files together.
 
-Saving again under the same name replaces that session. CineSort keeps the 20 most recent and drops the oldest; **Delete** removes one outright. Saved reviews live in the **Reviews** menu beside Rename.
+Saving again under the same name updates just that review. A saved suffix choice is checked against current filenames when planning. Replacing an existing file always requires fresh approval. A review without a verifiable file identity needs a fresh match. CineSort keeps the 20 most recent and drops the oldest; **Delete** removes one outright. Saved reviews live in the **Reviews** menu beside Rename.
 
 ### Taking a plan somewhere else
 
 A saved review is this instance's own state. A **plan** is the same decisions written down as a document: **Reviews → Export plan…** writes a JSON file you can read, keep as a record of what was about to happen, or carry to the machine that actually holds the media. **Import plan…** reads one back.
 
 **Plans are portable because paths in them are relative.** A plan exported against `/mnt/media` imports against `/Volumes/media` or `/srv/tv` without any row changing identity — you say which folder the plan's root is *here*, and the roots the exporter used travel along only as a hint. Rows that would land outside the folders you named are refused outright.
+
+A blank destination keeps a simple name beside the mapped source. For a nested proposal exported against a separate library, map the destination folder explicitly. CineSort holds missing or ambiguous targets for review. Refresh preserves proposed names. Editing the template or destination can re-render video names using the exported file details.
 
 Three things a plan deliberately cannot do:
 
@@ -600,6 +616,8 @@ A **Cancel** button appears in the status bar while a scan or match is running. 
 Cancelling a **match** keeps everything already matched; the files it never reached are listed as *"Cancelled before matching"* so nothing silently disappears from the list. Cancelling a **scan** discards the partial walk rather than presenting half a folder as the whole one. Cancelling a **rename** takes effect between files — the one being copied is never interrupted — and everything already done keeps its History row.
 
 **Cancel stops the run you are watching, not whatever happens to be running.** Every scan, match and rename gets an id; the Cancel button sends it, and a cancel that names a run which has already finished is refused instead of arming the flag for the next one. That used to be a real hazard with two browser tabs: one client's Cancel stopped the other's work.
+The browser tags each request with `X-CineSort-Request` and waits for a matching progress response before sending Cancel with the server job ID. An early click stays queued while admission or polling is pending. Older API clients can still omit `job_id`, which targets the current run of that kind and is unsafe across tabs. Duplicate comparisons have an indeterminate progress bar. Library inventory has no browser stop control.
+
 
 ### Keyboard controls
 
@@ -609,6 +627,7 @@ The panes are reachable without a pointer. Nothing here fires while you are typi
 |---|---|
 | `↑` / `↓` | Move the row focus (skips rows the filter is hiding) |
 | `M` | Mark the focused row for remapping; `M` on a second row swaps the two matches |
+| `Shift+F10` or `Menu` | Open all actions for the focused file. Use arrows or Tab to move, Enter or Space to activate and Escape to return. |
 | `F2` | Edit the focused row's name by hand |
 | `Delete` | Remove the selected files from the list |
 | `Ctrl`+`A` | Select every file |
@@ -621,7 +640,7 @@ Normal-size readable text — including placeholders, secondary hints and the di
 
 ### What a file actually is
 
-A release tag is a claim somebody typed. `Movie.2010.1080p.x265.mkv` says 1080p and x265 because that is in the name, and a re-encode, a hand-rename or a careless uploader says whatever it says. For naming that is usually fine — for **Replace (upgrade)**, which deletes one of two copies, it is a claim being used as a measurement.
+A release tag is a claim somebody typed. `Movie.2010.1080p.x265.mkv` says 1080p and x265 because that is in the name, and a re-encode, a hand-rename or a careless uploader says whatever it says. For naming that is usually fine — for **Replace (upgrade)**, which parks the displaced file for recovery, it is a claim being used as a measurement.
 
 Right-click a row → **Inspect media** reads the container instead: resolution, video codec and profile, frame rate, duration, bitrate, every audio track with its channel layout and language, and the subtitle tracks. With rows selected it inspects the batch. Everything it shows is tagged **measured**, and **View metadata** grows a *Technical* section once a file has been inspected.
 
@@ -632,13 +651,15 @@ Right-click a row → **Inspect media** reads the container instead: resolution,
 
 A name that claims nothing is silent, not wrong, and release tags are matched against codec names (`x265` *is* `hevc`, `DD+` *is* `eac3`), so only real disagreements are reported.
 
-**This needs `ffprobe`, and CineSort does not bundle it.** Measured on this tree, adding FFmpeg to the Docker image takes it from **284 MB to 895 MB**, and most people never need this. Install it where you want it — `apt install ffmpeg`, `dnf install ffmpeg`, or set `CINESORT_FFPROBE` to a binary — and the action appears; without it, the dialog says exactly what is missing. Results are cached per file (by size and modification time, so an unchanged file is read once), nothing is ever written back, and a file the probe cannot read fails on its own row.
+**This needs `ffprobe`, and CineSort does not bundle it.** Inspection ignores flagged artwork and reports when more than 32 audio or subtitle tracks are present. Install it where you want it — `apt install ffmpeg`, `dnf install ffmpeg`, or set `CINESORT_FFPROBE` to a binary — and the action appears; without it, the dialog says exactly what is missing. Results are cached per file (by file identity, size, timestamps and tool path, so an unchanged file is read once), nothing is ever written back, and a file the probe cannot read fails on its own row.
 
 ### This release numbers the episodes differently
 
 Anime and DVD releases are numbered in an order the provider does not publish. `Show - 12.mkv` is S02E05 on the DVD, and the aired list has an S01E12 that fits perfectly — so the match is confident and wrong.
 
 **Shift episode numbers** (right-click a series row) still handles the simple case: one offset across one group, applied in the browser. What it cannot do is express a per-episode mapping, survive a reload, or be seen by the CLI and watch rules.
+
+Each match job reads saved orders on its first series lookup and shares that snapshot across the batch. Changes made afterwards apply to the next job.
 
 **Episode order** (right-click a matched series row) does. An order is a named table of *source position → aired episode*, stored against one provider show:
 
@@ -651,7 +672,7 @@ S01E05, 1, 2
 
 The source is `S01E05`, `1x05`, or a bare number for absolute numbering; a header line and `#` comments are ignored. Paste it in, or type the lines by hand.
 
-**For a TMDb show you usually do not have to.** The same dialog lists the orders TMDb publishes for the show — DVD, absolute, digital, story arc — and previews each against the show's files in your review: how many it covers, which would be renumbered, which would be held, and where the files' own episode titles agree. When at least two episode titles speak for one order, it is pointed out. Nothing changes until you choose one; it is then stored like any other order, with the TMDb group it came from, and **Refresh** asks TMDb again (the version only goes up if the order actually changed). An order you made by hand is never replaced by one of the same name. TVmaze publishes no alternate orders, so a TVmaze show keeps the CSV route; so does TMDb without a key.
+**For a TMDb show you usually do not have to.** The same dialog lists the orders TMDb publishes for the show — DVD, absolute, digital, story arc — and previews each against the show's files in your review: how many it covers, which would be renumbered, which would be held, and where the files' own episode titles agree. A range counts as covered only when all its episodes map to one continuous aired run. Multiple encodes of the same episode count once toward a recommendation. The preview and rematch use the same provider and show ID. Select any unidentified held rows to include them when their detection group identifies only that show. Nothing changes until you choose one; it is then stored like any other order, with the TMDb group it came from, and **Refresh** asks TMDb again (the version only goes up if the order actually changed). An order you made by hand is never replaced by one of the same name. TVmaze publishes no alternate orders, so a TVmaze show keeps the CSV route; so does TMDb without a key.
 
 Four things about it are deliberate:
 
@@ -673,6 +694,8 @@ It reports only what can be observed from names and the filesystem:
 - **Unnameable** — files detection cannot get a title out of, which are the ones that will come back unmatched. A bare `1.mkv` inside a folder named after a show is *not* one of these, because detection reads the folder too.
 - **Inconsistent naming** — files out of step with the shape of their neighbours, reported only where there is a convention to be out of step with. A folder where everything differs is a mixed folder, not a finding.
 
+Inventory uses filenames and filesystem metadata only. It flags a missing subtitle only when at least four videos share a folder and every other video has a matching subtitle. If more than 50,000 files are found or a directory or entry cannot be inspected, the report marks the inventory incomplete and omits companion and naming comparisons for the whole walk. Regular scans still read audio tags.
+
 **It will not tell you an episode is missing.** "Season 2 is missing episode 7" means asking a provider about every show in the library, and being wrong about specials, multi-part episodes and regional orders. A guess dressed as an inventory finding is worse than no finding.
 
 **It opens no media file and writes nothing** — names and `stat` only, so it is fast on a network share and costs nothing to run on a library you are not sure about. An empty folder that exists is reported as such, and named as a possible unmounted volume rather than as an empty library. Findings can be filtered by kind and sent into the normal review with **Send to review**, which is where acting on them belongs.
@@ -684,7 +707,9 @@ It reports only what can be observed from names and the filesystem:
 **Identical files** (beside the bulk-selection buttons) reads the bytes. Two things keep that affordable and honest:
 
 - **Only files that share a size with another are ever read.** Two files of different sizes cannot be identical, so on a normal library that is a small fraction of it — and CineSort tells you how much it would read *before* reading it, because on a share this is minutes per gigabyte.
-- **The whole file, every time.** Hashing the first few megabytes is how a deduplication tool is fast and wrong: two releases of one episode share a header and differ in the last reel. Identical here means every byte matched.
+- **Whole-file comparisons.** Hashing the first few megabytes is how a deduplication tool is fast and wrong: two releases of one episode share a header and differ in the last reel. Identical here means every byte matched.
+
+The estimate is an upper bound in bytes. CineSort reuses whole-file digests while the file identity, size and timestamps agree. Results count bytes actually read, including zero on a cache hit. Logical duplicate bytes include linked names. Estimated separate-copy savings exclude extra hard links and can differ from physical storage on compressed or shared filesystems. Missing, changed and unreadable files are marked unknown.
 
 In the conflict dialog, a duplicate-destination group gains **Compare contents**, which answers the question that one actually poses: *same file, or two different encodes?*
 
@@ -693,6 +718,8 @@ In the conflict dialog, a duplicate-destination group gains **Compare contents**
 ### Will this batch fit?
 
 CineSort has always known how big your files are and reported the disk being full *after* filling it — halfway through a 400 GB copy onto a NAS with 80 GB left.
+
+Folders on one device share a single free-space estimate. Changing the selection clears the previous estimate while the plan refreshes. Unknown costs remain marked unknown.
 
 Once there is a plan, a strip above **New names** says what it would write and what is free where it lands. It is part of the plan itself, so it updates with every template, destination or action change rather than being a separate button you have to remember.
 
@@ -703,7 +730,10 @@ What it writes depends on the action, and that is the point:
 | Copy | every byte, at the destination |
 | Move **within one filesystem** | **nothing** — it is a rename |
 | Move across filesystems | every byte |
-| Hard link, symlink, reflink | a directory entry. All three require one filesystem and fail loudly rather than silently falling back to a copy |
+| Keep link | same as moving, plus a symbolic link at the source |
+| Hard link, reflink | no full copy, requires one filesystem |
+| Symlink | link only, may span filesystems |
+| Test | nothing |
 | Rename (in place) | nothing |
 
 Telling you a same-disk move of 400 GB needs 400 GB free would scare you off the one operation that is free, so it does not.
@@ -727,6 +757,8 @@ Numbers from this machine (local disk, warm cache) rather than estimates, so you
 
 What that means in practice: a 10,000-file batch is comfortable. Above 200 files a pane holds only the rows in view, so what you see no longer costs more as the batch grows; what does grow is the work done on *every* row — matching, and re-planning after a template or Destination change. The first-render and scan figures above the windowing rows were measured before it and were not repeated. **These are local-disk numbers.** On an SMB or NFS share the enumeration is dominated by the share's own latency, which is exactly why it now runs off the event loop; CineSort has not been benchmarked against network storage here, so no claim is made for it.
 
+Directory scans count distinct resolved media paths after exclusions and scope checks. An oversized selection fails before metadata detection, including on the CLI. A watch rule holds the entire ready batch if it exceeds the limit. Inventory can still report a partial walk.
+
 **One batch holds at most 50,000 files**, the same ceiling the library inventory uses — five times the comfortable figure above — and a request body is capped at 97 MB. Past either, CineSort refuses with a sentence saying so; scan a subfolder instead. Up to v1.7.1 neither limit existed, and one oversized match request could stall every other request for seconds: under a maximum batch, `/api/health` now answers within about a quarter of a second, measured.
 
 ### One operation at a time
@@ -739,7 +771,9 @@ The review also prevents repeated activation while scanning, matching, or checki
 
 Why a refusal and not a queue: a queue holds a request open for the length of someone else's multi-gigabyte copy, and an honest "busy" is more useful than a request that appears to hang. Watch-folder runs take the same claim as interactive ones, so a background organize can never start underneath a rename you are doing, or the reverse — when a watch rule finds the instance busy it logs *"skipped this cycle"* and tries again on the next poll.
 
-Across **processes** — the desktop app, the CLI, a second instance pointed at the same `CINESORT_DATA_DIR` — the claim is a lock file in that directory, so a `cinesort rename` while the app is mid-batch is told the library is busy instead of interleaving with it. History writes take a shorter lock of their own: two processes appending to the log used to lose roughly half of each other's entries. One caveat worth stating: this uses `flock`, which some network filesystems do not implement. If your data directory is on NFS or CIFS, CineSort says so on startup and keeps working — unserialized between processes, though every individual file operation is still refusal-safe.
+Across **processes** — the desktop app, the CLI, a second instance pointed at the same `CINESORT_DATA_DIR` — the claim is a lock file in that directory, so a `cinesort rename` while the app is mid-batch is told the library is busy instead of interleaving with it. Rename, recovery, Undo and history clearing take the library lock first and the history lock second. The worker keeps both until history is saved and the journal is updated. Startup reports deferred recovery if another instance is busy. Restart once the other writer finishes to retry. If a lock file cannot be opened, CineSort refuses the operation.
+
+Some filesystems, including certain NFS and CIFS mounts, do not support `flock`. CineSort warns and continues without cross-process serialization there. Run only one instance on that storage. Before upgrading, stop all writers and back up the active history file and any `journal.jsonl` together.
 
 **On shutdown** CineSort stops accepting new work, gives the operation in flight a few seconds to finish, and closes its provider connections. If the deadline passes, the operation appears in History as `interrupted`, naming both paths — the state of that one file is genuinely unknown, so it is reported rather than guessed at.
 
@@ -768,7 +802,7 @@ A remap is refused, with nothing changed, for a row you named by hand (its name 
 
 ### Fixing a whole season's episode numbers
 
-Anime rips use absolute numbering (`Show - 105.mkv`) and some packs are numbered `E101`+ or start at `E00`, so an entire season lands on the wrong episode. Right-click any episode row → **Shift episode numbers…**, give an offset (and optionally a target season), and every file in that detection group is renumbered and re-matched in one step.
+Anime rips use absolute numbering (`Show - 105.mkv`) and some packs are numbered `E101`+ or start at `E00`, so an entire season lands on the wrong episode. Right-click any episode row → **Shift episode numbers…**, give an offset (and optionally a target season), and the numbered files in that detection group for the same show are renumbered and re-matched in one step. Manual names and explicit episode corrections stay in place.
 
 The dialog tells you the current range and suggests the offset that starts the group at E1. An offset that would produce episode 0 or lower is refused before anything changes.
 
@@ -788,6 +822,8 @@ Two kinds of row keep the destination they have. A **name you typed** takes prec
 
 ### Quality upgrades
 
+Replace applies only to the reviewed action, source and occupied destination. Changing plan settings, resuming a session or changing either file requires a fresh decision. Update the browser and server together. Older approvals without a matching review are ignored.
+
 When a rename lands on a file you already have, CineSort now shows both sides — `existing 720p · BluRay · 1.4 GB → incoming 2160p · BluRay · 18.2 GB` — because it already knew them. Alongside **Rename → (2)** and **Skip** there is **Replace (upgrade)**, and a **Prefer higher quality** checkbox that applies it to every conflict where the incoming resolution is strictly higher.
 
 **Replace never deletes.** The existing file is moved aside as `Movie (2010).replaced-20260906-143012.mkv` in the same folder, both moves are recorded in one history batch, and **Undo** restores the original layout exactly. If the replacement itself fails, the old file is put straight back — and if it cannot be (the destination is no longer free), the error tells you where the file is waiting.
@@ -801,7 +837,8 @@ CineSort claims a destination name before it writes a byte — one exclusive cre
 | At the destination | Outcome |
 |---|---|
 | Nothing | The rename proceeds |
-| A file | Refused, or replaced when you chose **Replace (upgrade)** |
+| A regular file | Replace requires review. **Rename (in-place)** always refuses an occupied different name. Choose a suffix or Skip. |
+| The exact current file path | No change |
 | A **folder** | Always refused. Replace consent covers a file you were shown, not a directory of yours |
 | A **symlink**, live or broken | Refused. Writing through a link changes whatever it points at, which may be nowhere near your library |
 | The **same file** under another name (a hard link, or a case-only difference on a case-insensitive filesystem) | Refused, and said so in those words. A **Hard Link** action is the exception: the link you asked for already exists, so it reports no change |
@@ -817,10 +854,13 @@ Every rename now records **what CineSort decided**, not just what it did: the ma
 
 Alongside that summary each row keeps a **naming record**: the resolved values the name was actually rendered from, the folder they were rooted at, the template and the action. That is a different thing from the match summary, and it has to be, because a name uses more than the match knows — the quality tag, source and codec come from the *file*, the episode range from its filename, and the album may be the one your folder said rather than the provider's. The record is versioned, and the CSV export carries that version per row.
 
-Two things follow from storing it:
+### Exporting and reapplying history
 
-- **Export CSV** writes every field, including the match reasoning and the naming-record version, for spreadsheets or feeding another tool. The log keeps the last 1000 operations; the export is how you keep a permanent record.
+- **Export CSV** summarizes up to the latest 1,000 retained entries by default, newest first. Export regularly before the 1,000-operation limit or clearing history removes older entries. The original columns through `naming_version` keep their meanings. They include the template, provider, confidence and selected title, year, episode and ID fields. The CSV omits file identities, full metadata and the naming record itself. Keep a history backup for Undo and exact reapplication.
+- Read the appended `outcome` column for the current state. An `undone` operation keeps its original details. Undo itself has a separate row with action `undo`. Otherwise a row is `failed`, `partial` (for example, the move succeeded but creating the link failed), `noop` (nothing changed) or `success`. The original `success` flag can still be true for partial, unchanged or undone rows. The remaining columns are `partial` (detail), `noop`, `undone_at`, `failure_phase`, `retained_path` and `watch_rule`. Missing details are blank. Older entries without outcome details use their recorded success flag.
 - **Re-apply** re-renders a past rename under your *current* template — computed entirely from what was stored, so **no provider is contacted** and it works with no API keys at all. The rename itself goes through the normal path, so it is undoable like any other. Re-applying the *same* template is a no-op, including for folder templates: the recorded base is used, so the folders the file already sits in are not created a second time.
+
+Re-apply shows the full paths and uses the recorded action. Current records include the final folder, subtitle language tag and any numbered suffix chosen for a collision. If an older record cannot reproduce the recorded location, choose a Destination before continuing.
 
 Before it acts, Re-apply checks that the row still describes the file: an entry that was **undone**, whose destination is **gone**, or whose file has been **replaced** since is refused with the reason rather than planned anyway.
 
@@ -830,24 +870,29 @@ Before it acts, Re-apply checks that the row still describes the file: an entry 
 
 The history file is the thing undo works from, so it has to survive whatever interrupted the batch — a power cut, a `docker stop`, a laptop lid. Three things make that true:
 
-- **Every operation is journalled at its own boundary.** Beside `history.json` is `journal.jsonl`, an append-only log that records each operation before it touches a file and again once it is done, flushed to the disk each time. On the next start, anything the journal holds that never reached history is written there, so the files that moved are undoable. The journal is deleted as soon as history holds the batch — finding one is normal only while a rename is running.
+- **Every operation is journalled at its own boundary.** Beside the history file (`history.json` or `~/.renamer_history.json`) is `journal.jsonl`, an append-only log that records each operation before it touches a file and again once it is done, flushed to the disk each time. On the next start, anything the journal holds that never reached history is written there, so the files that moved are undoable. CineSort clears completed journal records after saving history. If a journal remains after an interruption, preserve it for recovery.
 - **An operation that was interrupted mid-flight becomes a visible row** marked `interrupted`, naming both paths, saying that whether the file moved is unknown. It offers no Undo, because nothing should act on a state nobody established.
 - **A batch CineSort cannot record is not started.** If the data directory is read-only or full, the rename stops before the first file moves and says so, rather than doing work it cannot account for.
 
 Anything recovered this way is reported at the top of the History dialog.
 
-**A log that cannot be read is kept, never replaced.** A `history.json` damaged by an earlier crash used to read as *empty* — and the next rename then wrote over it. Now it is moved aside as `history.json.corrupt-<timestamp>`, a fresh log is started, and the History dialog tells you which file holds the operations recorded before the damage. Nothing is deleted and nothing is migrated in place: a log written by any earlier version still loads as it always did.
+Moving a previous file aside, putting it back after a failed upgrade and moving each album image all get separate journal records. A completed rollback marks the original move as undone. If recording fails, CineSort stops before starting another move. Check both paths on any interrupted row before proceeding.
+
+History keeps the latest 1,000 entries when adding a batch. This can leave only part of a batch in History. **Undo all** works only on retained rows. If the move to a `.replaced-` name aged out, that file stays beside the destination. Check the files before restoring it manually.
+
+**A log that cannot be read is kept, never replaced.** A history file damaged by an earlier crash used to read as *empty* — and the next rename then wrote over it. Now it is moved aside by appending `.corrupt-<timestamp>` to its filename, a fresh log is started, and the History dialog tells you which file holds the operations recorded before the damage. Nothing is deleted and nothing is migrated in place: a log written by any earlier version still loads as it always did.
 
 ### What Undo will and will not do
 
 Undo deletes a copy or a link, and moves a moved file back. Both are acts of authority over a file on disk, and a filename is not proof of ownership — so each entry now records *what* the operation left at the destination (kind, size, modification time, inode) and Undo checks that it is still that object:
 
+- **Copies, reflinks and hard links require an unchanged original.** Undo checks both recorded file identities and requires hard links to still share the same object. If the original changed, disappeared or cannot be verified, the destination stays in place. This includes older records with only a destination identity. These checks use filesystem metadata, not a content comparison.
 - **Nothing changed, nothing to undo.** An operation whose source and destination resolved to the same file is marked as such. Previously a "copy" onto itself reported success, and undoing it deleted the only copy of the file.
 - **A destination that has changed since is refused**, whether it was edited, replaced or swapped for something else. The message names the full path so you can look and decide for yourself.
 - **Undo happens exactly once per entry.** The row then reads *Undone* instead of offering the button again. Recreating a file under the old name no longer makes the entry replayable against whatever is standing there now.
 - **A Move + Keep Link breadcrumb is only removed while it still points at the file being restored.** A link you re-pointed yourself is left alone, and an *incomplete* keeplink (one whose link was refused) undoes as a plain move.
 
-Entries from before this update have no recorded identity. Their **moves still undo** — restoring a move is itself a move, so a mistake costs nothing. Their **copies and links are refused**, because deleting a file on the strength of a remembered name alone is exactly what these checks exist to prevent; the refusal gives you the path to remove by hand if it is the copy you meant. Your existing log is left untouched: the first write after the upgrade keeps a copy of it as `history.json.pre-identity.bak` beside it.
+Entries from before this update have no recorded identity. Their **moves still undo** — restoring a move is itself a move, so a mistake costs nothing. Their **copies and links are refused**, because deleting a file on the strength of a remembered name alone is exactly what these checks exist to prevent; the refusal gives you the path to remove by hand if it is the copy you meant. On the first rewrite of a nonempty log, CineSort tries to keep a copy beside it with the suffix `.pre-identity.bak`. Keep your own backup too.
 
 ### Shared presets and options
 
@@ -857,9 +902,11 @@ The browser copy is still written first, so the options card never waits on a re
 
 Because the card is usable before that first request answers, the answer only fills in the fields **you have not touched since it went out**: a template typed into a slow-starting tab stays typed. An empty shared destination is a destination somebody cleared, not a missing one, so clearing it on one machine clears it on the next — it used to be skipped, leaving a stale path nothing could get rid of.
 
-`prefs.json` carries a revision, and a save quotes the revision it read. Two browsers that each add a preset therefore **both keep theirs**: the slower save is refused, merged on top of the newer list and sent again, where it previously replaced the list and deleted the other one. If both edited a preset under the *same name*, the stored version stays and CineSort says which name it kept rather than picking for you. A file written before this update loads as revision 1 — nothing to migrate.
+`prefs.json` carries a revision, and a save quotes the revision it read. Two browsers that each add a preset therefore **both keep theirs**: the slower save is refused, merged on top of the newer list and sent again, where it previously replaced the list and deleted the other one. If both edited a preset under the *same name*, the stored version stays and CineSort says which name it kept rather than picking for you. An empty store and older files without a revision start at revision 1. The browser waits for that first read, then sends only changed fields. The theme and last scan path stay local. A deletion survives a conflicting save unless another browser edited that same preset. Older clients can still submit unquoted writes, which merge directly without conflict detection. If the server is unavailable, local settings remain usable. The next edit retries the read.
 
 ### Profiles
+
+If CineSort cannot read `profiles.json` or `prefs.json`, the corresponding list or settings may appear empty. Saves to that file are refused until you restore access, repair the file, or open it with a version that supports its format. Keep the original before attempting repairs. Profiles outside the current allowed folders stay on disk while hidden. You can still edit other profiles.
 
 A template preset changes one field. Switching from a film library to a music one changes five — the action, the destination, the template, the source and the scan toggles — in the right order, every time.
 
@@ -873,23 +920,25 @@ Watch rules gain a **Preset…** dropdown that fills the template field. The rul
 
 ### Matching & performance settings
 
-Settings → **Matching & performance** exposes five knobs that were previously environment-variable-only, and therefore unreachable on the desktop packages (a `.desktop` launcher passes no environment):
+Settings → **Matching & performance** exposes five controls without requiring launcher environment changes.
 
 | Setting | Meaning | Default |
 |---|---|---|
 | Weak-match warning | Rows below this score are flagged as weak for review | `0.4` |
 | Auto-rename threshold | Watch folders never rename below this score | `0.6` |
-| Watch interval | Seconds between watch-folder checks | `60` |
+| Watch interval | Seconds between checks, 2 to 86400 including fractions | `60` |
 | Metadata cache | How long provider responses are reused; `0` disables | `900` |
 | Remember what renamed files were matched as | Keeps each renamed file's identity on disk so a later scan needs no lookup | off |
 
 Changes apply to the next match — no restart. Values are stored in `keys.env` alongside your API keys.
 
-**Saved as one configuration.** A change is merged with the values in force and the whole result is checked, so a partial save cannot invert the pair: setting only the weak-match warning to `0.95` while auto-rename sits at `0.6` is **refused**, naming the threshold it would have crossed, rather than accepted into a state where every match reads as both weak and auto-renameable. A value outside its range is refused too — it used to report success and be discarded, leaving the card showing the old number. After a save the card shows the settings **actually in force**.
+**Saved as one configuration.** Settings sends only changed values. Threshold edits must work both with the current environment and after restarting without overrides. A change is merged with the values in force and the whole result is checked, so a partial save cannot invert the pair: setting only the weak-match warning to `0.95` while auto-rename sits at `0.6` is **refused**, naming the threshold it would have crossed, rather than accepted into a state where every match reads as both weak and auto-renameable. A value outside its range is refused too — it used to report success and be discarded, leaving the card showing the old number. After a save the card shows the settings **actually in force**.
 
 **The file is written before the process changes.** If the config file cannot be written (read-only volume, full disk) nothing is applied, so what you see after a restart is what you saw before it.
 
 **Precedence, on reads and writes:** an environment variable wins over the saved value, so a Docker admin's `docker-compose.yml` is never overridden by a click in the UI. Such an edit is saved to the file and reported as *not applied*, naming the environment as the reason, instead of appearing to work until the next restart undoes it. When a knob is set that way the card says so, instead of showing a field that would silently not take effect.
+
+On desktop, the backend reads the settings file directly. Removing a saved provider key leaves any deployment key active. Settings reports when that happens. The tray follows the active setting, and the metadata cache uses the saved lifetime from startup.
 
 **A hand-edited `keys.env` is validated too.** A value outside its range, a line that is not `KEY=value`, or a pair of thresholds that contradict each other (`CINESORT_REVIEW_CONFIDENCE=0` with a weak-match of `0.9`) is **ignored** — the documented default applies — and Settings shows what was wrong. The message names the setting, never the value, because that file holds your API keys.
 
@@ -911,7 +960,9 @@ The command line is the one exception, on purpose: `--show-id` and `--movie-id` 
 
 ### What may be renamed without you
 
-Every match now carries a **decision** — *confirmed*, *review* or *unmatched* — and, when it is not confirmed, the reasons. A watch rule and `cinesort rename` act on confirmed matches only. In the page a review row arrives unticked; ticking it is your approval, and bulk-select never approves for you.
+A show name alone cannot identify an episode. Without a season number, a run such as `E01E02` must fit exactly one season, including both ends and every episode between them. If the position is unclear, choose the episode manually. Older reviews with unverified positions need a fresh match.
+
+Every match now carries a **decision** — *confirmed*, *review* or *unmatched* — and, when it is not confirmed, the reasons. A watch rule and `cinesort rename` act on confirmed matches only. A review row arrives unticked. Tick an individual suggestion to approve a reviewable hold. Bulk selection never approves a match. Picking a show or episode order overrides low name similarity only. If an episode title contradicts the number, correct the episode before renaming. Its paired subtitle stays on hold with it.
 
 A match is held for review, **whatever its score**, when the file itself disagrees with the record or does not single one out:
 
@@ -926,12 +977,18 @@ A match is held for review, **whatever its score**, when the file itself disagre
 | a music file's own tags say it is another track, or two files claim one track | swapped tags; a rip numbered against another edition |
 | the provider did not answer | never treated as "no match": a watch rule retries with backoff |
 
+Files with the same provider ID share a lookup. If one file’s folder or NFO disagrees with its ID, only that file and its paired subtitles are held for that disagreement. This check also applies when CineSort displays a previously stored match.
+
 The cost of this is deliberate and measured: on the two sets of known answers below, the previous release renamed **14 of 46 files wrongly without asking**; this one renames none of them, and holds 21 instead of 7. Nothing that was renamed correctly before is held now.
+
+The version 2 release report checks all 25 automatic decisions against expected identities and destination paths. The watch worker submitted 23 operations to a test recorder. Two more matches qualified for automatic use. The remaining 21 files were held. These counts describe synthetic fixtures, not a prediction for a personal library.
+
+If a provider requests more than five seconds of waiting, CineSort reports the remaining delay and defers new requests to that provider across searches and tracks in the running process. Already dispatched requests may finish. Cached answers and other providers remain available.
 
 ### Correcting one file
 
 - **A wrong show or film** — right-click → *Search metadata…*, or answer the question when several fit. The pick is remembered for that title (see *Remembered matches*).
-- **One wrong episode** — right-click a series row → *Choose episode…*. Find the episode by number, date or title, tick it (or a continuous run, for a multi-part file), check where the file would go, apply. Only that file and its subtitles change; *Use detected numbering* in the same dialog takes it back. The choice stays with the file through re-matching, template changes and a saved review, and is dropped if the file is replaced.
+- **One wrong episode** — right-click a series row → *Choose episode…*. If CineSort recognizes the show but cannot place the episode, the row stays held and the picker opens directly. For an unknown show, search for it first. Find the episode by number, date or title, tick it (or a continuous run, for a multi-part file), check where the file would go, apply. Only that file and its subtitles change; *Use detected numbering* in the same dialog takes it back. The choice stays with the file through re-matching, template changes and a saved review, and is dropped if the file is replaced. CineSort checks size, device, inode and nanosecond modification and change times again before matching. A metadata change can also invalidate a choice. Rescan and choose again when an older review lacks this evidence or the file cannot be verified.
 - **A whole show numbered differently** — *Episode order…* (above).
 - **A whole group off by a constant** — *Shift episode numbers…*.
 - **An album on the wrong edition** — right-click a track → *Choose release…*. Each file is checked against the edition before it is placed on it.
@@ -939,7 +996,23 @@ The cost of this is deliberate and measured: on the two sets of known answers be
 
 ### What CineSort stores, how to clear it, and going back a version
 
-Everything is in the data directory (`/data/config` in Docker, `~/.config/cinesort` on the desktop) unless noted. Nothing here holds an API key except `keys.env`.
+CineSort skips malformed remembered matches, aliases and episode orders while reading healthy entries. Before a save would discard unrecognized data, it keeps an owner-only copy beside the store with a `.recovery-` suffix and a unique identifier. Stop writers before restoring a copy. Stores with unsupported schema versions require a compatible version of CineSort.
+
+**Back up both configuration and Undo history.** Stop the app, CLI jobs and other writers first. The table below uses these locations.
+
+| Installation | Configuration | History | Pending recovery |
+|---|---|---|---|
+| Docker default | `/data/config/` | `/data/history.json` | `/data/journal.jsonl` |
+| Custom data directory | `$CINESORT_DATA_DIR/config/` | `$CINESORT_DATA_DIR/history.json` | `$CINESORT_DATA_DIR/journal.jsonl` |
+| Desktop or CLI without a data directory | `$XDG_CONFIG_HOME/cinesort/` or `~/.config/cinesort/` | `~/.renamer_history.json` | `~/journal.jsonl` |
+
+Copy the whole configuration folder, including `watches.json`, `profiles.json`, `prefs.json` and saved reviews. Keep backups private because `keys.env` can contain API keys. Include the history file and any adjacent journal from the same snapshot. Preserve adjacent files ending in `.pre-identity.bak` and `.corrupt-<timestamp>`, including hidden desktop files such as `~/.renamer_history.json.pre-identity.bak`. For Docker, backing up the entire mounted data volume covers all three columns.
+
+To restore, keep writers stopped, save a separate copy of the current state, then restore the matching set to the locations above with the original access permissions. If the snapshot has no journal, move any existing journal into the separate backup before restoring history. Check media mounts and watch destinations before restarting. Verify the History view after startup recovery. This backup does not include your media.
+
+When the configured history file is missing, CineSort copies an available `~/.renamer_history.json` into it on initialization. It leaves the home file in place and never merges an existing history. The home journal and configuration stay where they were. Even an empty `[]` history prevents this copy. The Docker entrypoint initializes a missing history to `[]`, so restore history explicitly in the volume before starting the container. Finish pending recovery in the old location before switching directories.
+
+The following filenames are relative to the configuration folder unless marked otherwise.
 
 | What | Where | Clear it | If you go back to v1.7.2 |
 |---|---|---|---|
@@ -948,7 +1021,7 @@ Everything is in the data directory (`/data/config` in Docker, `~/.config/cineso
 | Remembered title picks | `aliases.json` | Settings → Remembered matches | Read as before. Picks made for a file carrying an id are kept but not used |
 | Episode orders | `episode_orders.json` | The Episode order dialog | Orders keep working. The first time v1.7.2 **saves** that file, orders imported from TMDb lose the record of which TMDb order they came from: they stay usable, but a later *Refresh* on a newer version imports a second copy |
 | Saved reviews | `sessions/` | Reviews → delete | Open as before. Per-file episode corrections in them are not applied by v1.7.2 |
-| History | `history.json` | History → Clear | Read as before; the extra fields (episode order, corrected-from) are simply not shown |
+| History | History column above, outside configuration | History → Clear | Read as before; the extra fields (episode order, corrected-from) are simply not shown |
 | Settings | `keys.env` | Edit in Settings | `CINESORT_REMEMBER_MATCHES` is ignored |
 | Sign-in password (network installs) | `password.json` | Settings → Access password (changes it; delete the file to have a new one generated) | Ignored: v1.7.2 has no sign-in page and protects network access with a token instead |
 
@@ -993,9 +1066,13 @@ Nothing measured got slower. Not measured against v1.7.2 here: the 2,000-row pla
 
 Settings → **Watch folders** turns CineSort into a hands-off pipeline: define up to 10 rules — folder, metadata source, naming template, action (Move/Copy/Hard Link/Symlink/Move + Keep Link), optional destination — and every enabled folder is checked once a minute (`CINESORT_WATCH_INTERVAL` to tune). New media files are picked up only after their **fingerprint — size, timestamp and inode identity — has been unchanged for two consecutive checks** (`CINESORT_WATCH_SETTLE_POLLS` to demand more patience), then matched headlessly and renamed **only at high confidence** (at/above the review threshold). Settling is *observation, not proof*: no watcher can know that some other program has finished writing a file, so a downloader that preallocates its file and pauses for longer than the window can still be picked up early. Where that matters, download to a staging folder and move the finished file into the watched one. Every run is a normal history batch — undo it from History like any manual rename. The card shows each rule's recent activity.
 
-Each rule carries its own intent. Behind **Advanced** on a rule: **Subfolders** (recurse or stay at the top level), **Media** (organize only TV, only movies, only music, or any combination), **Samples & extras** (off by default — see above), and **Min confidence** (leave blank to follow the app-wide review threshold, or demand more before this rule touches your library — a rule can only ask for **more** than the app-wide floor, and a lower number is raised to it, with the reason in the activity log). The activity log names the threshold that held a file, so "nothing safe to organize" is never a mystery.
+Rules that share a folder keep separate settling counts, decisions and retry histories. Identical rules count once per poll. Editing a rule starts a fresh settling window for that rule. Choose at least one media type before saving. Older rules with no filter still cover all types. Behind **Advanced** on a rule: **Subfolders** (recurse or stay at the top level), **Media** (organize only TV, only movies, only music, or any combination), **Samples & extras** (off by default — see above), and **Min confidence** (leave blank to follow the app-wide review threshold, or demand more before this rule touches your library — a rule can only ask for **more** than the app-wide floor, and a lower number is raised to it, with the reason in the activity log). The activity log names the threshold that held a file, so "nothing safe to organize" is never a mystery.
+
+The first attempt counts toward the five-attempt limit. The four waits skip 1, 2, 4 and 8 polls, and a provider’s requested delay can extend a wait. Retry counters live in memory. Restarting, changing the rule identity or replacing a file resets its counter. Files targeting the same destination stay held for review until their own version or rule changes or the watcher restarts.
 
 A failed operation is **retried** with the gap doubling each time, and after five attempts the rule says so and leaves the file alone — a full disk or a permissions problem is not hammered once a minute, and a transient failure is not suppressed until restart. A file the rule already decided about is reconsidered if it is **replaced** at the same path, and a file already sitting where the rule would put it is counted as *already organized* rather than renamed again, so a destination inside the watched folder cannot loop.
+
+With a blank destination, a watch keeps the usual source-relative layout. It leaves a complete template path in place even inside a deeper library. A separate destination folder inside the watch is excluded from scanning. After restart the rule uses recent successful history to recognize unchanged outputs and the originals left by copies or links. Replacing a file in the scanned area starts a fresh settling window. If history has expired, a copy or link with an occupied destination is held for retry without writing another file.
 
 What is deliberately left in place, with the reason in the activity log:
 - **Ambiguous titles** (several same-named shows) — match the show once manually; automation resumes after
@@ -1015,9 +1092,11 @@ python -m app.cli watch  --once                            # run the saved watch
 
 Useful flags: `--json` (machine-readable on stdout, notes on stderr — pipe straight into `jq`), `--action test` for a dry run, `--min-confidence`, `--template`, `--write-sidecars`, `--skip-conflicts`. Renames are recorded as normal history batches, so **Undo** in the UI works on them afterwards.
 
-**`--json` gives you exactly one JSON document on stdout.** Every diagnostic — provider warnings included — goes to stderr, so `cinesort match … --json | jq` is safe even while a provider is failing. Exit codes: `0` nothing to do or all matched, `1` error, `2` partial (some files unmatched), `3` ambiguous (a group needs `--show-id` / `--movie-id`).
+**`--json` gives you exactly one JSON document on stdout.** Every diagnostic — provider warnings included — goes to stderr, so `cinesort match … --json | jq` is safe even while a provider is failing. This applies after argument parsing, including empty runs and aborted commands. Help and invalid argument syntax use the standard parser output. With `export-plan --json` the document is the plan itself. Adding `--out FILE` writes the plan there and prints a receipt containing `out`, `counts` and `skipped`.
 
-When a title is ambiguous the candidate list says **which provider the ids belong to**. A TV search that found nothing on your chosen source falls back to the other one and offers *its* candidates, so pass `--show-source` with the id in that case (`--show-id 101 --show-source tvmaze`); without it the id would be looked up on the wrong provider. If more candidates exist than were listed, the output says how many were left out.
+Scripts should check the exit status even when a file was written. **0** means complete or nothing to do (including settling). **1** means an error, busy worker or abort. **2** means incomplete work, including unmatched or skipped exports, held renames, watch retries and incomplete links. **3** means a choice is required. Watch errors take precedence over ambiguity, then incomplete work. Watch JSON includes per-poll `outcomes` alongside the recent activity log. Rename totals distinguish `success`, `partial` and `failed`. A move with a missing link remains undoable. Optional sidecar notes alone do not change the status.
+
+When a title is ambiguous the candidate list says **which provider the ids belong to**. A TV search that found nothing on your chosen source falls back to the other one and offers *its* candidates, so pass `--show-source` with the id in that case (`--show-id 101 --show-source tvmaze`); without it the id would be looked up on the wrong provider. The chooser and CLI list up to ten local choices. `total_candidates` counts distinct provider records offered after ranking and duplicate removal, before that limit. Two providers can still describe the same work. When TMDb reports more results, `tmdb_more_available` flags unfetched pages separately. CineSort only requests the first page and never adds unseen results to the local count.
 
 The CLI takes the same claim on your library as the app does (see *One operation at a time*): run it while the desktop app is mid-rename and it exits with *"Nothing was renamed"* and the reason, rather than interleaving two batches over the same folders. That makes it safe to schedule `cinesort watch --once` from cron or a systemd timer alongside a running app.
 
@@ -1028,8 +1107,11 @@ Renaming refuses to run unattended without `--yes` when stdin is not a terminal,
 **Per install type:**
 
 ```bash
-# Docker
-docker exec cinesort python -m app.cli rename /media/incoming --yes --json
+# Docker with the standard entrypoint and PUID/PGID
+docker exec --user cinesort:cinesort cinesort python -m app.cli rename /media/incoming --yes --json
+
+# For an explicit Compose user, substitute its actual UID and GID
+docker exec --user 1507:1508 cinesort python -m app.cli scan /media/incoming --json
 
 # deb / rpm (a shim is installed alongside the app)
 cinesort-cli match ~/Downloads
@@ -1100,7 +1182,7 @@ update-desktop-database ~/.local/share/applications
 ```
 v1.2.5+ AppImages detect an installed deb and no longer create a shadowing entry. (Running from a terminal — `/opt/CineSort/cinesort` — bypasses the menu entry and always works.)
 
-### OMDb source is greyed out / returns nothing
+### OMDb shows “needs key”
 
 OMDb requires a key. Click **Settings** and enter your key, or check that `OMDB_API_KEY` is set in `docker-compose.yml`.
 
@@ -1122,9 +1204,9 @@ CineSort starts as root only long enough to become the account you asked for, th
 
 - **`PUID`/`PGID` must be numeric and non-zero.** Anything else stops the container with an explanation, instead of quietly falling back to `1000` and writing files your host account cannot read. `PUID=0` is refused because this app moves and deletes files; if running as root is genuinely what you want, add `CINESORT_ALLOW_ROOT=1`.
 - **An id that cannot be applied is fatal.** A failed `usermod`/`groupmod` used to be ignored, so the app ran as whoever it happened to be.
-- **The state directory is checked before anything starts.** CineSort verifies that the account can actually write `CINESORT_DATA_DIR` (`/data` by default) and its `config/`, and stops with the path and the fix if it cannot — rather than starting and failing at your first rename. On a root-squashed NAS share this is the message you will see; fix it on the host with `chown -R <PUID>:<PGID> <host path>`, or set `PUID`/`PGID` to the account that already owns it.
-- **It initializes the directory you configured.** Moving state with `CINESORT_DATA_DIR=/state` creates and owns `/state`, not `/data`.
-- **It does not chown your volume.** Only the state directory, its `config/` and `history.json` are re-owned. Anything else you keep in that volume stays exactly as you left it — no recursive sweep on every start.
+- **Before changing accounts**, stop all writers, record the previous UID and GID and back up the configured state directory (`CINESORT_DATA_DIR`, normally `/data`) with ownership and modes preserved. Recreate the container with the new IDs. To roll back, stop it and recreate with the original IDs. Restore the backup if needed.
+- **Startup checks state access** as the service account. The standard entrypoint changes ownership only for the state directory, private `config/` and `config/sessions/` directories, recognized session records, settings, profiles, credentials, history, journal and associated locks and staging files. It leaves unrelated files and media alone. Linked state files are refused.
+- **Read-only state volumes cannot work.** Mount state read-write. If a NAS disallows ownership changes or you use an explicit user, prepare the listed paths on the host for that account. Set private directories to `0700` and private files to `0600`. If startup reports an inaccessible path, correct that path or revert to the original IDs. Avoid recursive ownership changes across a shared volume.
 - **`user: "1000:1000"` on the service is supported** as an alternative to `PUID`/`PGID`. CineSort then cannot change identity, says so in the log, and still verifies the volume is writable by that account. Use one or the other, not both.
 
 ### Container won't start
@@ -1223,7 +1305,7 @@ volumes:
 | Item | Detail |
 |------|--------|
 | **Docker base** | Python 3.11 (Debian slim) |
-| **Image size** | ~284 MB (measured: `docker build . && docker images`) |
+| **Image size** | ~284 MB (historical measurement, revision and platform unrecorded: `docker build . && docker images`) |
 | **Docker architectures** | `linux/amd64` + `linux/arm64` (multi-arch manifest) |
 | **Desktop architectures** | x86_64 + arm64 (deb, rpm, AppImage) |
 | **Runtime** | FastAPI + Uvicorn |
@@ -1231,7 +1313,7 @@ volumes:
 | **RAM usage (desktop app)** | ~600-800 MB — the Electron shell embeds Chromium to render the UI, plus the same Python backend. Typical for Electron apps; use the Docker/web version on memory-constrained machines |
 | **Desktop shell** | Electron 43 (resolved by `package-lock.json`) |
 | **User** | Non-root, enforced — `PUID`/`PGID` must be numeric and non-zero or the container refuses to start (see *Container identity and permissions*) |
-| **Key storage** | `~/.config/cinesort/keys.env` — mode `0600` |
+| **Key storage** | `~/.config/cinesort/keys.env` by default, `$XDG_CONFIG_HOME/cinesort/keys.env` with XDG override or `$CINESORT_DATA_DIR/config/keys.env` when set (takes priority) — mode `0600` |
 | **Health check** | `GET /api/health` every 30 s (loopback only) |
 | **API authentication** | Automatic on desktop; password sign-in on a server (or your own `CINESORT_TOKEN`) |
 
@@ -1295,12 +1377,21 @@ In practice this means a file called `Movie" onmouseover="…".mkv` shows up in 
 
 ## Building from Source
 
-These are the commands a clean checkout actually needs, in order. They are the same ones `.github/workflows/ci.yml` runs.
+Use Python 3.11 or later for the project environment.
 
-**Docker:**
+Start with a fresh checkout for either build path.
+
 ```bash
 git clone https://github.com/aiulian25/cinesort.git
 cd cinesort
+```
+
+**Local Docker build** — prepare the ignored override once. Review the volume mounts, network binding, user IDs and optional keys before starting. Keep the local file private.
+```bash
+if [ ! -e docker-compose.dev.yml ] && [ ! -L docker-compose.dev.yml ]; then
+    cp -n docker-compose.dev.example.yml docker-compose.dev.yml
+fi
+docker compose -f docker-compose.dev.yml config --quiet
 docker build -t cinesort:latest .
 docker compose -f docker-compose.dev.yml up -d
 ```
@@ -1342,12 +1433,18 @@ Two lock files are tracked, and a build reads them rather than re-resolving:
 
 ```bash
 npm test          # the whole suite: pytest + node --test
-npm run release   # verify → build → docker:release → gh:upload
+npm run release   # verify → build → verify:desktop → release:sign → docker:release → gh:upload
 ```
 
 **Publishing cannot skip the suite.** `docker:release` and `gh:upload` each carry an npm `pre` hook that runs `npm test` first, so the gate holds even when a half-finished release is finished one command at a time — which is how an ungated upload used to happen. A failing regression stops the push before anything reaches Docker Hub or a GitHub release.
 
-`.github/workflows/ci.yml` runs the same two suites on every push and pull request, builds the image from the tracked lock, and starts the CLI and the backend inside it with throwaway state. What it does **not** do yet: build or start the deb/rpm/AppImage artifacts, run anything on aarch64, or run `npm audit`/`pip-audit`. Those remain manual.
+**Check built packages locally** with `npm run verify:desktop` before signing or uploading. Install `dpkg-deb`, `rpm2cpio`, `cpio` and `unsquashfs` first. The check extracts the six current-version packages in disposable folders. It reports each package’s Linux architecture, Python version, installed dependencies and differences from `requirements.lock`. The baseline for both targets is the same set of pinned versions, with native wheels for the target Python and CPU. The report lists interpreter bootstrap tools separately. A matching version list does not prove wheel provenance.
+
+Drift is advisory during rollout. Use `npm run verify:desktop -- --strict` to fail on drift. Missing packages and failed native smoke checks stop the command in either mode. The smoke check starts the packaged Python CLI and backend, checks the exact CLI version and requires a healthy response on a private loopback port. It runs only for the host architecture and needs the interpreter used to build the package. To check a single native build, append `-- --arch x64` or `-- --arch arm64`. This does not install packages or test the graphical window. Run the check on both architectures before release.
+
+`npm run verify:images` builds disposable Docker images for both release platforms with Python 3.11 and checks health and CLI version before the registry build. It requires a Docker host that can run both architectures. These validation commands never upload artifacts.
+
+CI runs on pushes to main, pull requests and manual dispatch. The workflow defines native x64 and ARM64 desktop jobs and image checks for Python 3.11, 3.12 and 3.13. It runs the regression suites, lists the Python pins and runs production and build-chain JavaScript advisory checks. Python advisory scanning remains manual.
 
 ---
 
@@ -1388,7 +1485,7 @@ not say so.
 | change `requirements.txt` | `python3 tools/gen_requirements_lock.py`, and rebuild `.venv` | `test_release_gate.py` compares the two; the runtime fingerprint uses `requirements.txt` |
 | change the JS dependencies | commit the regenerated `package-lock.json` | `test_release_gate.py` checks it matches `package.json` |
 | release a version | bump all four version files | `test_version.py` |
-| state a version or size in `README.md` | derive it, do not recall it | `test_docs_consistency.py` for Electron, the Python base and the image size |
+| state a version or size in `README.md` | derive it, do not recall it | `test_docs_consistency.py` for Electron and Python base versions and agreement between historical size labels |
 | claim code came from somewhere | record it in `docs/PROVENANCE.md` | `test_docs_consistency.py` |
 | touch the container entrypoint | run `tests/test_entrypoint.sh` | CI's `image` job; it is not part of `npm test` |
 
@@ -1413,7 +1510,7 @@ MIT License — see [LICENSE](LICENSE) for details.
 **Read this first if you use Docker or reach CineSort from another machine.** The token address generated by v1.7.2 is replaced by a sign-in page: on the first visit after upgrading, the container prints a generated password once in its log (`docker logs cinesort`), and you can change it in Settings → Access password. A `CINESORT_TOKEN` you set yourself keeps working as before.
 
 - **Security hardening from a scanner pass.** The page no longer allows inline script at all: its `Content-Security-Policy` is now `script-src 'self'`, with the row and dialog handlers declared in `data-on-…` attributes and the theme bootstrap moved to its own file, so an injected fragment cannot bring script with it. Every response — stylesheets, scripts, images, JSON and refusals, not just the page — now carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and `Cross-Origin-Resource-Policy: same-origin`. The build chain moved to electron-builder 26 with three transitive packages pinned to their fixed releases, which clears every `npm audit` advisory (none of them ever shipped: nothing under `node_modules` is packaged). CI actions are pinned to commit hashes instead of movable tags.
-- **Remembered file matches follow the library, not the mount point.** A remembered match was found only at the exact path it was stored under, and only while the file kept its inode — so the same library seen at `/media/tv` in Docker and `/mnt/nas/tv` on the desktop, or a network share after a remount, was never recognised. A file is now recognised by its name, size and modification time (to the second) wherever it is reached from, and `matches.json` can be copied from one install to another. A file with the same name but another size or time is still a different file.
+- **Remembered file matches follow the library, not the mount point.** A remembered match was found only at the exact path it was stored under, and only while the file kept its inode — so the same library seen at `/media/tv` in Docker and `/mnt/nas/tv` on the desktop, or a network share after a remount, was never recognised. A file is now recognised by its name, size and modification time (to the second) wherever it is reached from, and `matches.json` can be copied from one install to another. A file with the same name but another size or time is still a different file. If stored matches for one file identity disagree about the film, show, episode range or episode order, CineSort looks it up again at a new location. A compatible match at its original path remains usable.
 - **Refreshing a TMDb episode order no longer switches the show to it.** In the Episode order dialog, *Refresh* on an order you had imported also made it the order in use — even when you had chosen a different one, such as an order you made by hand. Refresh now only updates the stored copy; the order in use changes when you pick one. The button says whether the copy is in use.
 - **A library folder is never mistaken for a title.** A film whose title is a single digit, sitting directly in `Movies` or `Films`, was named after the folder: `Movies/9.2009.mkv` became "Movies". It is now "9" (2009). A short title that carries its own year keeps its place when its folder says something else (the folder is kept as an alternative), and a bare `7.mkv` inside `Se7en (1995)` still takes the folder's title, with its own kept beside it.
 - **Every held match says why, in words, to every caller.** A match that was merely too weak came back with a reason code and no sentence, so `cinesort match`, `cinesort rename` and API clients had nothing to show for it; each result that is not confirmed now carries `decision_reason` ("Confidence 0.38 is below the review threshold 0.60."). `cinesort match` no longer prints a held suggestion with the same tick as a match it would act on — it is marked `?` with the reason — and `cinesort rename` lists the files it left in place and why (`held_files` in `--json`).
@@ -1428,10 +1525,10 @@ MIT License — see [LICENSE](LICENSE) for details.
 - **A quiet watch folder is cheap to poll.** Every poll used to parse every file's name and folders, open every audio file for its tags and read sidecars, and only then ask whether anything was new. A poll now lists the files and checks which version of each is there; only files that have settled and are not already decided are examined further. A destination inside the watched folder is no longer walked at all. A provider that fails to answer is retried with backoff instead of the file being left until restart, a file that changes while it is being looked up is left for the next poll, and a mount that disappears no longer makes the rule forget what it has organized.
 - **Different titles in one batch are matched side by side.** Each title used to wait for the one before it. Up to four are now looked up at once, sharing a per-provider request limit, and the rows and questions still come back in the order the files were given. A provider that rejects the API key is asked once per match instead of once per title, one title's provider error is no longer shown as the reason on another title's row, and cancelling stops new titles from starting while every file still gets a row.
 - **Films are looked up on TMDb and OMDb at the same time.** OMDb's search used to wait for TMDb's to finish. The candidates are still listed in the same order whichever answers first, and one provider failing, timing out or being rate-limited leaves the other's answer usable. A rate limit that asks for a wait longer than five seconds is no longer shortened and retried: that provider is skipped for the lookup and reported.
-- **Repeat matches of large batches no longer ask the providers again.** The response cache held 256 entries of any kind and dropped the oldest first, so a 300-track batch pushed out its own first tracks and matching it again made 300 requests. It is now two bounded stores — small lookups, and whole seasons or releases — that keep what was used most recently within a memory budget, and a running match keeps its own answers until it finishes. Two lookups for the same thing at the same moment share one request, and an answer that arrives after the cache was cleared by a settings change is not stored. `CINESORT_CACHE_TTL=0` still turns caching off.
-- **Episode titles in filenames are used as evidence.** If a file is numbered as one episode but its title is plainly another's — `S01E02` titled "Health Care" when S01E02 is "Diversity Day" and "Health Care" is S01E03 — the match is held and the row names both; right-click it for "Use the episode its title names". The number in the name is never changed silently, and generic titles such as "Pilot" are ignored. When a search finds lookalike shows, CineSort compares the files' episode titles with each one and picks a show without asking only when at least two distinctive titles agree with it alone; otherwise it still asks, and each choice says how many titles agree with it.
+- **Repeat matches of large batches no longer ask the providers again.** The response cache held 256 entries of any kind and dropped the oldest first, so a 300-track batch pushed out its own first tracks and matching it again made 300 requests. It is now two bounded stores — small lookups, and whole seasons or releases — that keep what was used most recently within a memory budget, and a running match keeps its own answers until it finishes. Two lookups for the same thing at the same moment share one request, and a settings change lets active requests finish without storing late answers in either the shared cache or the running match. `CINESORT_CACHE_TTL=0` still turns caching off.
+- **Episode titles in filenames are used as evidence.** If a file is numbered as one episode but its title is plainly another's — `S01E02` titled "Health Care" when S01E02 is "Diversity Day" and "Health Care" is S01E03 — the match is held and the row names both; right-click it for "Use the episode its title names". The number in the name is never changed silently, and generic titles such as "Pilot" are ignored. CineSort compares episode titles for up to three lookalike shows. It picks one automatically only when the comparison is complete and at least two distinctive titles identify that show alone. More candidates or missing season data leave the choice to you, with the available evidence shown.
 - **The AcoustID key is now actually saved.** Settings sent it, and the server ignored it and still reported success, so the key never reached `keys.env` and "Identify from audio" stayed off. Saving, keeping it on a blank field, and Remove now work as they do for TMDb and OMDb. If you entered a key before, enter it once more.
-- **A busy MusicBrainz is waited out, and explained.** When MusicBrainz sheds load it answers 503 and says when to come back; CineSort now waits that long and asks again, up to twice, instead of failing the track on the first answer. If it is still busy, the row says the problem is on their side and that there is nothing to change — MusicBrainz needs no key.
+- **A busy MusicBrainz is waited out, and explained.** When MusicBrainz sheds load it answers 503 and says when to come back; CineSort waits up to five seconds per retry and retries at most twice. Longer waits defer subsequent tracks until the requested time. If it is still busy, the row says the problem is on their side and that there is nothing to change — MusicBrainz needs no key.
 - **Searching and choosing between results is more careful.** A title is no longer searched for by its first word alone ("The"), and a sequel number or region is never dropped from the search, so `Iron Tide 3` is not matched to the first film when the third is missing. If the first search returns nothing that resembles the title, a shorter query is tried before giving up — at most four queries per title. When a TV search returns several shows, CineSort now picks the one that is clearly the title without asking, and still asks when two are the same or nearly so; for films, a near tie is asked about as well as an exact one. The candidates in that dialog are listed best first with how well each fits, and a match chosen from several shows what it was chosen over.
 - **Sidecar ids are read back.** When a film has a `.nfo` with its own name beside it, or an episode sits under a show folder with a `tvshow.nfo`, CineSort reads the TMDb and IMDb ids from it and looks the record up by id, as it does for an id in the filename. Only those two places are read — a folder-level `movie.nfo` is ignored, because it cannot say which film in a folder it means — and only small, ordinary, well-formed files inside the allowed folders. A sidecar that disagrees with an id in the name holds the match and says so. In a watch folder, adding or correcting a sidecar makes a held file be looked at again. Scanning never writes or downloads anything.
 - **Ids in names are used.** `[imdbid-tt0133093]` and `[tmdbid-603]` — the hints CineSort's own templates write — as well as `{imdb-tt0133093}`, `{tmdb-603}` and a bare IMDb id are now read from the filename or its title folder, and the record is fetched by that id with no title search. The usual checks still apply: the episode has to exist and the year has to agree. Files of one title that carry different ids are matched separately. If the id is contradicted by its folder, by the kind of file or by a remembered choice, the match is held; if the id cannot be looked up, the title search's answer is offered as a suggestion.
@@ -1463,7 +1560,7 @@ Open that address and the page remembers the token from then on. Until you do, t
 - **Setting both a token and the proxy opt-out no longer switches the token off.** The stricter setting wins.
 - **One oversized request can no longer stall the server.** A batch holds at most 50,000 files and a request at most 97 MB, and the per-file work runs after the one-job-at-a-time check, off the event loop. Measured under a maximum batch, the health check answers in about a quarter of a second, down from 3.4 seconds with no limit at all.
 - **Episode orders no longer rename `S01E12` by an absolute-numbered row.** A map that speaks only in absolute numbers now leaves an explicitly numbered file for review, as documented, instead of renaming it to the wrong episode.
-- **Settings no longer lose writes when two CineSort processes save at once** — the server and the command line, or two containers sharing `/data`. Profiles, preferences, remembered matches and episode orders now take a lock that holds between processes. Failing to remember a pick can no longer fail a whole match.
+- **Settings no longer lose writes when two CineSort processes save at once** — the server and the command line, or two containers sharing `/data`. On storage supporting file locks, keys.env, profiles, preferences, remembered matches and episode orders now take a lock that holds between processes. Other running processes pick up saved configuration on restart. Failing to remember a pick can no longer fail a whole match.
 - **Folders inside a library root that is itself a symlink can be opened** in the browser.
 - **The arm64 desktop packages ship a native arm64 runtime**, so they start offline. They used to rebuild it from the network on first launch.
 - **The package installer runs only interpreters owned by root**, never a `python3` an ordinary account could have placed in a writable folder.
@@ -1592,14 +1689,14 @@ A packaging fix for the desktop app on Linux; nothing changes for Docker.
 - **Quality-aware conflicts** — when a rename lands on a file you already have, both sides are shown (`existing 720p · 1.4 GB → incoming 2160p · 18.2 GB`) with a **Replace (upgrade)** option. The existing file is moved aside as `.replaced-<timestamp>`, never deleted, and Undo restores it.
 - **Samples and extras are skipped** — release samples and `Extras`/`Featurettes` folders no longer collide with the feature they belong to. A toggle includes them.
 - **Per-rule watch settings** — each watch rule gets its own subfolder, media-type, samples and minimum-confidence settings behind **Advanced**.
-- **Matching & performance settings** — the confidence thresholds, watch interval and metadata cache are editable in Settings. They were environment-variable-only, which the desktop packages have no way to set.
+- **Matching & performance settings** — the confidence thresholds, watch interval and metadata cache are editable in Settings. They previously required environment variables.
 - **Tray mode (desktop)** — closing the window can now minimize to the tray so watch folders keep running, instead of stopping the moment you close it. Off by default.
 
 **Metadata that travels with your files**
 
 - **`.nfo` + poster sidecars** — optionally write Kodi/Jellyfin metadata and poster art beside each renamed file, so the ids CineSort matched are the ids your media server uses.
 - **Subtitle language tags are normalized** — `.eng` and `.English` both become `.en`, with flags after the language (`.en.forced`). `.English` was previously not recognised at all and the language was lost on rename.
-- **History remembers why** — each entry records the matched title, provider and id, confidence and template. Export the whole log as CSV, or **Re-apply** a past match under a new template without contacting any provider.
+- **History remembers why** — each entry records the matched title, provider and id, confidence and template. Export a CSV summary, or **Re-apply** a past match under a new template without contacting any provider.
 
 **Everything else**
 
@@ -1685,7 +1782,7 @@ A packaging fix for the desktop app on Linux; nothing changes for Docker.
 - **Desktop resilience** — a failed startup now shows the backend's own error log with one-click copy (instead of silently vanishing), and a backend crash mid-session restarts transparently once, with a Relaunch/Quit dialog if it keeps dying.
 
 ### v1.3.6
-- **Resilient metadata fetches** — TMDb, TVmaze, and OMDb requests now retry exactly once on a rate limit (HTTP 429, honoring the provider's `Retry-After`, capped at 5 s) or a network timeout, so one transient blip no longer fails a whole match group. Real errors (revoked key, not found) still fail fast and are reported exactly as before. MusicBrainz is deliberately excluded — its client already rate-limits itself to 1 request/s per MusicBrainz policy.
+- **Resilient metadata fetches** — TMDb, TVmaze, and OMDb requests now retry exactly once on a rate limit (HTTP 429, waiting up to 5 s for `Retry-After` and deferring longer waits) or a network timeout, so one transient blip no longer fails a whole match group. Real errors (revoked key, not found) still fail fast and are reported exactly as before. MusicBrainz is deliberately excluded — its client already rate-limits itself to 1 request/s per MusicBrainz policy.
 
 ### v1.3.5
 - **Install updates without a terminal (desktop)** — after **Download update**, the button becomes **Install update**: deb/rpm are installed through your system's native authorization dialog (polkit) — you approve with your password, `apt`/`dnf`/`zypper` do the actual install; AppImages are replaced in place, no privileges needed. The downloaded file is re-verified (size + sha256) immediately before install, and the app never runs as root itself. If authorization is cancelled, nothing changes and you can retry; if polkit is unavailable, the verified file + install command are provided as before.

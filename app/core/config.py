@@ -24,10 +24,14 @@ that position (`tuning_managed_in_env`) and which saves did not take effect
 (`not_applied`), rather than appearing to change something it cannot.
 """
 
+import json
 import os
 import re
 import stat
 import tempfile
+import threading
+
+from app.core.jobs import STORE_LOCK_TIMEOUT, store_lock
 from pathlib import Path
 
 
@@ -49,6 +53,55 @@ class UnsafeConfigPath(OSError):
     handles OSError as "the settings could not be persisted", and this is that
     — refused before any byte is written rather than after.
     """
+
+
+class StoredDocumentError(ValueError):
+    """A shared settings document cannot be safely rewritten."""
+
+
+def read_document(path: Path, *, version: int, legacy: bool = False) -> dict | None:
+    """Only a missing document permits starting from scratch."""
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if not path.is_symlink():
+            return None
+        raise StoredDocumentError(f"Restore the missing target of {path.name} before saving.")
+    except OSError as exc:
+        raise StoredDocumentError(f"Cannot read {path.name}. Restore access before saving.") from exc
+    except (ValueError, RecursionError) as exc:
+        raise StoredDocumentError(f"Repair or restore invalid {path.name} before saving.") from exc
+    if not isinstance(document, dict):
+        raise StoredDocumentError(f"Restore a valid {path.name} object before saving.")
+    schema = document.get("version", version if legacy else None)
+    if type(schema) is not int or schema != version:
+        raise StoredDocumentError(f"Unsupported {path.name} version. Open it with a compatible CineSort.")
+    return document
+
+
+def preserve_before_rewrite(path: Path, recognized) -> None:
+    """Called under the store lock. Keep exact bytes if normalization loses data."""
+    try:
+        original = path.read_bytes()
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise
+        return
+    try:
+        raw = json.loads(original.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raw = None
+    if isinstance(raw, dict) and recognized(raw):
+        return
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".recovery-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(original)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
 
 
 def write_private(path: Path, text: str) -> None:
@@ -377,6 +430,9 @@ def validate_updates(updates: dict[str, str]) -> dict[str, str]:
     return problems
 
 
+_config_writer = threading.Lock()
+
+
 def save_config(updates: dict[str, str], *, respect_env: bool = True) -> dict[str, str]:
     """Persist `updates` to keys.env, then apply them to this process.
 
@@ -407,6 +463,12 @@ def save_config(updates: dict[str, str], *, respect_env: bool = True) -> dict[st
     # otherwise — it only has to protect the file it writes.
     cfg.parent.mkdir(parents=True, exist_ok=True, mode=DIR_MODE)
 
+    # Keep same-process writers ordered even on storage without flock.
+    with _config_writer, store_lock(cfg).hold(STORE_LOCK_TIMEOUT, "settings write"):
+        return _save_locked(cfg, updates, respect_env)
+
+
+def _save_locked(cfg, updates, respect_env):
     # Read existing entries so we don't lose keys we don't manage
     existing: dict[str, str] = {}
     if cfg.is_file():
@@ -426,6 +488,16 @@ def save_config(updates: dict[str, str], *, respect_env: bool = True) -> dict[st
             existing.pop(key, None)
         else:
             existing[key] = value
+
+    # A deployment override may disappear on restart. Validate the actual
+    # file merge independently of the values currently in os.environ.
+    if any(key in updates for key in THRESHOLD_KEYS):
+        low, review = (float(existing.get(key, default)) if _validate_for(key, existing.get(key, ""))
+                       else default for key, default in zip(
+                           THRESHOLD_KEYS, (DEFAULT_LOW_CONFIDENCE, DEFAULT_REVIEW_CONFIDENCE)))
+        if low >= review:
+            raise ValueError(f"must stay below the saved auto-rename threshold ({review:g}) "
+                             "even without environment overrides")
 
     # Write atomically: write → chmod → rename
     lines = [

@@ -18,6 +18,10 @@ aggressive automated retries.
 
 import asyncio
 import functools
+import math
+import time
+from time import monotonic
+from email.utils import parsedate_to_datetime
 import weakref
 from contextvars import ContextVar
 from typing import Optional
@@ -28,25 +32,53 @@ DEFAULT_BACKOFF = 2.0   # seconds, for timeouts and 429s without Retry-After
 MAX_RETRY_AFTER = 5.0   # the longest Retry-After one lookup will wait out
 
 
-def _retry_delay(exc: Exception) -> Optional[float]:
-    """Seconds to wait before retrying `exc`, or None when it isn't retryable."""
-    if isinstance(exc, httpx.TimeoutException):
-        return DEFAULT_BACKOFF
-    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None \
-            and exc.response.status_code == 429:
+# A provider can refuse new work across jobs. Only deadlines are shared,
+# never exceptions containing request URLs or credentials.
+_deadlines = {}
+_current = ContextVar("request_provider", default=None)
+
+
+class Deferred(Exception):
+    """The provider's requested wait has not elapsed."""
+
+
+def retry_after(response):
+    value = response.headers.get("Retry-After")
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
         try:
-            asked = float(exc.response.headers.get("Retry-After"))
-        except (TypeError, ValueError):
-            return DEFAULT_BACKOFF
-        # A wait longer than this lookup can afford is not shortened and
-        # tried anyway — asking again before the provider said to only earns
-        # the same refusal. The failure stands, and whoever else can answer
-        # carries on without this provider.
-        return max(0.0, asked) if asked <= MAX_RETRY_AFTER else None
+            seconds = parsedate_to_datetime(value).timestamp() - time.time()
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+    return max(0.0, seconds) if math.isfinite(seconds) else None
+
+
+def defer(provider, delay):
+    if provider and delay:
+        _deadlines[provider] = max(_deadlines.get(provider, 0), monotonic() + delay)
+
+
+def remaining(provider):
+    return max(0.0, _deadlines.get(provider, 0) - monotonic())
+
+
+def check_ready(provider):
+    wait = remaining(provider)
+    if wait:
+        raise Deferred(f"{provider} deferred for {math.ceil(wait)} seconds")
+
+
+def _rate_delay(exc):
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+        asked = retry_after(exc.response)
+        return DEFAULT_BACKOFF if asked is None else asked
     return None
 
 
-async def with_retry(coro_factory, *, retries: int = 1):
+async def with_retry(coro_factory, *, retries: int = 1, provider=None):
     """Await ``coro_factory()``; on a retryable failure (429 / timeout) wait
     and try again, up to `retries` extra attempts.
 
@@ -54,13 +86,20 @@ async def with_retry(coro_factory, *, retries: int = 1):
     coroutine on each call (a coroutine object cannot be awaited twice) —
     pass ``lambda: client.search(q)``, never ``client.search(q)`` itself.
     """
+    provider = provider or _current.get()
     attempt = 0
     while True:
+        if provider:
+            check_ready(provider)
         try:
             return await coro_factory()
         except Exception as exc:
-            delay = _retry_delay(exc)
-            if delay is None or attempt >= retries:
+            delay = _rate_delay(exc)
+            if delay is not None:
+                defer(provider, delay)
+            elif isinstance(exc, httpx.TimeoutException):
+                delay = DEFAULT_BACKOFF
+            if delay is None or delay > MAX_RETRY_AFTER or attempt >= retries:
                 raise
             attempt += 1
             await asyncio.sleep(delay)
@@ -97,6 +136,8 @@ class MalformedResponse(Exception):
 
 def classify(exc: Exception) -> str:
     """Which failure class `exc` belongs to."""
+    if isinstance(exc, Deferred):
+        return RATE_LIMIT
     if isinstance(exc, MalformedResponse):
         return MALFORMED
     if isinstance(exc, httpx.TimeoutException):
@@ -150,7 +191,15 @@ def _slot(provider: str) -> asyncio.Semaphore:
 async def within_limit(provider: str, coro_factory):
     """Await ``coro_factory()`` once `provider` has a free slot."""
     async with _slot(provider):
-        return await coro_factory()
+        check_ready(provider)
+        token = _current.set(provider)
+        try:
+            return await coro_factory()
+        except httpx.HTTPStatusError as exc:
+            defer(provider, _rate_delay(exc))
+            raise
+        finally:
+            _current.reset(token)
 
 
 # ── A refused key ends that provider's part in the job ───────────────────

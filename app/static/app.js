@@ -12,6 +12,24 @@ let matchResults = [];   // raw from /api/match
 let selectedSet = new Set(); // indices in scannedFiles that are checked
 let activeJob = null;         // owned from first await through cleanup, even after Start over
 let sessionGen = 0;
+let modalGen = 0;
+let reviewRequest = 0;
+let audioRequest = 0;
+const pendingNames = new WeakMap();
+
+function reviewGuard() {
+    const id = ++reviewRequest, dialog = modalGen, revision = reviewRevision();
+    return () => id === reviewRequest && dialog === modalGen && !activeJob
+        && revision === reviewRevision();
+}
+
+function rowGuard(idx) {
+    const file = scannedFiles[idx], revision = rowRevision(idx), gen = sessionGen;
+    return () => {
+        const i = scannedFiles.indexOf(file);
+        return gen === sessionGen && i >= 0 && rowRevision(i) === revision ? i : -1;
+    };
+}
 // Windowed rendering of large reviews (see "Only the rows in view are on the
 // page"). Up here because restoring the theme at startup already asks whether
 // the review is windowed.
@@ -28,6 +46,8 @@ let measuredRowHeight = null;
 // of its own, so a plan is the only check there is. Declared here because
 // updateFooter reads it from the first render on.
 let planFailure = null;
+let forecastRows = null;
+let planPending = false;
 
 function beginJob(kind) {
     if (activeJob) return null;   // protects every activation route, not just disabled buttons
@@ -40,6 +60,7 @@ function ownsJob(job) { return !!job && activeJob === job && job.gen === session
 function finishJob(job) {
     if (activeJob !== job) return;
     activeJob = null;
+    if (planPending) schedulePlanRefresh();
     if (job.gen !== sessionGen && job.resetStatus === statusRevision) {
         status(job.kind === "rename"
             ? "Previous request ended. Check History for recorded file changes."
@@ -68,7 +89,7 @@ function mergeMatches(results, snapshots, explicit, settings) {
         const i = indices.get(result.original);
         const before = snapshots.get(result.original);
         if (i === undefined || !rowUnchanged(before, i)) continue;
-        if (result.reason === "Cancelled before matching" && matchResults[i]?.matched) continue;
+        if (result.reason === "Cancelled before matching") continue;
         if (isMusic(result) && (settings.template !== elTemplate.value
                 || settings.output_dir !== (elDest?.value.trim() || null))) {
             result.stale = true;
@@ -91,7 +112,7 @@ class StaleReview extends Error {
     constructor() { super("The review changed while checking it — review the rows and try again."); }
 }
 function reviewRevision() {
-    return JSON.stringify([sessionGen, scannedFiles, matchResults, [...selectedSet], planSettings()]);
+    return JSON.stringify([sessionGen, scannedFiles, matchResults, [...selectedSet], planSettings(), reviewFloor()]);
 }
 const isElectron = !!(window.electronAPI && window.electronAPI.isElectron);
 const canShowInFolder = isElectron && typeof window.electronAPI.showInFolder === "function";
@@ -204,7 +225,27 @@ let focusedIdx = null;   // keyboard-focused row (DEL/arrow navigation)
 // low: at/below this a match is never auto-selected for renaming.
 // review: below this a match shows the review triangle / footer count.
 let LOW_CONFIDENCE = 0.4;
-let REVIEW_CONFIDENCE = 0.6;
+let instanceReview = 0.6;
+let profileReview = null;
+let settingsRevision = 0;
+
+function reviewFloor() {
+    return Math.max(instanceReview, profileReview ?? 0);
+}
+
+function setProfileReview(profile) {
+    const previous = reviewFloor();
+    profileReview = profile?.review_confidence ?? null;
+    if (previous !== reviewFloor()) refreshReviewFloor();
+}
+
+function refreshReviewFloor() {
+    if (!matchResults.some(m => m?.matched)) return;
+    schedulePlanRefresh();
+    renderLeft();
+    renderRight();
+    updateFooter();
+}
 
 /* ─── Suggestions and decisions ────────────────────────────────
    The server says whether a match may be renamed without a person
@@ -238,19 +279,20 @@ const REVIEW_REASON_WORDS = {
     companion_held: "its video is held",
 };
 
-function isUsersOwnDecision(m) { return !!(m.manual || m.pinned); }
-
-/* A payload from before decisions existed is judged by its score alone. */
-function decisionOf(m) {
-    if (m.decision) return m.decision;
-    return m.score >= REVIEW_CONFIDENCE ? DECISION_CONFIRMED : DECISION_REVIEW;
-}
-
 function needsReview(m) {
-    if (!m || !m.matched || isUsersOwnDecision(m)) return false;
-    // The score check as well: a profile can raise the floor above the one
-    // the server decided with.
-    return decisionOf(m) !== DECISION_CONFIRMED || m.score < REVIEW_CONFIDENCE;
+    if (!m || !m.matched) return false;
+    const codes = m.reason_codes || [];
+    // Picking a series or episode order settles similarity only. A subtitle
+    // can inherit both the pin and a contradiction from its video.
+    if (m.needs_review || codes.some(code => code !== "below_floor")) return true;
+    if (m.manual) return false;
+    if (m.pinned) {
+        return m.decision !== DECISION_CONFIRMED
+            && !(m.decision === DECISION_REVIEW && codes.includes("below_floor"));
+    }
+    // Legacy unpinned results have only a score. Profiles may raise the floor.
+    return codes.length > 0 || (m.decision && m.decision !== DECISION_CONFIRMED)
+        || !(m.score >= reviewFloor());
 }
 
 function needsCorrection(m) {
@@ -310,7 +352,6 @@ const btnHistory = $id("btn-history");
 
 const leftList   = $id("left-list");
 const rightList  = $id("right-list");
-const gutter     = $id("gutter");
 const leftCount  = $id("left-count");
 const rightCount = $id("right-count");
 
@@ -354,13 +395,19 @@ function rowHiddenCls(i) {
    names header now that the footer is gone. */
 function updateFooter() {
     let ready = 0, review = 0;
+    let changed = forecastRows && forecastRows.length !== scannedFiles.length;
     for (let i = 0; i < scannedFiles.length; i++) {
         const m = matchResults[i];
         if (m && m.matched) {
-            if (selectedSet.has(i) && mayRename(m)) ready++;
+            if (selectedSet.has(i) && mayRename(m) && !m.stale && !m.plan_error
+                    && m.original === scannedFiles[i].path && m.new_path) ready++;
             if (needsReview(m)) review++;
         }
+        const old = forecastRows?.[i];
+        if (old && (old.file !== scannedFiles[i] || old.match !== m || old.path !== m?.new_path
+                || old.selected !== (selectedSet.has(i) && mayRename(m) && !m.stale))) changed = true;
     }
+    if (changed) schedulePlanRefresh();
     // A plan that could not be made means nobody has checked where these
     // files would land. Rename waits for one that succeeds.
     btnRename.disabled = !!activeJob || ready === 0 || !!planFailure;
@@ -402,11 +449,14 @@ function updateFooter() {
 /* Reset detaches the review, not the backend operation. Keep its job claim
    until its request settles; History remains available throughout. */
 function startOver() {
+    resetRemap();
+    clearCapacity();
     sessionGen++;
     clearTimeout(_planTimer);
     clearTimeout(_planRetryTimer);
     planFailure = null;
     planRetries = 0;
+    pendingEditions = [];
     pendingSelections = [];
     delete window._pendingMatchFiles;
     delete window._pendingSelectionGroup;
@@ -426,7 +476,6 @@ function startOver() {
     btnRename.disabled = true;
     renderLeft();
     renderRight();
-    renderGutter();
     updateFooter();
     updateTemplatePreview();   // back to the no-files hint state
     if (activeJob) {
@@ -488,15 +537,11 @@ let appSettings = null;   // cached /api/settings (tmdb_enabled, omdb_enabled, �
 (async function checkKeysOnStartup() {
     try {
         const s = await api("/api/settings");
-        appSettings = s;
+        if (settingsRevision) return;
         // Adopt the backend's confidence thresholds (single source of truth;
         // env-overridable per deployment). Fallback literals above cover the
         // brief window before this resolves and offline/startup races.
-        if (typeof s.low_confidence === "number") LOW_CONFIDENCE = s.low_confidence;
-        if (typeof s.review_confidence === "number") REVIEW_CONFIDENCE = s.review_confidence;
-        if (!s.tmdb_enabled) {
-            keyBanner.classList.remove("hidden");
-        }
+        adoptEffectiveSettings(s);
     } catch {
         // Non-fatal — banner stays hidden if the request fails
     }
@@ -516,7 +561,7 @@ let cancellableJob = null;
 // The id of the run this client is watching, learned from the progress poll.
 // Cancelling by kind alone meant "stop whatever is running", which with a
 // watch rule or a second tab in play is not necessarily this client's work.
-let cancellableJobId = null;
+
 const cancelBtn = $id("status-cancel");
 let statusRevision = 0;
 function hideStatusLater(ms) {
@@ -527,12 +572,11 @@ function hideStatusLater(ms) {
 }
 
 function showCancel(job) {
-    if (cancellableJob !== (job || null)) cancellableJobId = null;
     cancellableJob = job || null;
-    if (!cancellableJob) cancellableJobId = null;
     if (!cancelBtn) return;
-    cancelBtn.textContent = "Cancel";
-    cancelBtn.disabled = false;
+    const stopping = !!(cancellableJob && activeJob?.stopping);
+    cancelBtn.textContent = stopping ? "Cancelling…" : "Cancel";
+    cancelBtn.disabled = stopping;
     cancelBtn.classList.toggle("hidden", !cancellableJob);
 }
 
@@ -581,11 +625,15 @@ function closeDialog(overlay) {
 }
 
 function openModal() {
+    modalGen++;
     openDialog(modalOverlay, { labelledBy: "modal-title" });
 }
 
 function closeModal() {
+    modalGen++;
+    releaseQuestion = null;
     closeDialog(modalOverlay);
+    if (pendingEditions.length) Promise.resolve().then(offerEditionChoice);
     modalOverlay.classList.remove("modal-wide");   // reset the browser's wide variant
 }
 
@@ -651,27 +699,60 @@ function statusHide() {
     if (statusLive) statusLive.textContent = "";
 }
 
-cancelBtn?.addEventListener("click", async () => {
-    const job = activeJob;
-    if (!job || !ownsJob(job) || !cancellableJob) return;
-    cancelBtn.disabled = true;
-    cancelBtn.textContent = "Cancelling…";
-    // Cooperative: the backend stops at the next group or directory entry, so
-    // the in-flight request returns on its own with whatever it had.
-    const owned = cancellableJobId ? `?job_id=${encodeURIComponent(cancellableJobId)}` : "";
+async function pollOwnedJob(job) {
+    if (!ownsJob(job) || !job.polling) return;
     try {
-        const answer = await api(`/api/${cancellableJob}-cancel${owned}`, { method: "POST" });
-        if (ownsJob(job) && job.polling && !answer.ok) {
-            // The run finished a moment ago, or belongs to something else.
-            // Give the button back rather than leaving it saying "Cancelling…"
-            // about nothing.
-            cancelBtn.disabled = false;
-            cancelBtn.textContent = "Cancel";
+        const p = await api(`/api/${job.kind}-progress`);
+        if (!ownsJob(job) || !job.polling || !p.job_id || p.request_id !== job.requestId) return;
+        if (job.stopping && !job.sent) {
+            job.sent = true;
+            try {
+                const answer = await api(`/api/${job.kind}-cancel?job_id=${encodeURIComponent(p.job_id)}`,
+                                         { method: "POST" });
+                if (!answer.ok) job.sent = false;
+            } catch { job.sent = false; }
         }
-    } catch {
-        if (ownsJob(job) && job.polling) { cancelBtn.disabled = false; cancelBtn.textContent = "Cancel"; }
-    }
+        if (!p.active || job.stopping || !ownsJob(job) || !job.polling) return;
+        if (job.kind === "scan") {
+            statusText.textContent = `Scanning… ${p.seen.toLocaleString()} items · ${p.media.toLocaleString()} media files`;
+        } else if (p.total > 0 && job.kind !== "duplicates") {
+            const files = p.files ? ` (${p.files} file${p.files === 1 ? "" : "s"})` : "";
+            statusText.textContent = job.kind === "match"
+                ? `Matching group ${p.current}/${p.total}: ${p.group}${files}…`
+                : `Renaming ${p.current}/${p.total}: ${p.file}…`;
+            progressFill.classList.remove("loading");
+            progressFill.style.width = Math.round(100 * p.current / p.total) + "%";
+        }
+    } catch { /* Retain an early stop across transient poll failures. */ }
+}
+
+function requestStop(job) {
+    if (!ownsJob(job) || job.stopping) return;
+    job.stopping = true;
+    showCancel(job.kind);
+    return pollOwnedJob(job);
+}
+
+cancelBtn?.addEventListener("click", () => {
+    if (activeJob && cancellableJob === activeJob.kind) return requestStop(activeJob);
 });
+
+async function jobRequest(job, url, options) {
+    if (!ownsJob(job)) throw new Error("Review changed");
+    // Correlation only. The server assigns its own job ID at admission.
+    job.requestId = globalThis.crypto?.getRandomValues
+        ? Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-")
+        : `${Date.now()}-${Math.random()}-${Math.random()}`;
+    job.polling = true;
+    const ticker = setInterval(() => pollOwnedJob(job), 1000);
+    try {
+        return await api(url, { ...options, headers: { "X-CineSort-Request": job.requestId } });
+    } finally {
+        clearInterval(ticker);
+        job.polling = false;
+        if (ownsJob(job)) showCancel(null);
+    }
+}
 
 function fmt(bytes) {
     if (bytes < 1024) return bytes + " B";
@@ -908,7 +989,7 @@ function showNextSelection() {
         // the Source dropdown, which would fetch a different show entirely.
         window._pendingSelectionSource = selection.source || null;
         showSelectionDialog(selection.group_name, selection.candidates, files,
-                            selection.media, selection.total_candidates);
+                            selection.media, selection.total_candidates, selection.tmdb_more_available);
         return;
     }
     delete window._pendingSelectionGroup;
@@ -917,7 +998,8 @@ function showNextSelection() {
     // whole, the way a Match without questions is.
     refreshPlan()
         .then(plan => { if (plan.revision === reviewRevision() && plan.conflicts.length) showConflictsDialog(plan.conflicts); })
-        .catch(() => { /* Rename re-checks before it submits anything */ });
+        .catch(() => { /* Rename re-checks before it submits anything */ })
+        .finally(offerEditionChoice);
 }
 
 /* Same grouping the server uses: title, detected type and year. */
@@ -1001,6 +1083,7 @@ function probeRowHtml(row) {
         video.width && video.height ? `${video.width}×${video.height}` : null,
         m.resolution, video.codec, video.frame_rate ? `${video.frame_rate} fps` : null,
         describeDuration(m.duration), describeBitrate(m.bitrate),
+        m.streams_truncated ? "Track list shortened" : null,
     ].filter(Boolean).join("  ·  ");
     const audio = (m.audio || []).map(describeStreamAudio).filter(Boolean);
     const subtitles = (m.subtitles || []).map(s => s.language || s.codec).filter(Boolean);
@@ -1057,7 +1140,7 @@ async function showMediaProbe(files) {
     // a subprocess per click.
     for (const row of data.results || []) {
         const file = scannedFiles.find(f => f.path === row.path);
-        if (file && row.measured) file.probed = row.measured;
+        if (file) file.probed = row.measured || null;
     }
     html += (data.results || []).map(probeRowHtml).join("");
     html += `<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
@@ -1077,17 +1160,17 @@ async function showMediaProbe(files) {
    The template-only presets beside it are untouched — they answer a smaller
    question and some people only ever want that one. */
 
-const PROFILE_FIELDS = ["media_type", "template", "action", "datasource",
-                        "destination", "review_confidence",
-                        "subfolders", "include_extras", "write_sidecars"];
 let _profiles = [];
+let profileRequest = 0;
 
 async function loadProfiles() {
+    const request = ++profileRequest;
     try {
         const data = await api("/api/profiles");
+        if (request !== profileRequest) return;
         _profiles = data.profiles || [];
     } catch {
-        _profiles = [];          // a profile list is a convenience, never a gate
+        return;
     }
     renderProfileSelect();
 }
@@ -1108,7 +1191,9 @@ function renderProfileSelect() {
         option.textContent = profile.name;
         select.appendChild(option);
     }
-    select.value = _profiles.some(p => p.name === current) ? current : "";
+    const active = _profiles.find(p => p.name.toLowerCase() === current.toLowerCase());
+    select.value = active?.name || "";
+    setProfileReview(active);
 }
 
 function currentProfileSnapshot(name) {
@@ -1126,6 +1211,7 @@ function currentProfileSnapshot(name) {
 
 function applyProfile(name) {
     const profile = _profiles.find(p => p.name === name);
+    setProfileReview(profile);
     if (!profile) return;
     if (profile.template) elTemplate.value = profile.template;
     if (profile.action && [...elAction.options].some(o => o.value === profile.action)) elAction.value = profile.action;
@@ -1134,14 +1220,6 @@ function applyProfile(name) {
     if (elRecursive && typeof profile.subfolders === "boolean") elRecursive.checked = profile.subfolders;
     if (elIncludeExtras && typeof profile.include_extras === "boolean") elIncludeExtras.checked = profile.include_extras;
     if (elWriteSidecars && typeof profile.write_sidecars === "boolean") elWriteSidecars.checked = profile.write_sidecars;
-
-    // The threshold a profile carries can only be STRICTER than the
-    // instance's — the backend enforces that and sends back what it actually
-    // means, so the review gate here uses that number rather than the
-    // profile's wish.
-    REVIEW_CONFIDENCE = typeof profile.effective_review_confidence === "number"
-        ? profile.effective_review_confidence
-        : REVIEW_CONFIDENCE;
 
     persistPrefs();
     updateActionUI();
@@ -1154,11 +1232,12 @@ function applyProfile(name) {
     renderRight();
     updateFooter();
     const strict = profile.review_confidence != null
-        ? ` · review at ${Math.round((profile.effective_review_confidence ?? profile.review_confidence) * 100)}%` : "";
+        ? ` · review at ${Math.round(reviewFloor() * 100)}%` : "";
     statusDone(`Profile "${profile.name}" applied${strict}`);
 }
 
 async function showProfileManager() {
+    const request = ++profileRequest;
     modalTitle.textContent = "Profiles";
     modalBody.innerHTML = `<div style="text-align:center;padding:14px;color:var(--txt3)"><span class="spinner"></span></div>`;
     openModal();
@@ -1166,6 +1245,7 @@ async function showProfileManager() {
     let data;
     try {
         data = await api("/api/profiles");
+        if (request !== profileRequest) return;
     } catch (err) {
         modalBody.innerHTML = `<p class="browse-error">${esc(err.message)}</p>`;
         return;
@@ -1257,6 +1337,8 @@ async function deleteProfile(profile) {
         statusDone("Could not delete that profile: " + err.message);
         return;
     }
+    _profiles = _profiles.filter(p => p.name !== profile.name);
+    renderProfileSelect();
     await showProfileManager();
 }
 
@@ -1315,6 +1397,9 @@ function wireCompare(candidates, isMovie, source, choose, back) {
 }
 
 function comparisonCell(record, key) {
+    if (key === "imdb_id" && record.imdb_warning) {
+        return `<span style="color:var(--amber)">Unknown · ${esc(record.imdb_warning)}</span>`;
+    }
     if (record.error) return `<span style="color:var(--amber)">—</span>`;
     const value = record[key];
     if (Array.isArray(value)) {
@@ -1394,7 +1479,7 @@ async function showComparison(picked, isMovie, source, choose, back) {
 
 const PROVIDER_NAMES = { tmdb: "TMDb", omdb: "OMDb (IMDb)", tvmaze: "TVmaze" };
 
-function showSelectionDialog(groupName, candidates, filesToMatch, media, total) {
+function showSelectionDialog(groupName, candidates, filesToMatch, media, total, tmdbMore = false) {
     const isMovie = media === "movie";
     modalTitle.textContent = "Select best match for \"" + groupName + "\"";
 
@@ -1403,7 +1488,10 @@ function showSelectionDialog(groupName, candidates, filesToMatch, media, total) 
     const hidden = Math.max(0, (total || candidates.length) - candidates.length);
     let html = `<p style="color:var(--txt2);margin-bottom:12px;font-size:12px">Multiple matches found. Select the correct ${isMovie ? "movie" : "show"}:</p>`;
     if (hidden) {
-        html += `<p style="color:var(--txt3);margin-bottom:10px;font-size:11px">Showing the first ${candidates.length} of ${total}. If none of these is right, close this and rename the file with a more specific name, then Match again.</p>`;
+        html += `<p style="color:var(--txt3);margin-bottom:10px;font-size:11px">Showing the first ${candidates.length} of ${total} local choices. If none of these is right, close this and rename the file with a more specific name, then Match again.</p>`;
+    }
+    if (tmdbMore) {
+        html += `<p>TMDb reports more search results. Only the first page was fetched.</p>`;
     }
     html += `<div class="candidate-list">`;
 
@@ -1483,7 +1571,7 @@ function showSelectionDialog(groupName, candidates, filesToMatch, media, total) 
         btn.addEventListener("click", e => choose(candidates[Number(btn.dataset.ci)], e));
     });
     wireCompare(candidates, isMovie, selectionSource(), choose,
-                () => showSelectionDialog(groupName, candidates, filesToMatch, media, total));
+                () => showSelectionDialog(groupName, candidates, filesToMatch, media, total, tmdbMore));
     openModal();
 
     // Store filesToMatch for the selection callback
@@ -1518,10 +1606,9 @@ function confirmDialog(message, { okText = "OK", cancelText = "Cancel", danger =
             resolve(val);
         };
         const onKey = (e) => {
-            // Capture phase + stopPropagation so Enter/Esc don't leak to the
-            // document-level shortcuts (which would close the modal behind us).
+            if (openDialogs.at(-1)?.overlay !== overlay || e.isComposing) return;
+            // Buttons own Enter and Space. Capture Escape before the parent modal.
             if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finish(false); }
-            else if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); finish(true); }
         };
         $id("confirm-ok").addEventListener("click", () => finish(true));
         $id("confirm-cancel").addEventListener("click", () => finish(false));
@@ -1589,8 +1676,13 @@ function promptDialog(title, fields, { okText = "OK", cancelText = "Cancel" } = 
         const submit = () => finish(Object.fromEntries(
             inputs.map(([name, input]) => [name, input.value.trim()])));
         const onKey = (e) => {
+            if (openDialogs.at(-1)?.overlay !== overlay || e.isComposing) return;
             if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finish(null); }
-            else if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); submit(); }
+            else if (e.key === "Enter" && inputs.some(([, input]) => input === e.target)) {
+                e.preventDefault();
+                e.stopPropagation();
+                submit();
+            }
         };
         $id("confirm-ok").addEventListener("click", submit);
         $id("confirm-cancel").addEventListener("click", () => finish(null));
@@ -1619,8 +1711,6 @@ function _findIdxByOriginal(origPath) {
    the rest of the batch. Rename now always asks for a fresh plan first and
    submits exactly what comes back — so nothing stale can be executed, however
    the settings were changed. */
-let planConflicts = [];
-let planTemplate = null;          // the template the shown paths were rendered with
 let _planTimer = null;
 // What a plan decides about a row.
 const PLANNED_FIELDS = ["original", "new_path", "new_name", "preview"];
@@ -1670,9 +1760,19 @@ function planSettings() {
 function isHandNamed(m) { return !!(m.manual || !m.metadata); }
 function isMusic(m) { return !!(m.metadata && (m.metadata.artist || m.metadata.album)); }
 
+function replacementFields(m) {
+    const review = typeof m.replace_existing === "string" ? m.replace_existing : null;
+    return { replace_existing: !!review, replacement_review: review };
+}
+
+function clearReplacementReviews() {
+    for (const m of matchResults) if (m) delete m.replace_existing;
+    _activeConflicts = [];
+}
+
 function planRow(i) {
     const f = scannedFiles[i], m = matchResults[i];
-    if (!m || !m.matched || m.stale) return null;
+    if (!f || !m || !m.matched || m.stale || (m.original && m.original !== f.path)) return null;
     const fixed = isHandNamed(m) || isMusic(m);
     // The destination such a row was GIVEN, kept apart from the effective one
     // the plan returns: under RENAME new_path becomes the in-place path, and
@@ -1681,17 +1781,35 @@ function planRow(i) {
     return {
         original: f.path, file: f,
         metadata: fixed ? null : m.metadata,
-        path: fixed ? m.fixed_path : null,
+        path: m.imported_path || (fixed ? m.fixed_path : null),
+        naming: m.imported_path || fixed ? m.naming : undefined,
         // Selected FOR RENAMING: a ticked suggestion that still needs a
         // correction is not part of the plan, the conflicts or the forecast.
         selected: selectedSet.has(i) && mayRename(m),
         unique: !!m.unique,
-        replace_existing: !!m.replace_existing,
+        ...replacementFields(m),
     };
 }
 
+function captureForecastRows() {
+    forecastRows = scannedFiles.map((file, i) => {
+        const match = matchResults[i];
+        return { file, match, path: match?.new_path,
+                 selected: selectedSet.has(i) && mayRename(match) && !match.stale };
+    });
+}
+
+function clearCapacity() {
+    clearTimeout(_planTimer);
+    planPending = false;
+    forecastRows = null;
+    planRequest++;
+    renderCapacity(null);
+}
+
 async function refreshPlan() {
-    const request = ++planRequest;
+    clearCapacity();
+    const request = planRequest;
     const settings = planSettings();
     const indices = [], rows = [];
     for (let i = 0; i < scannedFiles.length; i++) {
@@ -1699,11 +1817,10 @@ async function refreshPlan() {
         if (row) { indices.push(i); rows.push(row); }
     }
     if (!rows.length) {
-        planConflicts = [];
-        planTemplate = settings.template;
         planSucceeded();
         return { conflicts: [], template: settings.template, revision: reviewRevision() };
     }
+    captureForecastRows();
     const revision = reviewRevision();
     let plan;
     try {
@@ -1720,24 +1837,25 @@ async function refreshPlan() {
     // A plan that says what the rows already say changes nothing on screen:
     // the common case after a match, and the whole of a 2,000-row re-plan
     // that used to rebuild the right pane to show the same names.
+    const blocked = new Set(plan.conflicts.flatMap(c => c.files || [c.file]));
     let changed = 0;
     plan.rows.forEach((r, k) => {
         const m = matchResults[indices[k]];
+        if (r.error || blocked.has(m.original) || m.new_path !== r.new_path) delete m.replace_existing;
         const error = r.error || null;
         if ((m.plan_error || null) !== error) { m.plan_error = error; changed++; }
         if (r.error) return;
+        if (r.naming) m.naming = r.naming;
         for (const field of PLANNED_FIELDS) {
             if (m[field] === r[field]) continue;
             m[field] = r[field];
             changed++;
         }
     });
-    planConflicts = plan.conflicts;
-    planTemplate = plan.template;
+    captureForecastRows();
     renderCapacity(plan.capacity);
     if (changed) {
         renderRight();
-        renderGutter();
     }
     updateFooter();
     return { ...plan, revision: reviewRevision() };
@@ -1765,26 +1883,29 @@ function renderCapacity(forecast) {
     const destinations = forecast?.destinations || [];
     if (!destinations.length) {
         bar.classList.add("hidden");
+        bar.classList.remove("tight");
+        summary.textContent = "";
+        if (details) details.hidden = true;
         return;
     }
     const needed = forecast.bytes_needed || 0;
-    const tight = destinations.some(d => d.fits === false);
-    const unknown = destinations.some(d => d.fits === null) || forecast.unknown_files;
+    const devices = forecast.devices || destinations;
+    const tight = devices.some(d => d.fits === false);
+    const unknown = devices.some(d => d.fits === null) || forecast.unknown_files;
 
     let text;
-    if (needed === 0) {
-        // The case worth saying out loud: a move within one filesystem is a
-        // rename, and telling someone it needs 400 GB would scare them off
-        // the free operation.
-        text = `Writes nothing — ${esc(forecast.action)} on the same filesystem`;
+    if (forecast.unknown_files) {
+        text = `Write cost unknown for ${forecast.unknown_files} file(s)`;
+        if (needed) text += ` · estimated ${fmt(needed)} including known sizes`;
+    } else if (needed === 0) {
+        text = "No media bytes to write";
     } else {
         const where = destinations.length === 1 ? "" : ` across ${destinations.length} destinations`;
         text = `Writes about ${fmt(needed)}${where}`;
-        const known = destinations.filter(d => d.free != null);
-        if (known.length === 1) text += ` · ${fmt(known[0].free)} free`;
+        if (devices.length === 1 && devices[0].free != null) text += ` · ${fmt(devices[0].free)} free`;
     }
     if (tight) text += " — not enough free space";
-    else if (unknown) text += " · some free space unknown";
+    else if (unknown && !forecast.unknown_files) text += " · some free space unknown";
     // A destination that does not exist yet reports an ANCESTOR's space.
     // Usually harmless; the case that is not is an unmounted NAS mountpoint,
     // where these figures are the system disk's.
@@ -1807,16 +1928,18 @@ function showCapacityDetails() {
         reports as free.</p>`;
     html += `<table class="cmp-table"><tr>
         <th>Destination</th><th>Files</th><th>Writes</th><th>Free</th><th></th></tr>`;
+    for (const device of _capacity.devices || []) {
+        const status = device.fits == null ? "unknown" : device.fits ? "within reported space"
+            : `short by ${fmt(device.bytes_needed - device.free)}`;
+        html += `<tr><th colspan="5">Device ${esc(String(device.device ?? device.path))} ·
+            ${esc(fmt(device.bytes_needed))} estimated · ${esc(status)}</th></tr>`;
+    }
     for (const destination of _capacity.destinations) {
-        const verdict = destination.fits === null
-            ? `<span style="color:var(--txt3)">unknown</span>`
-            : destination.fits
-                ? `<span style="color:var(--green)">fits</span>`
-                : `<span style="color:var(--red)">short by ${esc(fmt(destination.bytes_needed - destination.free))}</span>`;
+        const verdict = destination.device == null ? "unknown" : `Device ${esc(String(destination.device))}`;
         html += `<tr>
             <td style="word-break:break-all">${esc(destination.path)}</td>
             <td>${destination.files}</td>
-            <td>${esc(destination.bytes_needed ? fmt(destination.bytes_needed) : "nothing")}</td>
+            <td>${esc(destination.unknown_files ? "unknown" : fmt(destination.bytes_needed))}</td>
             <td>${esc(destination.free == null ? "—" : fmt(destination.free))}</td>
             <td>${verdict}</td></tr>`;
         if (destination.note) {
@@ -1839,9 +1962,11 @@ function showCapacityDetails() {
    cannot follow a template or Destination change and are marked as needing
    a new Match instead of silently keeping paths from the old settings. */
 function onPlanSettingsChanged({ rerendersPaths = true } = {}) {
+    clearReplacementReviews();
     if (!matchResults.some(m => m && m.matched)) return;
     if (rerendersPaths) {
         matchResults.forEach(m => {
+            if (m?.imported_path && !isHandNamed(m)) delete m.imported_path;
             if (m && m.matched && isMusic(m)) {
                 m.stale = true;
                 m.plan_error = "The template or Destination changed after this file "
@@ -1849,10 +1974,18 @@ function onPlanSettingsChanged({ rerendersPaths = true } = {}) {
             }
         });
     }
-    clearTimeout(_planTimer);
+    schedulePlanRefresh();
+    updateFooter();
+}
+
+function schedulePlanRefresh() {
+    clearCapacity();
+    if (!matchResults.some(m => m?.matched && !m.stale)) return;
+    planPending = true;
+    if (activeJob) return;
     const gen = sessionGen;
     _planTimer = setTimeout(() => {
-        if (gen !== sessionGen) return;
+        if (gen !== sessionGen || activeJob) return;
         refreshPlan().catch(err => {
             if (gen !== sessionGen || err instanceof StaleReview) return;
             status(`Could not update the plan: ${err.message}`);
@@ -1901,7 +2034,7 @@ function qualityLabel(info) {
    with something of strictly higher resolution. Equal or unknown never counts
    — the user can still press Replace on the row itself. */
 function isUpgrade(c) {
-    return c.type === "file_exists" && c.existing && c.incoming
+    return c.type === "file_exists" && c.replacement_review && c.existing && c.incoming
         && _findIdxByOriginal(c.file) >= 0
         && qualityRank(c.incoming) > qualityRank(c.existing);
 }
@@ -1953,6 +2086,13 @@ function renderConflictsDialog() {
         // pre-existing destination (file_exists), so those never get it.
         if (isDup && c._origs.filter(o => _findIdxByOriginal(o) >= 0).length >= 2) {
             html += `<button class="glass-btn" style="font-size:10px;padding:3px 8px;margin-top:6px" data-on-click="conflictKeepLargest ${ci}">Keep largest</button>`;
+            const files = c._origs.map(path => scannedFiles[_findIdxByOriginal(path)]);
+            const size = files.reduce((sum, file) => sum + (file?.size || 0), 0);
+            html += ` <button class="glass-btn dup-check" data-ci="${ci}">Compare contents (up to ${esc(fmt(size))})</button>`;
+            if (c.comparison && c.comparison.revision === reviewRevision()
+                    && files.every((file, i) => file === c.comparison.files[i])) {
+                html += c.comparison.html;
+            }
         }
         // file_exists is almost always a quality upgrade, and the app knows
         // both sides. Show them, and offer the answer the user actually wants.
@@ -1960,7 +2100,8 @@ function renderConflictsDialog() {
             html += `<div style="font-size:10px;color:var(--txt2);margin-top:6px">`;
             html += `existing ${esc(qualityLabel(c.existing))} &nbsp;→&nbsp; incoming ${esc(qualityLabel(c.incoming))}`;
             html += `</div>`;
-            html += `<button class="glass-btn" style="font-size:10px;padding:3px 8px;margin-top:6px" data-on-click="conflictReplace ${ci}" title="Rename over the existing file. The old one is moved aside as .replaced-… and Undo restores it — it is never deleted.">Replace (upgrade)</button>`;
+            html += `<div style="overflow-wrap:anywhere">${esc(c.destination)}</div>`;
+            if (c.replacement_review) html += `<button class="glass-btn" style="font-size:10px;padding:3px 8px;margin-top:6px" data-on-click="conflictReplace ${ci}" title="Rename over the existing file. The old one is moved aside as .replaced-… and Undo restores it — it is never deleted.">Replace (upgrade)</button>`;
         }
         html += `</div>`;
     });
@@ -1971,7 +2112,10 @@ function renderConflictsDialog() {
     if (upgradable.length) {
         html += `<label class="cb-label" style="margin-bottom:8px"><input type="checkbox" id="prefer-quality"><span>Prefer higher quality — replace ${upgradable.length} existing file(s) of lower resolution</span></label>`;
     }
-    html += `<p style="font-size:10px;color:var(--txt3);margin-bottom:8px">Skip removes the file from the rename selection. Rename → (2) gives the file the first free name — (2), (3)… — checked against the disk and every other file in this batch. Replace moves the existing file aside as <code>.replaced-…</code> — never deleted, and Undo restores it.</p>`;
+    html += `<p style="font-size:10px;color:var(--txt3);margin-bottom:8px">Skip removes the file from the rename selection. Rename → (2) gives the file the first free name — (2), (3)… — checked against the disk and every other file in this batch.</p>`;
+    if (_activeConflicts.some(c => c.replacement_review)) {
+        html += `<p>Replace moves the existing file aside as <code>.replaced-…</code>. Undo restores it.</p>`;
+    }
     html += `<button class="glass-btn" data-on-click="closeModal" style="width:100%">Close</button>`;
     html += `</div>`;
 
@@ -1999,15 +2143,17 @@ let _orderContext = null;     // { datasource, show_id, show, idx }
 async function episodeOrder(idx) {
     const match = matchResults[idx];
     const meta = match && match.metadata;
-    if (!meta || !meta.show_id) return;
-    _orderContext = {
-        datasource: meta.datasource || elSource.value,
+    if (!meta?.show_id || !meta.datasource) return R.searchMetadata(idx);
+    openModal();
+    modalBody.textContent = "Loading episode orders…";
+    const context = _orderContext = {
+        datasource: meta.datasource,
         show_id: String(meta.show_id),
         show: meta.show || "",
-        idx,
+        idx, current: reviewGuard(),
     };
+    context.files = orderRowIndexes(context).map(i => scannedFiles[i]);
     await renderEpisodeOrders();
-    openModal();
 }
 
 async function renderEpisodeOrders(message) {
@@ -2020,10 +2166,12 @@ async function renderEpisodeOrders(message) {
         stored = await api(`/api/episode-orders?datasource=${encodeURIComponent(context.datasource)}`
                            + `&show_id=${encodeURIComponent(context.show_id)}`);
     } catch (err) {
+        if (!context.current()) return;
         modalBody.innerHTML = `<p class="browse-error">${esc(err.message)}</p>`;
         return;
     }
 
+    if (!context.current()) return;
     const names = Object.keys(stored.orders || {});
     const active = stored.active || AIRED_ORDER;
     let html = `<p style="color:var(--txt2);font-size:12px">Anime and DVD releases are numbered
@@ -2108,17 +2256,28 @@ function episodeFilterMatches(episode, text) {
 
 /* The subtitle rows that are named after this video, so they follow it. */
 function companionsOf(file) {
-    const stem = file.path.replace(/\.[^./\\]+$/, "");
-    return scannedFiles.filter(other => other !== file
-        && other.path.startsWith(stem + ".")
-        && SUBTITLE_SUFFIXES.some(suffix => other.path.toLowerCase().endsWith(suffix)));
+    return captionsFor(new Set([file.path]));
+}
+
+function captionsFor(paths) {
+    const stems = new Set([...paths].map(path => path.replace(/\.[^./\\]+$/, "")));
+    return scannedFiles.filter((other, i) => {
+        if (paths.has(other.path) || !SUBTITLE_SUFFIXES.some(ext => other.path.toLowerCase().endsWith(ext))) return false;
+        const row = matchResults[i];
+        if (row?.manual) return false;
+        if (row?.companion) return paths.has(row.companion);
+        if (row) return false;
+        const stem = other.path.replace(/\.[^./\\]+$/, "");
+        if (stems.has(stem)) return true;
+        return stems.has(stem.replace(/(?:\.(?:[a-z]{2,3}|forced|default|sdh|cc))+$/i, ""));
+    });
 }
 
 function correctionFor(picker) {
     const positions = [...picker.chosen].map(key => key.split(":").map(Number))
         .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
     return { datasource: picker.datasource, show_id: picker.show_id, positions,
-             size: Number.isFinite(picker.file.size) ? picker.file.size : null };
+             version: picker.file.file_version, size: Number.isFinite(picker.file.size) ? picker.file.size : null };
 }
 
 function matchBodyFor(files, extra = {}) {
@@ -2140,13 +2299,12 @@ async function lookUpAgain(idx) {
     try {
         await api("/api/match-store/forget", {
             method: "POST", body: JSON.stringify({ paths: [file.path] }) });
-        const data = await api("/api/match", {
+        const data = await jobRequest(job, "/api/match", {
             method: "POST", body: matchBodyFor(files, { fresh: true }) });
         if (!ownsJob(job)) return;
         const applied = mergeMatches(data.results, snapshots, false, job.settings);
         renderLeft();
         renderRight();
-        renderGutter();
         updateFooter();
         statusDone(applied.has(file.path) ? `${file.filename} was looked up again`
                                           : "The row changed meanwhile — nothing was applied");
@@ -2183,10 +2341,25 @@ async function forgetAllMatches() {
    null when the answer no longer concerns what the picker is showing. */
 async function previewCorrection(picker, correction) {
     const request = picker.request = (picker.request || 0) + 1;
-    const data = await api("/api/match", {
-        method: "POST",
-        body: matchBodyFor([{ ...picker.file, correction }]),
-    });
+    if (picker.pending) await picker.pending.catch(() => {});
+    if (picker.request !== request || picker !== _episodePicker) return null;
+    const job = beginJob("match");
+    if (!job) return null;
+    const stop = $id("episode-stop");
+    if (stop) {
+        stop.hidden = false;
+        stop.onclick = () => requestStop(job);
+    }
+    let data;
+    try {
+        picker.pending = jobRequest(job, "/api/match", {
+            method: "POST", body: matchBodyFor([{ ...picker.file, correction }]),
+        });
+        data = await picker.pending;
+    } finally {
+        if (stop) { stop.hidden = true; stop.onclick = null; }
+        finishJob(job);
+    }
     const current = _episodePicker === picker && picker.request === request
         && picker.gen === sessionGen && scannedFiles.includes(picker.file);
     if (!current) return null;
@@ -2214,7 +2387,7 @@ async function correctEpisode(file, correction) {
            undefined, "match");
     let applied = new Set();
     try {
-        const data = await api("/api/match", { method: "POST", body: matchBodyFor(files) });
+        const data = await jobRequest(job, "/api/match", { method: "POST", body: matchBodyFor(files) });
         if (!ownsJob(job)) return false;
         applied = mergeMatches(data.results, snapshots, true, job.settings);
         if (!applied.has(file.path)) {
@@ -2224,8 +2397,11 @@ async function correctEpisode(file, correction) {
         }
         renderLeft();
         renderRight();
-        renderGutter();
         updateFooter();
+        if (matchResults[scannedFiles.indexOf(file)]?.correction_outdated) {
+            statusDone("Episode choice expired. Rescan and choose the episode again.");
+            return false;
+        }
         // The corrected name may now collide with a sibling's.
         let conflicts = data.conflicts || [];
         try {
@@ -2252,7 +2428,7 @@ async function chooseEpisode(idx) {
     const file = scannedFiles[idx];
     const match = matchResults[idx];
     if (!file) return;
-    const known = file.correction || (match?.metadata?.show_id && {
+    const known = file.correction || match?.show_context || (match?.metadata?.show_id && {
         datasource: match.metadata.datasource || elSource.value,
         show_id: String(match.metadata.show_id) });
     if (!known) {
@@ -2265,30 +2441,32 @@ async function chooseEpisode(idx) {
     }
     const picker = _episodePicker = {
         file, gen: sessionGen, datasource: known.datasource, show_id: String(known.show_id),
-        show: match?.metadata?.show || file.clean_name || "", episodes: [],
+        show: known.show || match?.metadata?.show || file.clean_name || "", episodes: [],
         chosen: new Set(), filter: "", request: 0,
     };
     modalTitle.textContent = `Choose episode — ${file.filename}`;
     modalBody.innerHTML = `<div style="text-align:center;padding:14px;color:var(--txt3)"><span class="spinner"></span></div>`;
     openModal();
+    const dialog = modalGen, row = rowGuard(idx);
+    const current = () => _episodePicker === picker && modalGen === dialog && row() >= 0;
     let listed;
     try {
         listed = await api(`/api/episodes?datasource=${encodeURIComponent(picker.datasource)}`
                            + `&show_id=${encodeURIComponent(picker.show_id)}`);
     } catch (err) {
-        if (_episodePicker !== picker) return;
+        if (!current()) return;
         modalBody.innerHTML = `<p class="browse-error">${esc(err.message)}</p>
             <div style="display:flex;justify-content:flex-end;margin-top:12px">
                 <button class="glass-btn" data-on-click="closeModal">Close</button></div>`;
         return;
     }
-    if (_episodePicker !== picker || !scannedFiles.includes(file)) return;
+    if (!current()) return;
     picker.episodes = listed.episodes || [];
     picker.show = listed.show || picker.show;
     picker.failed = listed.failed_seasons || [];
-    for (const [season, episode] of currentPositions(file, match)) {
-        picker.chosen.add(positionKey(season, episode));
-    }
+    const available = new Set(picker.episodes.map(e => positionKey(e.season, e.episode)));
+    const positions = currentPositions(file, match).map(([s, e]) => positionKey(s, e));
+    if (positions.every(key => available.has(key))) picker.chosen = new Set(positions);
     renderEpisodePicker(picker);
 }
 
@@ -2336,6 +2514,7 @@ function renderEpisodePicker(picker) {
     html += `<input id="episode-filter" class="glass-input" style="width:100%;margin-top:8px"
         placeholder="Find by number (S02E05, 5), date (2010-03) or title" value="${esc(picker.filter)}">`;
     html += `<div id="episode-list" style="max-height:40vh;overflow:auto;border:1px solid var(--border);border-radius:6px;padding:4px;margin-top:6px">${episodeListHtml(picker)}</div>`;
+    html += `<button class="glass-btn" id="episode-stop" hidden>Cancel preview</button>`;
     html += `<p id="episode-preview" style="font-size:11px;color:var(--txt3);margin-top:8px;min-height:2.4em">Tick an episode to see where the file would go.</p>`;
     html += `<div style="display:flex;gap:8px;margin-top:10px">
         <button class="glass-btn btn-primary" id="episode-apply" disabled>Apply to this file</button>
@@ -2372,6 +2551,7 @@ async function showCorrectionPreview(picker) {
     const note = $id("episode-preview"), apply = $id("episode-apply");
     apply.disabled = true;
     if (!picker.chosen.size) {
+        picker.request = (picker.request || 0) + 1;
         note.textContent = "Tick an episode to see where the file would go.";
         return;
     }
@@ -2384,6 +2564,11 @@ async function showCorrectionPreview(picker) {
         return;
     }
     if (!row) return;       // an answer to an earlier question
+    if (row.correction_outdated) {
+        note.textContent = "File changed or could not be verified. Rescan before choosing an episode.";
+        apply.disabled = true;
+        return;
+    }
     note.textContent = row.matched ? `→ ${row.preview || row.new_name}`
                                    : `Cannot be applied: ${row.reason}`;
     apply.disabled = !row.matched;
@@ -2395,26 +2580,34 @@ async function showCorrectionPreview(picker) {
    demand, each with what it would do to THIS show's files, and nothing is
    applied until one is chosen. */
 
-/* The rows an order for this show concerns: the ones matched to it, and any
-   other row of the same detected title — a file the active order holds as
-   unmapped has no metadata to recognise it by. */
+/* Known identities win. A held legacy row needs explicit selection
+   and a detection group pointing to only one show. */
 function orderRowIndexes(context) {
-    const ofShow = index => {
-        const meta = matchResults[index]?.metadata;
-        return !!meta && String(meta.show_id) === context.show_id
-            && (meta.datasource || elSource.value) === context.datasource;
-    };
-    const titles = new Set(scannedFiles.filter((_, index) => ofShow(index))
-                                       .map(file => file.clean_name));
-    return scannedFiles.map((_, index) => index)
-        .filter(index => ofShow(index) || titles.has(scannedFiles[index].clean_name));
+    const known = i => matchResults[i]?.show_context || matchResults[i]?.metadata;
+    const same = i => String(known(i)?.show_id) === context.show_id
+        && known(i)?.datasource === context.datasource;
+    const group = f => JSON.stringify([f.clean_name, f.media_type, f.year, providerIdTag(f)]);
+    const anchors = new Set(), conflicts = new Set();
+    scannedFiles.forEach((file, i) => {
+        if (known(i)?.show_id && !matchResults[i]?.is_subtitle)
+            (same(i) ? anchors : conflicts).add(group(file));
+    });
+    return scannedFiles.flatMap((file, i) => {
+        const m = matchResults[i];
+        if (file.correction || m?.manual || m?.is_subtitle || file.media_type === "movie"
+                || SUBTITLE_SUFFIXES.some(ext => file.path.toLowerCase().endsWith(ext))) return [];
+        if (known(i)?.show_id) return same(i) ? [i] : [];
+        if (m?.matched || !selectedSet.has(i)) return [];
+        const key = group(file);
+        return anchors.has(key) && !conflicts.has(key) ? [i] : [];
+    });
 }
 
 function orderFiles(context) {
-    return orderRowIndexes(context).map(index => {
-        const file = scannedFiles[index];
+    return context.files.map(file => {
         return { filename: file.filename, season: file.season ?? null,
-                 episode: file.episode ?? null, absolute: file.absolute ?? null,
+                 episode: file.episode ?? null, episode_end: file.episode_end ?? null,
+                 absolute: file.absolute ?? null,
                  episode_title: file.episode_title ?? null };
     });
 }
@@ -2438,7 +2631,7 @@ function orderPreviewHtml(group) {
     if (preview.gap_count) {
         const more = preview.gap_count - preview.gaps.length;
         html += `<p class="order-gaps" style="font-size:11px;color:var(--amber);margin:4px 0">`
-            + `Not in this order, and would be held for review: ${esc(preview.gaps.join(", "))}`
+            + `Cannot be mapped as requested, held for review: ${esc(preview.gaps.join(", "))}`
             + `${more > 0 ? ` and ${more} more` : ""}</p>`;
     }
     if (preview.samples.length) {
@@ -2497,7 +2690,7 @@ async function loadProviderOrders(context) {
     }
     // The dialog may have been closed or pointed at another show meanwhile.
     const holder = $id("order-provider");
-    if (_orderContext !== context || !holder) return;
+    if (!context.current() || _orderContext !== context || !holder) return;
     holder.innerHTML = providerOrdersHtml(data);
     holder.querySelectorAll(".order-use").forEach(button =>
         button.addEventListener("click", () =>
@@ -2510,6 +2703,7 @@ async function loadProviderOrders(context) {
    the one the user chose. Only a copy that IS in use is re-applied. */
 async function useProviderOrder(group) {
     const context = _orderContext;
+    if (!context?.current()) return;
     const choosing = !group.saved_as || !!group.active;
     let saved;
     try {
@@ -2519,9 +2713,10 @@ async function useProviderOrder(group) {
                                    group_id: group.group_id, activate: choosing }),
         });
     } catch (err) {
-        await renderEpisodeOrders(err.message);
+        if (context.current()) await renderEpisodeOrders(err.message);
         return;
     }
+    if (!context.current()) return;
     if (!choosing) {
         await renderEpisodeOrders(saved.unchanged
             ? `"${saved.name}" is unchanged on TMDb (v${saved.version}). The order in use was not changed.`
@@ -2532,20 +2727,33 @@ async function useProviderOrder(group) {
     status(saved.unchanged
         ? `"${saved.name}" is unchanged on TMDb (v${saved.version}) — re-matching ${context.show}…`
         : `Using "${saved.name}" v${saved.version} for ${context.show} — re-matching…`);
-    rematchShow(context);
+    return rematchShow(context);
 }
 
 /* Re-matching is what makes the choice visible — and only this show's rows
    have a different answer now. */
-function rematchShow(context) {
-    const paths = new Set(orderRowIndexes(context).map(index => scannedFiles[index].path));
-    return doMatch(paths.size ? paths : undefined);
+function rematchShow(context, changes = null) {
+    const paths = new Set(context.files.map(file => file.path));
+    for (const sub of captionsFor(paths)) paths.add(sub.path);
+    if (!paths.size) return statusDone("Order updated. No files in this review use it.");
+    if (!changes) {
+        // The order was persisted. Old destinations cannot run if matching fails.
+        scannedFiles.forEach((file, i) => {
+            if (!paths.has(file.path) || !matchResults[i]) return;
+            matchResults[i].stale = true;
+            matchResults[i].plan_error = "Episode order changed. Match again.";
+        });
+        renderRight();
+        updateFooter();
+    }
+    return doMatch(paths, context, changes);
 }
 
 /* The order is applied on the server, so there is nothing to recompute
    here: the show's rows are matched again. */
 async function activateEpisodeOrder(name) {
     const context = _orderContext;
+    if (!context?.current()) return;
     try {
         await api("/api/episode-orders/activate", {
             method: "POST",
@@ -2553,17 +2761,19 @@ async function activateEpisodeOrder(name) {
                                    name: name || null }),
         });
     } catch (err) {
-        await renderEpisodeOrders(err.message);
+        if (context.current()) await renderEpisodeOrders(err.message);
         return;
     }
+    if (!context.current()) return;
     closeModal();
     status(name ? `Using "${name}" for ${context.show} — re-matching…`
                 : `Back to aired order for ${context.show} — re-matching…`);
-    rematchShow(context);
+    return rematchShow(context);
 }
 
 async function importEpisodeOrder() {
     const context = _orderContext;
+    if (!context?.current()) return;
     const name = $id("order-name").value.trim();
     const csv = $id("order-csv").value;
     if (!name || !csv.trim()) {
@@ -2579,26 +2789,31 @@ async function importEpisodeOrder() {
     } catch (err) {
         // The server refuses a map that contradicts itself and names the
         // offending line; that message is the whole value of showing it here.
-        await renderEpisodeOrders(err.message);
+        if (context.current()) await renderEpisodeOrders(err.message);
         return;
     }
+    if (!context.current()) return;
     closeModal();
     status(`Saved "${name}" for ${context.show} — re-matching…`);
-    rematchShow(context);
+    return rematchShow(context);
 }
 
 async function deleteEpisodeOrder(name) {
     const context = _orderContext;
+    if (!context?.current()) return;
     try {
         await api("/api/episode-orders/forget", {
             method: "POST",
             body: JSON.stringify({ datasource: context.datasource, show_id: context.show_id, name }),
         });
     } catch (err) {
-        await renderEpisodeOrders(err.message);
+        if (context.current()) await renderEpisodeOrders(err.message);
         return;
     }
-    await renderEpisodeOrders(`Deleted "${name}" — this show is back to aired order.`);
+    if (!context.current()) return;
+    closeModal();
+    status(`Deleted "${name}" — re-matching in aired order…`);
+    return rematchShow(context);
 }
 
 /* ─── Library health inventory — FEAT-008 ─────────────────────────
@@ -2673,9 +2888,9 @@ function renderInventory() {
     }
     html += `</div>`;
 
-    if (!observations.length) {
+    if (!observations.length && _inventory.complete !== false) {
         html += `<p style="color:var(--green);font-size:12px">Nothing looks wrong here.</p>`;
-    } else {
+    } else if (observations.length) {
         html += `<div style="max-height:46vh;overflow:auto;border:1px solid var(--border);border-radius:6px;padding:8px">`;
         for (const observation of shown) {
             html += `<div style="display:flex;gap:6px;align-items:center;padding:3px 0">
@@ -2726,18 +2941,8 @@ async function sendInventoryToReview(paths) {
    that it is a duplicate. Choosing which copy to keep stays a selection the
    person makes. */
 
-// digest by path, for files this session has already compared.
-const _digests = new Map();
-
-function _identicalVerdict(paths) {
-    const known = paths.filter(p => _digests.has(p));
-    if (known.length < 2 || known.length !== paths.length) return null;
-    const digests = new Set(paths.map(p => _digests.get(p)));
-    return digests.size === 1
-        ? { identical: true,
-            message: "These are byte-identical — the same file under two names." }
-        : { identical: false,
-            message: "Same size, different contents — these are different files." };
+function unknownFiles(failures = []) {
+    return failures.map(f => `<p style="color:var(--amber)">Unknown · ${esc(f.path)} — ${esc(f.error)}</p>`).join("");
 }
 
 async function compareConflictContents(ci) {
@@ -2748,25 +2953,21 @@ async function compareConflictContents(ci) {
         .filter(Boolean);
     if (files.length < 2) return;
 
-    status("Reading both files…");
-    let data;
-    try {
-        data = await api("/api/duplicates", { method: "POST", body: JSON.stringify({ files }) });
-    } catch (err) {
-        statusDone("Could not compare them: " + err.message);
-        return;
-    }
-    statusHide();
-    if (data.cancelled) return;
-
-    // Remember every digest the backend reported, so the verdict survives a
-    // re-render of the dialog without reading the files again.
-    for (const group of data.groups || []) {
-        for (const file of group.files) _digests.set(file.path, group.digest);
-    }
-    // Files that were read and did NOT group are distinct by definition.
-    for (const file of files) {
-        if (!_digests.has(file.path)) _digests.set(file.path, `distinct:${file.path}`);
+    if (activeJob) return;
+    delete conflict.comparison;
+    closeModal();
+    const modal = modalGen;
+    const data = await compareFiles(files);
+    if (!data || modal !== modalGen || conflict !== _activeConflicts[ci]) return;
+    if (!data.cancelled) {
+        const missing = conflict._origs.filter(path => !files.some(f => f.path === path));
+        let html = unknownFiles([...(data.failures || []),
+            ...missing.map(path => ({ path, error: "Not in review" }))]);
+        for (const group of data.groups || []) {
+            html += `<p>These files are byte-identical: ${group.files.map(f => esc(f.path)).join(", ")}</p>`;
+        }
+        if (!html) html = "<p>No identical files in this group.</p>";
+        conflict.comparison = { revision: reviewRevision(), files, html };
     }
     renderConflictsDialog();
 }
@@ -2775,19 +2976,22 @@ async function compareConflictContents(ci) {
 async function findIdenticalFiles() {
     if (activeJob || scannedFiles.length < 2) return;
 
+    const revision = reviewRevision();
+    const modal = modalGen;
     let estimate;
     try {
         estimate = await api("/api/duplicates/estimate",
                              { method: "POST", body: JSON.stringify({ files: scannedFiles }) });
     } catch (err) {
+        if (revision !== reviewRevision() || modal !== modalGen) return;
         statusDone("Could not check for duplicates: " + err.message);
         return;
     }
+    if (revision !== reviewRevision() || modal !== modalGen) return;
     if (!estimate.candidate_files) {
         modalTitle.textContent = "Identical files";
         modalBody.innerHTML = `<p style="color:var(--txt2);font-size:12px;line-height:1.6">
-            No two files in this scan are even the same size, so none of them can be
-            identical. Nothing was read.</p>
+            No shared positive sizes in this scan. Empty or unmeasured files are unknown. Nothing was read.</p>
             <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
                 <button class="glass-btn btn-scan" data-on-click="closeModal">Close</button></div>`;
         openModal();
@@ -2797,45 +3001,49 @@ async function findIdenticalFiles() {
     // The cost, before paying it: on a share this is minutes per gigabyte.
     const proceed = await confirmDialog(
         `Compare ${estimate.candidate_files} file(s) byte for byte?\n\n` +
-        `Only files that share a size with another can be identical, so that is ` +
+        `Only files that share a size with another can be identical, so that is up to ` +
         `${fmt(estimate.bytes_to_read)} to read — on a network share this takes a while. ` +
         `Nothing is deleted or deselected; you get a list.`,
         { okText: "Compare", cancelText: "Cancel" });
     if (!proceed) return;
 
+    if (revision !== reviewRevision()) return;
+    const before = modalGen;
+    const data = await compareFiles(scannedFiles);
+    if (before === modalGen && data && !data.cancelled) showDuplicateGroups(data);
+}
+
+async function compareFiles(files) {
+    const job = beginJob("duplicates");
+    if (!job) return;
+    const revision = reviewRevision();
     status("Comparing file contents…", undefined, "duplicates");
-    let data;
     try {
-        data = await api("/api/duplicates", { method: "POST", body: JSON.stringify({ files: scannedFiles }) });
+        const data = await jobRequest(job, "/api/duplicates", {
+            method: "POST", body: JSON.stringify({ files }) });
+        if (!ownsJob(job)) return;
+        if (revision !== reviewRevision()) return statusDone("Review changed. Compare again.");
+        if (data.cancelled) statusDone("Comparison cancelled — nothing was changed");
+        else statusHide();
+        return data;
     } catch (err) {
-        statusDone("Could not compare them: " + err.message);
-        return;
+        if (ownsJob(job)) statusDone("Could not compare them: " + err.message);
+    } finally {
+        finishJob(job);
     }
-    if (data.cancelled) {
-        statusDone("Comparison cancelled — nothing was changed");
-        return;
-    }
-    statusHide();
-    showDuplicateGroups(data);
 }
 
 function showDuplicateGroups(data) {
     modalTitle.textContent = "Identical files";
     const groups = data.groups || [];
-    if (!groups.length) {
-        modalBody.innerHTML = `<p style="color:var(--txt2);font-size:12px;line-height:1.6">
-            No byte-identical files. ${esc(fmt(data.bytes_read || 0))} read.</p>
-            <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
-                <button class="glass-btn btn-scan" data-on-click="closeModal">Close</button></div>`;
-        openModal();
-        return;
-    }
-
     window._duplicateGroups = groups;
-    let html = `<p style="color:var(--txt2);font-size:12px;margin-bottom:10px">
-        ${groups.length} group(s) of identical files · ${esc(fmt(data.reclaimable || 0))}
-        is redundant. <strong>Nothing is deleted.</strong> "Keep this one" only changes
-        which copy stays selected for renaming.</p>`;
+    window._comparedFiles = new Set(scannedFiles);
+    let html = unknownFiles(data.failures);
+    if (!groups.length && !html) html = "<p>No byte-identical files.</p>";
+    html += `<p>${esc(fmt(data.bytes_read || 0))} read · ${groups.length} confirmed group(s).</p>`;
+    if (groups.length) html += `<p>${esc(fmt(data.logical_duplicate_bytes || 0))} in duplicate names ·
+        up to ${esc(fmt(data.reclaimable || 0))} in separate copies.
+        <strong>Nothing is deleted.</strong> "Keep this one" only changes selection.</p>`;
     groups.forEach((group, gi) => {
         html += `<div style="padding:8px 0;border-top:1px solid var(--border)">
             <div style="font-size:11px;color:var(--txt3)">${esc(fmt(group.size))} each ·
@@ -2849,10 +3057,6 @@ function showDuplicateGroups(data) {
         });
         html += `</div>`;
     });
-    if ((data.failures || []).length) {
-        html += `<p style="font-size:11px;color:var(--amber);margin-top:10px">
-            ${data.failures.length} file(s) could not be read.</p>`;
-    }
     html += `<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
         <button class="glass-btn btn-scan" data-on-click="closeModal">Close</button></div>`;
     modalBody.innerHTML = html;
@@ -2866,7 +3070,8 @@ function showDuplicateGroups(data) {
    be selected again — this is a review decision, not a deletion. */
 function keepOneCopy(gi, fi) {
     const group = (window._duplicateGroups || [])[gi];
-    if (!group) return;
+    if (!group || !group.files.every(file => window._comparedFiles.has(
+        scannedFiles[_findIdxByOriginal(file.path)]))) return;
     const keep = group.files[fi];
     let changed = 0;
     group.files.forEach(file => {
@@ -2944,7 +3149,7 @@ function applyTheme(name) {
     // Reflect the choice in the Settings picker if it's open.
     document.querySelectorAll(".theme-swatch").forEach(b =>
         b.classList.toggle("active", b.dataset.theme === t));
-    persistPrefs();
+    persistPrefsLocal();
     onViewportChange();      // a theme may set a different row height
 }
 
@@ -2959,12 +3164,12 @@ function applyTheme(name) {
    the device you are sitting at, not how you organize your library. */
 const SHARED_PREFS_DEBOUNCE_MS = 500;
 let sharedPrefsTimer = null;
-// The revision the server last reported. Quoted on every save so one built on
-// a state another browser has replaced is refused instead of deleting its
-// work. null until the first answer arrives — an unrevisioned save still
-// applies, which is what keeps the card usable before the GET lands.
-let sharedRevision = null;
-let resolvingPrefsConflict = false;
+const CUSTOM_PRESETS_KEY = "cinesort.customPresets";
+const CUSTOM_PRESETS_MAX = 12;
+const SYNCED_PRESETS_KEY = "cinesort.syncedPresets";
+let sharedRevision = null, readGeneration = 0, readingPrefs = false;
+let observedPrefs, pendingPrefs = {}, savingPrefs = false;
+let presetBase = loadCustomPresets(SYNCED_PRESETS_KEY);
 
 function sharedPrefsPayload() {
     return {
@@ -2979,67 +3184,90 @@ function sharedPrefsPayload() {
 }
 
 function pushSharedPrefs(extra) {
-    // Fire-and-forget and debounced: typing in the template field must not
-    // issue a request per keystroke, and a failed sync is never worth an error
-    // in front of the user — localStorage already holds the value.
-    clearTimeout(sharedPrefsTimer);
-    sharedPrefsTimer = setTimeout(() => {
-        const body = { ...sharedPrefsPayload(), ...extra };
-        if (sharedRevision !== null) body.revision = sharedRevision;
-        api("/api/prefs", { method: "PUT", body: JSON.stringify(body) })
-            .then(saved => {
-                if (saved && typeof saved.revision === "number") sharedRevision = saved.revision;
-                resolvingPrefsConflict = false;
-            })
-            .catch(err => resolvePrefsConflict(err, extra));
-    }, SHARED_PREFS_DEBOUNCE_MS);
-}
-
-/* Union of two preset lists, by label.
-   Two browsers that each added a DIFFERENT preset both keep theirs — that is
-   the whole point of refusing a stale save. Two that edited the SAME label
-   cannot both be right, so the stored one stays and the label is returned as
-   a conflict for the caller to say out loud; silently picking the local one
-   is how an edit disappears without anybody noticing. */
-function mergePresets(stored, mine) {
-    const list = (Array.isArray(stored) ? stored : []).slice(0, CUSTOM_PRESETS_MAX);
-    const conflicts = [];
-    for (const preset of Array.isArray(mine) ? mine : []) {
-        const theirs = list.find(p => p.label === preset.label);
-        if (theirs && theirs.template !== preset.template) conflicts.push(preset.label);
-        if (theirs || list.length >= CUSTOM_PRESETS_MAX) continue;
-        list.push(preset);
+    const now = sharedPrefsPayload();
+    for (const [key, value] of Object.entries(now)) {
+        if (value !== observedPrefs[key]) pendingPrefs[key] = value;
     }
-    return { list, conflicts };
+    observedPrefs = now;
+    Object.assign(pendingPrefs, extra);
+    if (sharedRevision === null) {
+        if (!readingPrefs) syncPrefsFromServer();
+        return;
+    }
+    schedulePrefsSave();
 }
 
-function reportPresetConflicts(labels) {
-    if (!labels.length) return;
-    status(`Kept the newer version of ${labels.join(", ")} — edited in another browser too`);
-    hideStatusLater(4000);
+function schedulePrefsSave(retry = false) {
+    if (savingPrefs || !Object.keys(pendingPrefs).length) return;
+    clearTimeout(sharedPrefsTimer);
+    sharedPrefsTimer = setTimeout(() => flushPrefs(retry), SHARED_PREFS_DEBOUNCE_MS);
 }
 
-function adoptPresets(stored, { push }) {
-    const merged = mergePresets(stored, loadCustomPresets());
-    saveCustomPresets(merged.list, { push });
+async function flushPrefs(retry) {
+    let conflicted = false;
+    const patch = pendingPrefs;
+    pendingPrefs = {};
+    savingPrefs = true;
+    try {
+        const saved = await api("/api/prefs", { method: "PUT",
+            body: JSON.stringify({ ...patch, revision: sharedRevision }) });
+        sharedRevision = saved.revision;
+        if (patch.custom_presets) rememberPresetBase(saved.custom_presets ?? patch.custom_presets);
+    } catch (err) {
+        const newer = Object.keys(pendingPrefs).length > 0;
+        pendingPrefs = { ...patch, ...pendingPrefs };
+        const current = err?.detail?.current;
+        if (!Number.isInteger(current?.revision)) {
+            status("Preferences not synced. " + (typeof err?.detail === "string"
+                ? err.detail : "Retry by editing a preference."), 0);
+            return;
+        }
+        sharedRevision = current.revision;
+        if (pendingPrefs.custom_presets) reconcilePresets(current.custom_presets || []);
+        if (retry && !newer) {
+            status("Preferences changed again elsewhere. Edit a preference to retry.", 0);
+            return;
+        }
+        conflicted = true;
+    } finally {
+        savingPrefs = false;
+    }
+    schedulePrefsSave(conflicted);
+}
+
+function rememberPresetBase(list) {
+    presetBase = list;
+    try { localStorage.setItem(SYNCED_PRESETS_KEY, JSON.stringify(list)); }
+    catch { /* The in-memory baseline still protects this session. */ }
+}
+
+// Replay only local changes against the latest server list. A plain union
+// would bring back a preset somebody deliberately removed.
+function reconcilePresets(stored) {
+    const base = new Map(presetBase.map(p => [p.label, p.template]));
+    const mine = new Map((pendingPrefs.custom_presets ?? loadCustomPresets())
+        .map(p => [p.label, p.template]));
+    const result = new Map(stored.map(p => [p.label, p.template]));
+    const conflicts = [];
+    for (const label of new Set([...base.keys(), ...mine.keys()])) {
+        if (mine.get(label) === base.get(label)) continue;
+        if (result.get(label) !== base.get(label) && result.get(label) !== mine.get(label)) {
+            conflicts.push(label);
+        } else if (!mine.has(label)) {
+            result.delete(label);
+        } else if (result.has(label) || result.size < CUSTOM_PRESETS_MAX) {
+            result.set(label, mine.get(label));
+        } else {
+            conflicts.push(label);
+        }
+    }
+    const list = Array.from(result, ([label, template]) => ({ label, template }));
+    rememberPresetBase(stored);
+    saveCustomPresets(list, { push: false });
     renderCustomPresets();
-    reportPresetConflicts(merged.conflicts);
-    return merged.list;
-}
-
-/* A refused save, merged and sent once more.
-   Anything other than a conflict stays silent: localStorage already holds the
-   value, and an unreachable backend is not worth an error in front of the
-   user. One retry only — two browsers saving in a loop would otherwise keep
-   refusing each other. */
-function resolvePrefsConflict(err, extra) {
-    const current = err && err.detail && err.detail.current;
-    if (!current) return;
-    sharedRevision = typeof current.revision === "number" ? current.revision : null;
-    const list = adoptPresets(current.custom_presets, { push: false });
-    if (resolvingPrefsConflict) return;
-    resolvingPrefsConflict = true;
-    pushSharedPrefs({ ...extra, custom_presets: list });
+    if (conflicts.length) status("Kept shared presets. Check conflicts or preset limit for " + conflicts.join(", "), 0);
+    if (JSON.stringify(list) === JSON.stringify(stored)) delete pendingPrefs.custom_presets;
+    else pendingPrefs.custom_presets = list;
 }
 
 function persistPrefsLocal() {
@@ -3083,18 +3311,28 @@ function restorePrefs() {
    the options and presets the user built elsewhere. Runs after the synchronous
    restore above, and silently does nothing when the backend is unreachable. */
 async function syncPrefsFromServer() {
-    const before = sharedPrefsPayload();
+    const request = ++readGeneration;
+    readingPrefs = true;
     let shared;
     try { shared = await api("/api/prefs"); }
     catch { return; }
-    if (!shared || typeof shared !== "object") return;
-    sharedRevision = typeof shared.revision === "number" ? shared.revision : null;
+    finally { if (request === readGeneration) readingPrefs = false; }
+    if (request !== readGeneration) return;
+    if (!Number.isInteger(shared?.revision)) {
+        status("Preferences not synced. Check access to prefs.json and its format.", 0);
+        return;
+    }
+    sharedRevision = shared.revision;
 
     // Only the fields the user has not touched since this request went out.
     // The options card is deliberately usable while it is in flight, so a
     // slow answer must never undo a template typed in the meantime.
+    const previousPlan = JSON.stringify(planSettings());
     const now = sharedPrefsPayload();
-    const untouched = key => now[key] === before[key];
+    for (const key of Object.keys(now)) {
+        if (now[key] !== observedPrefs[key]) pendingPrefs[key] = now[key];
+    }
+    const untouched = key => !(key in pendingPrefs);
 
     if (untouched("datasource") && shared.datasource && [...elSource.options].some(o => o.value === shared.datasource)) elSource.value = shared.datasource;
     if (untouched("action") && shared.action && [...elAction.options].some(o => o.value === shared.action)) elAction.value = shared.action;
@@ -3106,13 +3344,10 @@ async function syncPrefsFromServer() {
     if (elIncludeExtras && untouched("include_extras") && typeof shared.include_extras === "boolean") elIncludeExtras.checked = shared.include_extras;
     if (elWriteSidecars && untouched("write_sidecars") && typeof shared.write_sidecars === "boolean") elWriteSidecars.checked = shared.write_sidecars;
 
-    // A preset saved while this was in flight is the user's work too: the
-    // answer is merged into it, and the merge goes back when it holds
-    // something the server has not got.
-    if (Array.isArray(shared.custom_presets)) {
-        const list = adoptPresets(shared.custom_presets, { push: false });
-        if (list.length > shared.custom_presets.length) pushSharedPrefs({ custom_presets: list });
-    }
+    if (previousPlan !== JSON.stringify(planSettings())) onPlanSettingsChanged();
+    reconcilePresets(shared.custom_presets || []);
+    observedPrefs = sharedPrefsPayload();
+    schedulePrefsSave();
     updateActionUI();
     updateTemplatePreview();
     // Mirror what the server just told us, WITHOUT echoing it back. Skipping
@@ -3121,6 +3356,10 @@ async function syncPrefsFromServer() {
     persistPrefsLocal();
 }
 restorePrefs();
+observedPrefs = sharedPrefsPayload();
+for (const toggle of [elRecursive, elIncludeExtras, elWriteSidecars]) {
+    toggle?.addEventListener("change", persistPrefs);
+}
 
 updateActionUI(); // run once on load (after prefs restore so it reflects the saved action)
 
@@ -3136,12 +3375,9 @@ syncPrefsFromServer();
    createElement + textContent + index closures, never innerHTML — esc()
    doesn't escape quotes in attribute context, so string-built markup would
    be injectable here. */
-const CUSTOM_PRESETS_KEY = "cinesort.customPresets";
-const CUSTOM_PRESETS_MAX = 12;
-
-function loadCustomPresets() {
+function loadCustomPresets(key = CUSTOM_PRESETS_KEY) {
     try {
-        const raw = JSON.parse(localStorage.getItem(CUSTOM_PRESETS_KEY) || "[]");
+        const raw = JSON.parse(localStorage.getItem(key) || "[]");
         if (!Array.isArray(raw)) return [];
         return raw
             .filter(p => p && typeof p.label === "string" && typeof p.template === "string"
@@ -3163,7 +3399,7 @@ function renderCustomPresets() {
     if (!slot) return;
     slot.textContent = "";
     const presets = loadCustomPresets();
-    presets.forEach((p, i) => {
+    presets.forEach(p => {
         const btn = document.createElement("button");
         btn.className = "preset-btn preset-custom";
         btn.textContent = p.label;
@@ -3178,7 +3414,9 @@ function renderCustomPresets() {
             e.preventDefault();
             if (!await confirmDialog(`Remove preset "${p.label}"?`, { okText: "Remove", danger: true })) return;
             const list = loadCustomPresets();
-            list.splice(i, 1);
+            const index = list.findIndex(item => item.label === p.label && item.template === p.template);
+            if (index < 0) return;
+            list.splice(index, 1);
             saveCustomPresets(list);
             renderCustomPresets();
             status(`Preset removed: ${p.label}`);
@@ -3328,8 +3566,11 @@ async function runScan(endpoint, input) {
     const job = beginJob("scan");
     if (!job) return;
     // Starting a new scan invalidates old plans, choice dialogs and previews.
+    resetRemap();
+    clearCapacity();
     sessionGen++;
     job.gen = sessionGen;
+    pendingEditions = [];
     pendingSelections = [];
     delete window._pendingMatchFiles;
     delete window._pendingSelectionGroup;
@@ -3337,9 +3578,8 @@ async function runScan(endpoint, input) {
     const revision = reviewRevision();
     job.polling = true;
     status("Scanning…", undefined, "scan");
-    const ticker = startScanProgressTicker(job);
     try {
-        const data = await api(endpoint, {
+        const data = await jobRequest(job, endpoint, {
             method: "POST", body: JSON.stringify({ ...input, recursive: elRecursive.checked,
                                                    include_extras: elIncludeExtras.checked }),
         });
@@ -3350,11 +3590,12 @@ async function runScan(endpoint, input) {
             return;
         }
         if (!data.cancelled) {
+            planSucceeded();
             scannedFiles = data.files;
             matchResults = new Array(scannedFiles.length).fill(null);
             selectedSet = new Set(scannedFiles.map((_, i) => i));
             focusedIdx = null;
-            renderLeft(); renderRight(); renderGutter();
+            renderLeft(); renderRight();
             persistPrefs();
             updateTemplatePreview();
         }
@@ -3363,7 +3604,6 @@ async function runScan(endpoint, input) {
         if (ownsJob(job)) statusDone("Scan failed: " + err.message);
     } finally {
         job.polling = false;
-        clearInterval(ticker);
         finishJob(job);
     }
 }
@@ -3418,16 +3658,15 @@ let _browseRootsCache = null;
 async function getBrowseRoots() {
     if (_browseRootsCache) return _browseRootsCache;
     try {
-        _browseRootsCache = await api("/api/browse-roots");
+        return await api("/api/browse-roots");
     } catch {
         // Fallback to the historical defaults if the endpoint is unavailable.
-        _browseRootsCache = {
+        return {
             default_path: "/mnt",
             shortcuts: [{ name: "mnt", path: "/mnt" }, { name: "media", path: "/media" }],
             media_extensions: [],
         };
     }
-    return _browseRootsCache;
 }
 
 async function showBrowseDialog(startPath, opts = {}) {
@@ -3439,7 +3678,13 @@ async function showBrowseDialog(startPath, opts = {}) {
     // Wide, height-aware modal variant; removed again by R.closeModal().
     modalOverlay.classList.add("modal-wide");
 
+    modalBody.innerHTML = '<p>Loading folders…</p>';
+    openModal();
+    const dialog = modalGen;
+    let navigation = 0;
     const rootsInfo = await getBrowseRoots();
+    if (dialog !== modalGen) return;
+    _browseRootsCache = rootsInfo;
     const shortcuts = rootsInfo.shortcuts || [];
     const mediaExts = new Set(rootsInfo.media_extensions || []);
     // Nothing mounted: there is no folder to open on, and guessing one only
@@ -3449,7 +3694,6 @@ async function showBrowseDialog(startPath, opts = {}) {
         modalBody.innerHTML = `<p class="browse-error">${esc(rootsInfo.note)}</p>
             <div style="display:flex;justify-content:flex-end;margin-top:12px">
                 <button class="glass-btn" data-on-click="closeModal">Close</button></div>`;
-        openModal();
         return;
     }
     if (!startPath) startPath = rootsInfo.default_path || "/mnt";
@@ -3484,8 +3728,11 @@ async function showBrowseDialog(startPath, opts = {}) {
     }
 
     async function loadPath(path) {
+        const request = ++navigation;
+        const current = () => request === navigation && dialog === modalGen;
         try {
             const data = await api(`/api/browse?path=${encodeURIComponent(path)}`);
+            if (!current()) return;
             currentItems = data.items;
             currentPath  = data.path;
             listingTotal     = data.total || 0;
@@ -3494,6 +3741,7 @@ async function showBrowseDialog(startPath, opts = {}) {
             kbIndex      = -1;
             renderAll();
         } catch (err) {
+            if (!current()) return;
             currentItems = [];
             currentPath  = path;
             listingTotal = 0;
@@ -3736,7 +3984,6 @@ async function showBrowseDialog(startPath, opts = {}) {
         }
     }
 
-    openModal();
     modalBody.innerHTML = `<div style="text-align:center;padding:40px;color:var(--txt3)">Loading...</div>`;
     await loadPath(startPath);
 }
@@ -3750,69 +3997,9 @@ async function doScan() {
 /* ─── Match ───────────────────────────────────────────────── */
 btnMatch.addEventListener("click", () => doMatch());
 
-/* Poll the backend's live match snapshot and render determinate progress:
-   "Matching group 3/7: The Wire (25 files)…" with the bar filling. Returns
-   the interval id — callers clearInterval() it when the match settles. Poll
-   failures are non-fatal (the indeterminate bar simply keeps animating). */
-function startMatchProgressTicker(job) {
-    return setInterval(async () => {
-        try {
-            if (!ownsJob(job) || !job.polling) return;
-            const p = await api("/api/match-progress");
-            if (!ownsJob(job) || !job.polling) return;
-            if (p.active && p.job_id) cancellableJobId = p.job_id;
-            if (p.active && p.total > 0) {
-                const files = p.files ? ` (${p.files} file${p.files === 1 ? "" : "s"})` : "";
-                statusText.textContent = `Matching group ${p.current}/${p.total}: ${p.group}${files}…`;
-                progressFill.classList.remove("loading");
-                progressFill.style.width = Math.round(100 * p.current / p.total) + "%";
-            }
-        } catch { /* transient poll failure — keep last rendered state */ }
-    }, 1000);
-}
-
-/* Rename twin of startMatchProgressTicker — "Renaming 3/12: file.mkv…".
-   Kept as its own tiny function (labels and fields differ) rather than one
-   branchy parameterized ticker. The backend runs renames in a worker thread,
-   so this poll stays live even mid-copy of a huge file. */
-function startRenameProgressTicker(job) {
-    return setInterval(async () => {
-        try {
-            if (!ownsJob(job) || !job.polling) return;
-            const p = await api("/api/rename-progress");
-            if (!ownsJob(job) || !job.polling) return;
-            if (p.active && p.job_id) cancellableJobId = p.job_id;
-            if (p.active && p.total > 0) {
-                statusText.textContent = `Renaming ${p.current}/${p.total}: ${p.file}…`;
-                progressFill.classList.remove("loading");
-                progressFill.style.width = Math.round(100 * p.current / p.total) + "%";
-            }
-        } catch { /* transient poll failure — keep last rendered state */ }
-    }, 1000);
-}
-
-/* Scan twin of the two tickers above — totals are unknowable up front, so
-   the bar stays indeterminate and the text counts upward:
-   "Scanning… 1,240 items · 312 media files". */
-function startScanProgressTicker(job) {
-    return setInterval(async () => {
-        try {
-            if (!ownsJob(job) || !job.polling) return;
-            const p = await api("/api/scan-progress");
-            if (!ownsJob(job) || !job.polling) return;
-            if (p.active && p.job_id) cancellableJobId = p.job_id;
-            if (p.active) {
-                statusText.textContent =
-                    `Scanning… ${p.seen.toLocaleString()} items · ${p.media.toLocaleString()} media files`;
-                progressFill.classList.add("loading");
-            }
-        } catch { /* transient poll failure — keep last rendered state */ }
-    }, 1000);
-}
-
 /* `onlyPaths` (a Set) re-runs just those rows — a change that concerns one
    show has no business re-asking the providers about every other. */
-async function doMatch(onlyPaths) {
+async function doMatch(onlyPaths, show = null, changes = null) {
     if (scannedFiles.length === 0) return;
 
     const filesToMatch = scannedFiles.filter((file, i) =>
@@ -3830,14 +4017,15 @@ async function doMatch(onlyPaths) {
     // a snapshot as it works through each detected group.
     const src = elSource.value.toUpperCase();
     status(`Matching ${filesToMatch.length} file(s) against ${src}…`, undefined, "match");
-    const ticker = startMatchProgressTicker(job);
 
     try {
-        const data = await api("/api/match", {
+        const data = await jobRequest(job, "/api/match", {
             method: "POST",
             body: JSON.stringify({
-                files: filesToMatch,
-                datasource: elSource.value,
+                files: changes ? filesToMatch.map(f => changes.get(f) || f) : filesToMatch,
+                datasource: show?.datasource || elSource.value,
+                ...(show && { selected_show_id: show.show_id, selected_show_source: show.datasource,
+                              order_rematch: true, fresh: true }),
                 template: elTemplate.value,
                     output_dir: elDest?.value.trim() || null,
                 // The plan below is the one preview: for the action that is
@@ -3847,12 +4035,23 @@ async function doMatch(onlyPaths) {
         });
         if (!ownsJob(job)) return;
         job.polling = false;
-        clearInterval(ticker);
 
         // Ambiguous titles no longer abort the match: their files arrive as
         // unmatched rows, every other group's answer is kept, and the
         // questions come in `selections` — asked one at a time below.
         const applied = mergeMatches(data.results, snapshots, false, job.settings);
+        // Stage shifted coordinates until the request succeeds, so a failed
+        // lookup or intervening edit leaves the original detection intact.
+        if (changes) for (const [file, shifted] of changes) {
+            if (applied.has(file.path)) Object.assign(file, shifted);
+        }
+        const editions = (data.release_choices || []).filter(choice =>
+            choice.files?.length && choice.files.every(path => applied.has(path)));
+        const byPath = new Map(scannedFiles.map((file, i) => [file.path, i]));
+        pendingEditions = editions.map(choice => ({
+            choice, gen: sessionGen, files: choice.files.map(path => scannedFiles[byPath.get(path)]),
+            matches: choice.files.map(path => matchResults[byPath.get(path)]),
+        }));
         const selections = (data.selections || (data.needs_selection ? [data] : []))
             .map(selection => ({ ...selection,
                 group_files: (selection.group_files || []).filter(path => applied.has(path)) }))
@@ -3860,12 +4059,14 @@ async function doMatch(onlyPaths) {
 
         renderLeft();   // reflect any rows the gate deselected
         renderRight();
-        renderGutter();
         updateFooter();
         const matched = matchResults.filter((r, i) => r?.matched && applied.has(scannedFiles[i].path)).length;
 
         // Status line: conflicts and/or source errors, both truthful at once.
         const suffix = [];
+        if (data.results?.some(row => row.correction_outdated && applied.has(row.original))) {
+            suffix.push("Episode choice expired. Rescan and choose the episode again.");
+        }
         const cancelledRows = (data.results || [])
             .filter(r => r && r.reason === "Cancelled before matching").length;
         if (cancelledRows) suffix.push(`cancelled — ${cancelledRows} file(s) not looked up`);
@@ -3901,19 +4102,21 @@ async function doMatch(onlyPaths) {
             suffix.push(srcErrs.map(([s, e]) => `${s.toUpperCase()} error: ${e}`).join("; "));
             // A 401 means the key is invalid/revoked — resurface the key banner
             // at the exact moment it matters.
-            if (srcErrs.some(([, e]) => e.includes("401"))) keyBanner.classList.remove("hidden");
+            const denied = srcErrs.filter(([, e]) => e.includes("401")).map(([name]) => name);
+            if (denied.length) {
+                $id("key-message").textContent = "Check credentials for " + denied.join(", ") + ".";
+                keyBanner.classList.remove("hidden");
+            }
         }
-        const editions = data.release_choices || [];
         if (editions.length) {
             suffix.push(`${editions.length} album(s) have several editions that fit — choose the release`);
         }
         statusDone(`Matched ${matched} of ${filesToMatch.length} file(s)${suffix.length ? " — " + suffix.join(" · ") : ""}`);
-        pendingEditionChoice = editions[0] || null;
+
     } catch (err) {
         if (ownsJob(job)) statusDone("Match failed: " + err.message);
     } finally {
         job.polling = false;
-        clearInterval(ticker);
         finishJob(job);
     }
     offerEditionChoice();
@@ -3923,14 +4126,24 @@ async function doMatch(onlyPaths) {
    the Choose-release dialog opens for it after the match, unless another
    dialog is already up. Its tracks were still matched one by one meanwhile,
    so closing the dialog loses nothing. */
-let pendingEditionChoice = null;
+let pendingEditions = [];
+let releaseQuestion = null;
 
 function offerEditionChoice() {
-    const choice = pendingEditionChoice;
-    pendingEditionChoice = null;
-    if (!choice || activeJob || !modalOverlay.classList.contains("hidden")) return;
-    const idx = scannedFiles.findIndex(file => choice.files.includes(file.path));
-    if (idx >= 0) R.chooseRelease(idx);
+    if (activeJob || dialogIsOpen() || pendingSelections.length) return;
+    while (pendingEditions.length) {
+        const { choice, gen, files, matches } = pendingEditions.shift();
+        if (gen !== sessionGen || !files.every((file, k) => {
+            const i = scannedFiles.indexOf(file);
+            return i >= 0 && matchResults[i] === matches[k];
+        })) continue;
+        return R.chooseRelease(scannedFiles.indexOf(files[0]), choice);
+    }
+}
+
+function sameReleasePaths(paths, expected) {
+    return paths.length === expected.size && new Set(paths).size === expected.size
+        && paths.every(path => expected.has(path));
 }
 
 /* ─── Rename ──────────────────────────────────────────────── */
@@ -3984,6 +4197,7 @@ function mediaKind(m) {
 
 function settleSwappedRow(idx) {
     const m = matchResults[idx];
+    delete m.imported_path;
     m.original = scannedFiles[idx].path;
     if (!m.matched) {
         // Became unmatched by the swap: no plan, and say why in its own words
@@ -3995,6 +4209,7 @@ function settleSwappedRow(idx) {
 
 async function remapRows(fromIdx, toIdx) {
     if (activeJob?.kind === "rename") return;
+    if (!scannedFiles[fromIdx] || !scannedFiles[toIdx]) return;
     const a = matchResults[fromIdx];
     const b = matchResults[toIdx];
     if (!a && !b) return;
@@ -4047,7 +4262,6 @@ async function remapRows(fromIdx, toIdx) {
         }
         status(`Remap refused: ${err.message}`);
         renderRight();
-        renderGutter();
         updateFooter();
     }
     hideStatusLater(3000);
@@ -4057,7 +4271,6 @@ async function doRename() {
     const job = beginJob("rename");
     if (!job) return;
     clearTimeout(_planTimer);
-    let ticker;
     try {
         // Never submit a plan rendered for settings that are no longer on screen:
         // the template, Destination or action may have changed since the paths
@@ -4093,7 +4306,7 @@ async function doRename() {
                 heldForReview.push(scannedFiles[i].filename);
                 continue;
             }
-            if (m.stale || m.plan_error) {
+            if (m.stale || m.plan_error || !m.new_path) {
                 unplanned.push(scannedFiles[i].filename);
                 continue;
             }
@@ -4118,7 +4331,7 @@ async function doRename() {
                 confidence: m.score, datasource: m.metadata && m.metadata.datasource,
                 // The template that produced THESE paths, not whatever is in the
                 // box now — History has to explain the name the file got.
-                template: plan.template,
+                template: m.naming?.template || plan.template,
                 // What the name was rendered FROM. History rebuilt a re-apply
                 // from the match metadata, which never held the file's quality
                 // tags, its release group, an episode range or the album
@@ -4126,7 +4339,7 @@ async function doRename() {
                 naming: m.naming,
                 // Set by the conflicts dialog: rename over the existing file,
                 // parking it rather than deleting it.
-                replace_existing: !!m.replace_existing,
+                ...replacementFields(m),
             });
         }
         const notes = [];
@@ -4156,10 +4369,10 @@ async function doRename() {
         const submitted = captureRows(scannedFiles.filter(f => submittedPaths.has(f.path)));
         job.polling = true;
         status(`Renaming ${ops.length} file(s) (${action})…`, undefined, "rename");
-        ticker = startRenameProgressTicker(job);
+        clearReplacementReviews();
 
         try {
-            const data = await api("/api/rename", {
+            const data = await jobRequest(job, "/api/rename", {
                 method: "POST",
                 body: JSON.stringify({
                     operations: ops, action,
@@ -4181,17 +4394,19 @@ async function doRename() {
                     const result = submitted.get(f.path)?.file === f ? results.get(f.path) : null;
                     // Partial successes already moved their source too: retrying the
                     // old path is unsafe. Their recovery detail stays in Results/History.
-                    if (result?.success) continue;
+                    // A complete staged file requires inspection, not an automatic retry.
+                    if (result?.success || result?.retained_path) continue;
                     if (result && m) m.execution_error = result.error || "Not completed — review and retry.";
                     if (selectedSet.has(i)) keptSelected.add(keptFiles.length);
                     keptFiles.push(f); keptMatches.push(m);
                 }
+                resetRemap();
                 scannedFiles = keptFiles;
                 matchResults = keptMatches;
                 selectedSet = keptSelected;
                 const focus = scannedFiles.indexOf(focusedFile);
                 focusedIdx = focus < 0 ? null : focus;
-                renderLeft(); renderRight(); renderGutter();
+                renderLeft(); renderRight();
                 updateTemplatePreview();
             }
         } catch (err) {
@@ -4199,7 +4414,6 @@ async function doRename() {
         }
     } finally {
         job.polling = false;
-        clearInterval(ticker);
         finishJob(job);
     }
 }
@@ -4246,7 +4460,7 @@ function showRenameResults(data) {
                 <span class="res-icon fail">✗</span>
                 <span class="res-text">${esc(r.original)}</span>
                 <button class="glass-btn res-act" data-i="${i}"
-                        style="margin-left:auto;flex-shrink:0;padding:3px 10px;font-size:10px">Copy error</button>
+                        style="margin-left:auto;flex-shrink:0;padding:3px 10px;font-size:10px">${r.retained_path ? "Copy recovery path" : "Copy error"}</button>
             </div>
             <div class="res-err">${esc(r.error)}</div>`;
         }
@@ -4269,7 +4483,7 @@ function showRenameResults(data) {
             const r = data.results[Number(btn.dataset.i)];
             if (!r) return;
             if (!r.success) {
-                R.copyPath(r.error || "unknown error", e);
+                R.copyPath(r.retained_path || r.error || "unknown error", e);
             } else if (canShowInFolder) {
                 R.showInFolderPath(r.destination);
             } else {
@@ -4290,12 +4504,45 @@ function showRenameResults(data) {
    The underlying trust model is untouched: the renderer passes no arguments
    to download/install/restart — the main process owns what happens. */
 let updInfo = null;       // last /api/version payload
-let updPhase = "idle";    // idle | downloading | ready | manual | installing | done | error
+let updPhase = "idle";    // idle | downloading | ready | manual | installing | error
 let updResult = null;     // downloadUpdate() result ({name, pkgType, …})
 let updError = "";
 let updNote = "";         // transient note (e.g. cancelled authorization)
-let updCheckMsg = "";     // manual check outcome (up-to-date / failed / disabled)
-let updCheckWarn = false; // amber styling for failure/disabled outcomes
+let updCheck = "unknown", updRequest = 0;
+let restartPending = null;
+let updateUnavailable = "";
+
+async function readVersion(force = false) {
+    const request = ++updRequest;
+    updCheck = "checking";
+    renderUpdateCard();
+    try {
+        const v = await api(force ? "/api/version?force=1" : "/api/version");
+        let unavailable = "";
+        if (updCanAutoDl() && v.update?.latest) {
+            const assets = v.update.assets || [];
+            if (!assets.length) {
+                unavailable = v.update.unverified_assets
+                    ? "No verifiable package was published with a size and checksum."
+                    : "No packages were published for this release.";
+            } else if (window.electronAPI.supportsUpdate &&
+                       !await window.electronAPI.supportsUpdate(assets.map(asset => asset.name))) {
+                unavailable = "No verifiable package fits this platform.";
+            }
+        }
+        if (request !== updRequest) return;
+        updateUnavailable = unavailable;
+        updInfo = v;
+        updCheck = v.check_disabled || v.check_state === "disabled" ? "disabled"
+            : v.check_failed || v.check_state === "failed" ? "failed"
+            : v.update?.latest ? "newer" : v.version && v.check_state === "current" ? "current" : "unknown";
+        return v;
+    } catch {
+        if (request === updRequest) updCheck = "failed";
+    } finally {
+        if (request === updRequest) renderUpdateCard();
+    }
+}
 
 function updCanAutoDl() {
     return isElectron && window.electronAPI && typeof window.electronAPI.downloadUpdate === "function";
@@ -4307,32 +4554,42 @@ function updCanInstall() {
 function renderUpdateCard() {
     const slot = $id("update-card-slot");
     if (!slot) return;                    // Settings not open — state persists for next open
+    if (restartPending) {
+        slot.innerHTML = `<div class="update-card highlight">
+            <h4>Update v${esc(restartPending.latest)} installed</h4>
+            <button class="glass-btn btn-scan" id="btn-upd-restart">Restart CineSort</button></div>`;
+        $id("btn-upd-restart").onclick = e => attemptRestart(e.target);
+        return;
+    }
     const v = updInfo;
-    if (!v || !v.version) { slot.innerHTML = ""; return; }
-    const upd = v.update;
+    const upd = v?.update;
     const relUrl = safeUrl(upd && upd.url) || RELEASES_URL;
-
-    // Up to date — the quiet default. "Check for updates" bypasses the
-    // daily window (the backend keeps a 30 s floor and the deployment
-    // kill-switch always wins); the outcome is reported honestly below.
-    if (!upd || !upd.latest) {
-        slot.innerHTML = `
-            <div class="update-card">
-                <div class="update-row">
-                    <span class="update-chip ok">✓ Up to date</span>
-                    <span style="font-weight:650">CineSort v${esc(v.version)}</span>
-                    <span class="up-tiny" style="flex:1">automatic check once per day</span>
-                    <button class="glass-btn" id="btn-upd-check" style="flex-shrink:0">Check for updates</button>
-                    <a class="up-tiny" href="${esc(relUrl)}" target="_blank" rel="noopener noreferrer">Releases on GitHub</a>
-                </div>
-                ${updCheckMsg ? `<div class="up-tiny" style="margin-top:6px${updCheckWarn ? ";color:var(--amber)" : ""}">${esc(updCheckMsg)}</div>` : ""}
-            </div>`;
+    if (updCheck !== "newer" || !upd?.latest) {
+        const labels = { unknown: "Update status unknown", checking: "Checking…",
+            disabled: "Update checks disabled (CINESORT_UPDATE_CHECK=0)",
+            failed: "Update check failed. Check your connection and try again.",
+            current: "✓ Up to date" };
+        slot.innerHTML = `<div class="update-card"><div class="update-row">
+            <span class="update-chip ${updCheck === "current" ? "ok" : ""}">${labels[updCheck]}</span>
+            ${v?.version ? `<span>CineSort v${esc(v.version)}</span>` : ""}
+            ${updCheck === "current" ? '<span class="up-tiny">automatic check once per day</span>' : ""}
+            <button class="glass-btn" id="btn-upd-check" ${["checking", "disabled"].includes(updCheck) ? "disabled" : ""}>Check for updates</button>
+            <a class="up-tiny" data-on-click="openHelp event releases" href="${esc(relUrl)}" target="_blank" rel="noopener noreferrer">Releases on GitHub</a>
+            </div></div>`;
         $id("btn-upd-check")?.addEventListener("click", updCheckNow);
         return;
     }
 
     const latest = esc(upd.latest);
-    const whatsNew = `<a href="${esc(relUrl)}" target="_blank" rel="noopener noreferrer">What's new</a>`;
+    const whatsNew = `<a data-on-click="openHelp event releases" href="${esc(relUrl)}" target="_blank" rel="noopener noreferrer">What's new</a>`;
+
+    if (updateUnavailable) {
+        slot.innerHTML = `<div class="update-card highlight">
+            <h4>CineSort v${latest} is available</h4>
+            <p>${esc(updateUnavailable)}</p>
+            <a data-on-click="openHelp event releases" href="${esc(relUrl)}" target="_blank" rel="noopener noreferrer">Open release page for manual installation</a></div>`;
+        return;
+    }
 
     // Docker / plain browser: same card, pull command instead of buttons.
     if (!updCanAutoDl()) {
@@ -4379,17 +4636,6 @@ function renderUpdateCard() {
                 <div class="update-bar indet"><i></i></div>
                 <div class="up-muted">Waiting for your authorization, then the package manager installs the update. Nothing runs as root inside CineSort.</div>
             </div>`;
-    } else if (updPhase === "done") {
-        html = `
-            <div class="update-card highlight">
-                <div class="update-row">
-                    <div style="flex:1">
-                        <h4><span style="color:var(--green)">✓</span> Update v${latest} installed</h4>
-                        <div class="up-muted">Restart CineSort to start using it. Your files, history and settings are untouched.</div>
-                    </div>
-                    <button class="glass-btn btn-scan" id="btn-upd-restart" style="flex-shrink:0">Restart CineSort</button>
-                </div>
-            </div>`;
     } else if (updPhase === "manual") {
         const r = updResult || {};
         const staged = r.file || r.name || "";
@@ -4431,7 +4677,6 @@ function renderUpdateCard() {
     $id("btn-upd-download")?.addEventListener("click", updDownload);
     $id("btn-upd-retry")?.addEventListener("click", updDownload);
     $id("btn-upd-install")?.addEventListener("click", updInstall);
-    $id("btn-upd-restart")?.addEventListener("click", (e) => attemptRestart(e.target));
 }
 
 /* The restart can fail — a replaced AppImage that will not launch. The main
@@ -4440,40 +4685,25 @@ function renderUpdateCard() {
 async function attemptRestart(button) {
     if (!window.electronAPI || !window.electronAPI.restartApp) return;
     if (button) { button.disabled = true; button.textContent = "Starting…"; }
-    const result = await window.electronAPI.restartApp();
+    let result;
+    try { result = await window.electronAPI.restartApp(); }
+    catch (err) { result = { ok: false, error: err.message }; }
     // ok means the app is quitting; anything else means it is not.
     if (result && result.ok === false) {
         if (button) { button.disabled = false; button.textContent = "Try again"; }
+        if (result.state === "restart-failed" || result.state === "none") {
+            restartPending = null;
+            $id("restart-overlay")?.classList.add("hidden");
+            updPhase = "error";
+            updError = result.error;
+            renderUpdateCard();
+        }
         statusDone(result.error || "The restart did not happen.");
     }
 }
 
-/* Manual update check (Settings card). force=1 bypasses the 24 h cache;
-   the three outcomes get honest copy — a person who clicked deserves the
-   truth, not a silent "no update" that might be a network failure. */
 async function updCheckNow() {
-    const btn = $id("btn-upd-check");
-    if (btn) { btn.disabled = true; btn.textContent = "Checking…"; }
-    updCheckMsg = ""; updCheckWarn = false;
-    try {
-        const v = await api("/api/version?force=1");
-        updInfo = v;
-        if (v.check_disabled) {
-            updCheckMsg = "Update checks are disabled on this deployment (CINESORT_UPDATE_CHECK=0).";
-            updCheckWarn = true;
-        } else if (v.check_failed) {
-            updCheckMsg = "Couldn't reach GitHub — check your connection and try again.";
-            updCheckWarn = true;
-        } else if (!(v.update && v.update.latest)) {
-            updCheckMsg = "Checked just now — you're on the latest version.";
-        }
-        // An update found needs no note: the card re-renders into the
-        // "new version available" state right below this line.
-    } catch (err) {
-        updCheckMsg = "Check failed: " + err.message;
-        updCheckWarn = true;
-    }
-    renderUpdateCard();
+    await readVersion(true);
 }
 
 async function updDownload() {
@@ -4495,6 +4725,10 @@ async function updDownload() {
     updResult = r;
     if (r && r.ok && r.canInstall && updCanInstall()) updPhase = "ready";
     else if (r && r.ok) updPhase = "manual";       // no pkexec / older main
+    else if (r?.state === "unavailable") {
+        updPhase = "idle";
+        updateUnavailable = r.error || "No package fits this platform.";
+    }
     else { updPhase = "error"; updError = "Download failed: " + ((r && r.error) || "unknown error"); }
     renderUpdateCard();
 }
@@ -4504,7 +4738,7 @@ async function updInstall() {
     renderUpdateCard();
     const r = await window.electronAPI.installUpdate();
     if (r && r.ok) {
-        updPhase = "done";      // main also fires the restart prompt
+        rememberRestart({ latest: r.latest || updInfo?.update?.latest });
     } else if (r && r.cancelled) {
         updPhase = "ready";
         updNote = "Authorization was cancelled — nothing was changed.";
@@ -4520,14 +4754,13 @@ async function updInstall() {
    the NEXT release. */
 (async function checkUpdateOnStartup() {
     try {
-        const v = await api("/api/version");
-        if (!v || !v.version) return;
-        updInfo = v;
+        const v = await readVersion();
+        if (restartPending || updCheck !== "newer" || !v?.version) return;
         const latest = v.update && v.update.latest;
         if (!latest) return;
         if (localStorage.getItem("cinesort.dismissedUpdate") === latest) return;
         $id("update-banner-title").textContent = `CineSort v${latest} is available`;
-        $id("update-banner-sub").textContent = updCanAutoDl()
+        $id("update-banner-sub").textContent = updCanAutoDl() && !updateUnavailable
             ? "verified download · installs without a terminal"
             : (isElectron ? "download from GitHub releases" : "one docker pull away");
         $id("update-banner").classList.remove("hidden");
@@ -4568,7 +4801,7 @@ function showRestartModal(info) {
                 </div>
             </div>
             <div class="restart-body">${spawnMode
-                ? `The new version starts instantly — this window closes and v${latest} opens in its place.`
+                ? `CineSort will check that v${latest} opens before closing this window.`
                 : `v${latest} is ready to go — this window is still running v${running}.`}</div>
             <div class="restart-fine">Restarting only reopens CineSort. Your files, history and settings are untouched.</div>
             <div class="restart-actions">
@@ -4583,8 +4816,21 @@ function showRestartModal(info) {
     });
     overlay.addEventListener("click", e => { if (e.target === overlay) overlay.classList.add("hidden"); });
 }
-if (isElectron && window.electronAPI && typeof window.electronAPI.onUpdateRestartPending === "function") {
-    window.electronAPI.onUpdateRestartPending(showRestartModal);
+function rememberRestart(info) {
+    if (!info?.latest) return;
+    restartPending = info;
+    $id("update-banner").classList.add("hidden");
+    renderUpdateCard();
+}
+
+if (isElectron) {
+    window.electronAPI.onUpdateRestartPending?.(info => {
+        rememberRestart(info);
+        showRestartModal(info);
+    });
+    window.electronAPI.pendingRestart?.().then(info => {
+        if (!restartPending) rememberRestart(info);
+    }).catch(() => {});
 }
 
 /* ─── Settings ────────────────────────────────────────────── */
@@ -4642,7 +4888,7 @@ function envManagedTuningNote(current) {
     if (!names.length) return "";
     return `<p class="settings-hint" style="color:var(--amber,#d98e00)">
         Set in this deployment's environment: ${esc(names.join(", "))}.
-        Changes here are saved but the environment value wins on restart.</p>`;
+        Changes here are saved but the environment value wins now and on restart.</p>`;
 }
 
 /* Token palette, grouped by where each token has a value. Descriptions come
@@ -4651,7 +4897,7 @@ async function renderTokensGrid() {
     const grid = $id("tokens-grid");
     if (!grid) return;
     const tokens = await loadTokenReference();
-    if (!$id("tokens-grid")) return;   // modal changed meanwhile
+    if ($id("tokens-grid") !== grid) return;   // modal changed meanwhile
 
     grid.textContent = "";
     TOKEN_GROUPS.forEach(([kind, label]) => {
@@ -4685,7 +4931,7 @@ async function renderAliasesCard() {
     let data;
     try { data = await api("/api/aliases"); }
     catch { return; }   // backend unreachable — card simply absent
-    if (!$id("aliases-card-slot")) return;   // modal changed meanwhile
+    if ($id("aliases-card-slot") !== slot) return;   // modal changed meanwhile
 
     const mk = (tag, props = {}, style = "") => {
         const el = document.createElement(tag);
@@ -4740,7 +4986,7 @@ async function renderWatchesCard() {
     try {
         [data, logData] = await Promise.all([api("/api/watches"), api("/api/watch-log")]);
     } catch { return; }   // backend unreachable — card simply absent
-    if (!$id("watches-card-slot")) return;   // modal changed meanwhile
+    if ($id("watches-card-slot") !== slot) return;   // modal changed meanwhile
 
     const watches = data.watches || [];
     const mk = (tag, props = {}, style = "") => {
@@ -4755,7 +5001,7 @@ async function renderWatchesCard() {
     const card = mk("div", { className: "settings-row" });
     card.appendChild(mk("div", { className: "settings-label", textContent: "Watch folders" }));
     const settlePolls = appSettings?.watch_settle_polls || 2;
-    const interval = Math.round(data.interval || 60);
+    const interval = data.interval || 60;
     card.appendChild(mk("p", { className: "settings-hint", textContent:
         `Auto-organize: each enabled folder is checked every ${interval} s; ` +
         `new files that match confidently are renamed automatically — every run is undoable from History. ` +
@@ -4764,9 +5010,9 @@ async function renderWatchesCard() {
     // floor cannot be lowered per rule, and settling is observation, not proof.
     card.appendChild(mk("p", { className: "settings-hint", textContent:
         `A file is organized once its size, timestamp and identity have been unchanged for ` +
-        `${settlePolls} checks in a row (about ${Math.round(settlePolls * interval / 60) || 1} min) — ` +
+        `${settlePolls} checks in a row (about ${settlePolls * interval} s) — ` +
         `that is observation, not proof that a download finished. ` +
-        `Nothing renames below the app-wide floor of ${Math.round(REVIEW_CONFIDENCE * 100)}%; ` +
+        `Nothing renames below the app-wide floor of ${Math.round(instanceReview * 100)}%; ` +
         `a rule's Min confidence can only ask for more.` }));
 
     const rows = mk("div", {}, "display:flex;flex-direction:column;gap:8px");
@@ -4830,7 +5076,7 @@ async function renderWatchesCard() {
             value: w.min_confidence != null ? String(w.min_confidence) : "",
             placeholder: "default",
             title: `Minimum match confidence before this rule renames anything. Blank follows the `
-                + `app-wide floor of ${Math.round(REVIEW_CONFIDENCE * 100)}%; a lower number is raised to it.`,
+                + `app-wide floor of ${Math.round(instanceReview * 100)}%; a lower number is raised to it.`,
         }, "width:82px;font-size:11px");
         const minConfLabel = mk("label", {}, "display:flex;align-items:center;gap:4px;font-size:10px;color:var(--txt2)");
         minConfLabel.append(mk("span", { textContent: "Min confidence" }), minConf);
@@ -4877,6 +5123,11 @@ async function renderWatchesCard() {
     const msg = mk("span", {}, "font-size:11px;min-height:14px");
     saveBtn.addEventListener("click", async () => {
         const list = [...rows.children].map(r => r._collect()).filter(w => w.folder);
+        if (list.some(w => w.media_types?.length === 0)) {
+            msg.style.color = "var(--red)";
+            msg.textContent = "Choose at least one media type for each watch.";
+            return;
+        }
         saveBtn.disabled = true;
         try {
             await api("/api/watches", { method: "POST", body: JSON.stringify({ watches: list }) });
@@ -4898,7 +5149,9 @@ async function renderWatchesCard() {
         const logBox = mk("div", {}, "margin-top:8px;font-size:10px;color:var(--txt3);line-height:1.6");
         logBox.appendChild(mk("div", { textContent: "Recent activity:" }, "font-weight:600"));
         for (const l of log) {
-            logBox.appendChild(mk("div", { textContent: `${l.ts}  ${Path.basename(l.folder)} — ${l.message}` }));
+            const index = watches.findIndex(w => w.rule_id && w.rule_id === l.rule_id);
+            const rule = index < 0 ? "" : `Watch #${index + 1} · `;
+            logBox.appendChild(mk("div", { textContent: `${l.ts}  ${rule}${Path.basename(l.folder)} — ${l.message}` }));
         }
         card.appendChild(logBox);
     }
@@ -4943,15 +5196,19 @@ async function showSettings(scrollTo) {
     modalTitle.textContent = "Settings";
     modalBody.innerHTML = `<div style="text-align:center;padding:20px;color:var(--txt3)">Loading…</div>`;
     openModal();
+    const dialog = modalGen;
 
     let current;
     try {
         current = await api("/api/settings");
     } catch {
+        if (dialog !== modalGen) return;
         modalBody.innerHTML = `<p style="color:var(--red);font-size:12px">Failed to load settings.</p>`;
         return;
     }
 
+    if (dialog !== modalGen) return;
+    adoptEffectiveSettings(current);
     const tmdbSet  = current.tmdb_key_set;
     const omdbSet  = current.omdb_key_set;
     const acoustidSet = current.acoustid_key_set;
@@ -5003,9 +5260,9 @@ async function showSettings(scrollTo) {
                 <span>TMDb API key</span>${badge(tmdbSet)}${keyAction("tmdb", tmdbSet, current.tmdb_key_removable)}
             </div>
             <p class="settings-hint">
-                Required for TV + movie metadata.
+                Enables TMDb films and TV. TVmaze and MusicBrainz work without keys.
                 Get a free key at
-                <a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer">themoviedb.org</a>.
+                <a data-on-click="openHelp event tmdb" href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener noreferrer">themoviedb.org</a>.
             </p>
             <div class="settings-input-row">
                 <input type="password" id="set-tmdb" class="glass-input mono"
@@ -5020,9 +5277,9 @@ async function showSettings(scrollTo) {
                 <span>OMDb API key</span>${badge(omdbSet)}${keyAction("omdb", omdbSet, current.omdb_key_removable)}
             </div>
             <p class="settings-hint">
-                Enables IMDb data + niche-title fallback search. Free: 1,000 req/day.
+                Enables IMDb records and movie search alongside TMDb.
                 Get a free key at
-                <a href="https://www.omdbapi.com/apikey.aspx" target="_blank" rel="noopener noreferrer">omdbapi.com</a>.
+                <a data-on-click="openHelp event omdb" href="https://www.omdbapi.com/apikey.aspx" target="_blank" rel="noopener noreferrer">omdbapi.com</a>.
             </p>
             <div class="settings-input-row">
                 <input type="password" id="set-omdb" class="glass-input mono"
@@ -5041,7 +5298,7 @@ async function showSettings(scrollTo) {
                 fingerprints a track on this machine and asks AcoustID what it is.
                 <strong>Without a key here, nothing is ever sent.</strong> Free, for
                 non-commercial use — register an application at
-                <a href="https://acoustid.org/new-application" target="_blank" rel="noopener noreferrer">acoustid.org</a>.
+                <a data-on-click="openHelp event acoustid" href="https://acoustid.org/new-application" target="_blank" rel="noopener noreferrer">acoustid.org</a>.
                 ${current.fpcalc_available
                     ? `<span style="color:var(--green)">fpcalc is installed.</span>`
                     : `<span style="color:var(--amber)">fpcalc is not installed — it ships with Chromaprint (<code>libchromaprint-tools</code>), and identification needs it as well as the key.</span>`}
@@ -5086,12 +5343,12 @@ async function showSettings(scrollTo) {
                 </label>
                 <label>Watch interval (s)
                     <input type="number" id="set-watch-interval" class="glass-input mono"
-                           min="10" step="10" value="${esc(String(Math.round(current.watch_interval ?? 60)))}"
+                           min="2" max="86400" step="any" value="${esc(String(current.watch_interval ?? 60))}"
                            title="Seconds between watch-folder checks">
                 </label>
                 <label>Metadata cache (s)
                     <input type="number" id="set-cache-ttl" class="glass-input mono"
-                           min="0" step="60" value="${esc(String(Math.round(current.cache_ttl ?? 900)))}"
+                           min="0" step="60" value="${esc(String(current.cache_ttl ?? 900))}"
                            title="How long provider responses are reused. 0 disables caching.">
                 </label>
             </div>
@@ -5171,14 +5428,12 @@ async function showSettings(scrollTo) {
     // without it). One shared endpoint on every build target; only the
     // affordance differs: desktop gets the download+install flow, Docker/
     // browser gets the pull command. States live in renderUpdateCard().
-    api("/api/version").then(v => {
-        if (!v || !v.version) return;
-        updInfo = v;
-        renderUpdateCard();
+    readVersion().then(v => {
+        if (dialog !== modalGen || !v?.version) return;
         const el = $id("settings-version");
         if (el) {
             const relUrl = safeUrl(v.update && v.update.url) || RELEASES_URL;
-            el.innerHTML = `CineSort v${esc(v.version)} · <a href="${esc(relUrl)}" target="_blank" rel="noopener noreferrer">Releases on GitHub</a>`;
+            el.innerHTML = `CineSort v${esc(v.version)} · <a data-on-click="openHelp event releases" href="${esc(relUrl)}" target="_blank" rel="noopener noreferrer">Releases on GitHub</a>`;
         }
         if (scrollTo === "update") {
             $id("update-card-slot")?.scrollIntoView({ block: "center" });
@@ -5197,24 +5452,23 @@ async function showSettings(scrollTo) {
         btn.addEventListener("click", async () => {
             const which = btn.dataset.removeKey;   // "tmdb" | "omdb"
             const name = { tmdb: "TMDb", omdb: "OMDb", acoustid: "AcoustID" }[which];
-            const consequence = {
-                tmdb: "TV + movie metadata lookup will be disabled until you add a new one.",
-                omdb: "IMDb fallback search will be disabled until you add a new one.",
-                acoustid: "Identify from audio will be turned off, and nothing will be sent to AcoustID.",
-            }[which];
-            if (!await confirmDialog(`Remove your ${name} key? ${consequence}`,
+            if (!await confirmDialog(`Remove the saved ${name} key? The provider will stay active if the deployment supplies a key.`,
                                      { okText: "Remove key", danger: true })) return;
             try {
+                if (dialog !== modalGen) return;
                 const body = { tmdb: { clear_tmdb: true }, omdb: { clear_omdb: true },
                                acoustid: { clear_acoustid: true } }[which];
                 const result = await api("/api/settings", { method: "POST", body: JSON.stringify(body) });
-                // The TMDb key gates the first-run banner — resurface it if the
-                // key that was just removed leaves no TMDb source.
-                if (which === "tmdb" && !result.tmdb_enabled) keyBanner.classList.remove("hidden");
-                status(`${name} key removed`);
-                hideStatusLater(1500);
-                showSettings();   // re-render: badge → Not set, Remove gone
+                adoptEffectiveSettings(result.effective);
+                if (dialog !== modalGen) return;
+                await showSettings();
+                if (modalGen !== dialog + 1) return;
+                const msg = $id("settings-msg");
+                if (msg) msg.textContent = result[which + "_enabled"]
+                    ? `Saved ${name} key removed. The environment still supplies an active key.`
+                    : `${name} key removed.`;
             } catch (err) {
+                if (dialog !== modalGen) return;
                 status(`Couldn't remove the ${name} key: ${err.message}`);
                 hideStatusLater(2500);
             }
@@ -5278,32 +5532,33 @@ async function showSettings(scrollTo) {
                 const el = $id(id);
                 return el && el.value !== "" ? Number(el.value) : null;
             };
-            const result = await api("/api/settings", {
-                method: "POST",
-                body: JSON.stringify({
-                    tmdb_key: tmdbVal, omdb_key: omdbVal, tmdb_language: langVal,
-                    acoustid_key: ($id("set-acoustid")?.value || "").trim(),
-                    low_confidence: num("set-low-conf"),
-                    review_confidence: num("set-review-conf"),
-                    watch_interval: num("set-watch-interval"),
-                    cache_ttl: num("set-cache-ttl"),
-                    // Desktop only — the control does not exist elsewhere, and
-                    // null means "leave it alone".
-                    keep_in_tray: $id("set-keep-tray") ? $id("set-keep-tray").checked : null,
-                    remember_matches: $id("set-remember-matches") ? $id("set-remember-matches").checked : null,
-                }),
-            });
-            // Apply to the running shell too, so the tray appears or goes away
-            // without a restart.
-            if (isElectron && typeof window.electronAPI.setTray === "function"
-                    && $id("set-keep-tray")) {
-                window.electronAPI.setTray($id("set-keep-tray").checked);
+            const tray = $id("set-keep-tray")?.checked ?? null;
+            const changes = {
+                tmdb_key: tmdbVal, omdb_key: omdbVal, tmdb_language: langVal,
+                acoustid_key: ($id("set-acoustid")?.value || "").trim(),
+                low_confidence: num("set-low-conf"),
+                review_confidence: num("set-review-conf"),
+                watch_interval: num("set-watch-interval"),
+                cache_ttl: num("set-cache-ttl"),
+                keep_in_tray: tray,
+                remember_matches: $id("set-remember-matches")?.checked,
+            };
+            for (const [field, value] of Object.entries(changes)) {
+                if (value == null || value === current[field] ||
+                    (value === "" && (field !== "tmdb_language" || !current.tmdb_language))) {
+                    delete changes[field];
+                }
             }
-            // The server answers with the EFFECTIVE settings, which are not
-            // always what was asked for: an environment-supplied value wins
-            // until that environment changes. Adopt them so the confidence
-            // gate this page applies is the one the backend is using.
+            const result = await api("/api/settings", {
+                method: "POST", body: JSON.stringify(changes),
+            });
             adoptEffectiveSettings(result.effective);
+            // A completed save also applies if the user closed Settings.
+            if (isElectron && typeof window.electronAPI.setTray === "function"
+                    && typeof result.effective?.keep_in_tray === "boolean") {
+                window.electronAPI.setTray(result.effective.keep_in_tray);
+            }
+            if (dialog !== modalGen) return;
             const deferred = Object.entries(result.not_applied || {});
             msg.style.color = deferred.length ? "var(--amber)" : "var(--green)";
             msg.textContent = deferred.length
@@ -5312,11 +5567,10 @@ async function showSettings(scrollTo) {
                   + `which wins — the saved value applies where that is not set.`
                 : "✓ Saved. Settings are active for this session.";
             saveBtn.textContent = "Saved!";
-            // Hide the first-run banner once keys are saved
-            if (result.tmdb_enabled) keyBanner.classList.add("hidden");
             // Refresh badge status
-            setTimeout(() => showSettings(), 1200);
+            setTimeout(() => { if (dialog === modalGen) showSettings(); }, 1200);
         } catch (err) {
+            if (dialog !== modalGen) return;
             // A validation refusal names the fields it refused; show the
             // reason against each, and re-show what is actually in force so
             // the card cannot sit there displaying a rejected number.
@@ -5329,6 +5583,7 @@ async function showSettings(scrollTo) {
             if (err.detail && err.detail.effective) {
                 adoptEffectiveSettings(err.detail.effective);
                 applyTuningInputs(err.detail.effective);
+                Object.assign(current, err.detail.effective);
             }
             saveBtn.disabled = false;
             saveBtn.textContent = "Save & Apply";
@@ -5343,6 +5598,10 @@ const TUNING_LABELS = {
     review_confidence: "Auto-rename threshold",
     watch_interval: "Watch interval",
     cache_ttl: "Metadata cache",
+    tray: "Keep running in the tray",
+    tmdb_api_key: "TMDb API key",
+    omdb_api_key: "OMDb API key",
+    acoustid_api_key: "AcoustID API key",
     tmdb_key: "TMDb API key",
     omdb_key: "OMDb API key",
     acoustid_key: "AcoustID API key",
@@ -5358,10 +5617,27 @@ function tuningLabel(field) {
 function adoptEffectiveSettings(effective) {
     if (!effective) return;
     if (typeof effective.low_confidence === "number") LOW_CONFIDENCE = effective.low_confidence;
-    if (typeof effective.review_confidence === "number") REVIEW_CONFIDENCE = effective.review_confidence;
-    if (appSettings) Object.assign(appSettings, effective);
-    renderRight();
-    updateFooter();
+    settingsRevision++;
+    const previous = reviewFloor();
+    if (typeof effective.review_confidence === "number") instanceReview = effective.review_confidence;
+    if (previous !== reviewFloor()) refreshReviewFloor();
+    const changed = ["tmdb_enabled", "omdb_enabled"].some(key =>
+        typeof effective[key] === "boolean" && appSettings?.[key] !== effective[key]);
+    appSettings = Object.assign(appSettings || {}, effective);
+    if (changed) {
+        const { tmdb_enabled: tmdb, omdb_enabled: omdb } = appSettings;
+        $id("key-message").textContent = "TMDb is not configured. TVmaze and MusicBrainz work without keys. "
+            + (omdb ? "OMDb is available for films." : "Add TMDb or OMDb for films.");
+        keyBanner.classList.toggle("hidden", !!tmdb);
+        for (const option of elSource.options) {
+            if (option.value === "tmdb") option.textContent = tmdb ? "TMDb" : "TMDb (needs key)";
+            if (option.value === "omdb") option.textContent = omdb ? "OMDb (IMDb)" : "OMDb (needs key)";
+        }
+    }
+    if (previous === reviewFloor()) {
+        renderRight();
+        updateFooter();
+    }
 }
 
 function applyTuningInputs(effective) {
@@ -5393,8 +5669,9 @@ function historySummary(entry) {
     } else if (meta.show_year || meta.year) {
         parts.push(String(meta.show_year || meta.year));
     }
-    const source = entry.datasource || meta.datasource;
-    const id = meta.tmdbid || meta.imdbid;
+    const source = meta.datasource || entry.datasource;
+    const id = source === "tvmaze" ? meta.show_id
+        : source === "omdb" ? meta.imdbid : meta.tmdbid || meta.show_id;
     if (source) parts.push(id ? `${source} ${id}` : source);
     if (entry.confidence != null) parts.push(Number(entry.confidence).toFixed(2));
     return parts.join(" · ");
@@ -5507,6 +5784,7 @@ async function exportPlan() {
 
 async function importPlan() {
     if (activeJob) return;
+    const current = reviewGuard();
     // In the document rather than detached: a detached input cannot be
     // cleaned up by anything but the garbage collector, and an element the
     // page can find is one a test can drive without an OS file dialog.
@@ -5519,21 +5797,22 @@ async function importPlan() {
     picker.addEventListener("change", async () => {
         const file = picker.files && picker.files[0];
         picker.remove();
-        if (!file) return;
+        if (!file || !current()) return;
         let text;
         try {
             text = await file.text();
         } catch (err) {
+            if (!current()) return;
             statusDone("Could not read that file: " + err.message);
             return;
         }
-        await applyImportedPlan(text);
+        if (current()) await applyImportedPlan(text, current);
     });
     document.body.appendChild(picker);
     picker.click();
 }
 
-async function applyImportedPlan(text) {
+async function applyImportedPlan(text, current = reviewGuard()) {
     // The roots the exporter used travel in the document as a HINT, never as
     // a path to use — the media is somewhere else by now, which is the point.
     let hint = {};
@@ -5547,7 +5826,7 @@ async function applyImportedPlan(text) {
           value: elDest?.value.trim() || hint.destination || "",
           hint: "Leave empty to keep the names beside their files." },
     ]);
-    if (!answer || !answer.source) return;
+    if (!current() || !answer || !answer.source) return;
 
     let data;
     try {
@@ -5557,11 +5836,15 @@ async function applyImportedPlan(text) {
                                    destination_root: answer.destination || null }),
         });
     } catch (err) {
+        if (!current()) return;
         statusDone("Could not import that plan: " + err.message);
         return;
     }
+    if (!current()) return;
     closeModal();
 
+    resetRemap();
+    clearCapacity();
     sessionGen++;
     scannedFiles = data.files || [];
     matchResults = data.matches || [];
@@ -5574,15 +5857,18 @@ async function applyImportedPlan(text) {
     if (settings.template) elTemplate.value = settings.template;
     if (settings.action && [...elAction.options].some(o => o.value === settings.action)) elAction.value = settings.action;
     if (settings.datasource && [...elSource.options].some(o => o.value === settings.datasource)) elSource.value = settings.datasource;
-    if (elDest && answer.destination) elDest.value = answer.destination;
+    clearReplacementReviews();
+    elScanPath.value = answer.source;
+    if (elDest) elDest.value = answer.destination || "";
     persistPrefs();
     updateActionUI();
     updateTemplatePreview();
 
     renderLeft();
     renderRight();
-    renderGutter();
     updateFooter();
+    planSucceeded();
+    captureForecastRows();
     const notes = [];
     if (data.held) notes.push(`${data.held} held`);
     if (data.refused) notes.push(`${data.refused} refused`);
@@ -5598,11 +5884,12 @@ function isUndoable(e) {
 }
 
 async function reapplyHistoryEntry(entry) {
+    const template = elTemplate.value;
     let plan;
     try {
         plan = await api("/api/history/reapply", {
             method: "POST",
-            body: JSON.stringify({ id: entry.id, template: elTemplate.value,
+            body: JSON.stringify({ id: entry.id, template,
                                    output_dir: elDest?.value.trim() || null }),
         });
     } catch (err) {
@@ -5620,29 +5907,41 @@ async function reapplyHistoryEntry(entry) {
     // file actually got. Say so in the dialog rather than after the rename.
     const caveats = (plan.warnings || []).join(" ");
     const ok = await confirmDialog(
-        `Rename to "${plan.new_name}"?`
+        `${plan.action} from "${plan.original}"\nto "${plan.new_path}"?`
         + (caveats ? `\n\n${caveats}` : ""),
-        { okText: "Rename" });
+        { okText: plan.action });
     if (!ok) return;
+    const job = beginJob("rename");
+    if (!job) return;
+    closeModal();
+    status("Re-applying name…", undefined, "rename");
     try {
-        await api("/api/rename", {
+        const batch = await jobRequest(job, "/api/rename", {
             method: "POST",
             body: JSON.stringify({
                 operations: [{ original: plan.original, new_path: plan.new_path,
-                               metadata: entry.metadata, template: elTemplate.value,
+                               metadata: entry.metadata, template,
                                confidence: entry.confidence, datasource: entry.datasource,
-                               // The re-applied row gets its own record, under
-                               // the template it was just rendered with.
-                               naming: entry.naming
-                                   ? { ...entry.naming, template: elTemplate.value }
-                                   : null }],
-                action: "move",
+                               is_subtitle: plan.is_subtitle, naming: plan.naming }],
+                action: plan.action,
             }),
         });
+        if (!ownsJob(job)) return;
+        statusHide();
+        const result = batch.results?.[0];
+        if (!result?.success || result.partial) {
+            const reason = result?.error || result?.partial || "No successful result";
+            const retained = result?.retained_path ? " Retained at " + result.retained_path : "";
+            status("Re-apply failed: " + reason + retained, 0);
+            return;
+        }
         showHistory();
     } catch (err) {
+        if (!ownsJob(job)) return;
         status("Rename failed: " + err.message);
         hideStatusLater(3000);
+    } finally {
+        finishJob(job);
     }
 }
 
@@ -5694,7 +5993,7 @@ async function showHistory(limit) {
             // or copy the error. Test rows changed nothing on disk — no button.
             const actLabel = e.success
                 ? (e.action === "test" ? "" : (canShowInFolder ? "Show in folder" : "Copy path"))
-                : "Copy error";
+                : (e.retained_path ? "Copy recovery path" : "Copy error");
             if (actLabel) {
                 h += `<button class="glass-btn hist-act" data-h="${hIdx}" style="padding:3px 10px;font-size:10px">${actLabel}</button>`;
             }
@@ -5772,11 +6071,11 @@ async function showHistory(limit) {
         if (entries.length === limit && limit < 1000) {
             html += `<button class="glass-btn" data-on-click="showAllHistory" style="flex:1;font-size:11px">Show all history</button>`;
         }
-        html += `<button class="glass-btn" data-on-click="exportHistoryCsv" style="flex:1;font-size:11px" title="Every field, including the match reasoning">Export CSV</button>`;
+        html += `<button class="glass-btn" data-on-click="exportHistoryCsv" style="flex:1;font-size:11px" title="Export retained outcomes and match summaries">Export CSV</button>`;
         html += `<button class="glass-btn" data-on-click="clearHistory" style="flex:1;font-size:11px">Clear History</button>`;
         html += `<button class="glass-btn" data-on-click="closeModal" style="flex:1;font-size:11px">Close</button>`;
         html += `</div>`;
-        html += `<p style="font-size:10px;color:var(--txt3);margin-top:8px">Keeps the last 1000 operations — export to keep a permanent record.</p>`;
+        html += `<p style="font-size:10px;color:var(--txt3);margin-top:8px">CSV summarizes the latest 1,000 entries. Back up history separately for Undo.</p>`;
 
         modalBody.innerHTML = html;
         // Same dispatch as the results modal's .res-act buttons.
@@ -5800,7 +6099,7 @@ async function showHistory(limit) {
                 const e = flat[Number(btn.dataset.h)];
                 if (!e) return;
                 if (!e.success) {
-                    R.copyPath(e.error || "unknown error", ev);
+                    R.copyPath(e.retained_path || e.error || "unknown error", ev);
                 } else if (canShowInFolder) {
                     R.showInFolderPath(e.destination);
                 } else {
@@ -5867,8 +6166,7 @@ function viewportHeight() {
    among the visible rows (what a screen reader is told). A small list mounts
    everything, filtered-out rows included, exactly as it always has. */
 function rowWindow() {
-    const visible = visibleRowIndexes();
-    const position = new Map(visible.map((index, at) => [index, at + 1]));
+    const { visible, position } = visibleRows();
     if (!isWindowed()) {
         return { key: `all:${scannedFiles.length}`, windowed: false, position, total: visible.length,
                  indexes: scannedFiles.map((_, index) => index), before: 0, after: 0 };
@@ -5878,7 +6176,7 @@ function rowWindow() {
     const top = Math.min(Math.floor((leftList.scrollTop || 0) / height), visible.length);
     const { first, last } = mountedRange(top, inView, visible.length, height);
     const indexes = visible.slice(first, last);
-    return { key: `window:${height}:${visible.length}:${indexes.join(",")}`, windowed: true,
+    return { key: `window:${height}:${first}:${visible.length}:${indexes.join(",")}`, windowed: true,
              position, total: visible.length, indexes,
              before: first * height, after: (visible.length - last) * height };
 }
@@ -6016,7 +6314,7 @@ function revealRow(idx, block = "nearest") {
         leftList.querySelector(`.row-item[data-idx="${idx}"]`)?.scrollIntoView({ block });
         return;
     }
-    const at = visibleRowIndexes().indexOf(idx);
+    const at = (visibleRows().position.get(idx) || 0) - 1;
     if (at < 0) return;
     const height = rowHeight(), view = viewportHeight(), current = leftList.scrollTop || 0;
     const top = at * height;
@@ -6040,6 +6338,7 @@ function onLeftTick(e) {
     if (e.target.checked) selectedSet.add(idx);
     else selectedSet.delete(idx);
     approveByTick(idx, e.target.checked);
+    schedulePlanRefresh();
     e.target.closest(".row-item")?.classList.toggle("row-dim", !e.target.checked);
     // The box and the dimming were changed in place: what is on screen is
     // no longer what was drawn, so the next render compares against nothing.
@@ -6109,6 +6408,7 @@ function leftRowHtml(i) {
 }
 
 function renderLeft() {
+    visibleCache = null;
     leftCount.textContent = scannedFiles.length;
 
     if (scannedFiles.length === 0) {
@@ -6232,6 +6532,14 @@ function rightRowHtml(i) {
 }
 
 function renderRight() {
+    // A plan can change a filtered name in place without a left-pane render.
+    if (paneFilterText || viewFilter !== "all") {
+        const previous = visibleCache?.visible;
+        visibleCache = null;
+        const { visible } = visibleRows();
+        if (drawn.left.rows && (!previous || previous.length !== visible.length ||
+                previous.some((index, at) => index !== visible[at]))) renderLeft();
+    }
     const matched = matchResults.filter(r => r && r.matched).length;
     rightCount.textContent = matched;
 
@@ -6248,30 +6556,6 @@ function renderRight() {
     updateFooter();
 }
 
-/* ─── Render Gutter Arrows ────────────────────────────────── */
-function renderGutter() {
-    // The arrow gutter was removed in the flat-UI redesign (match state is
-    // shown per-row in the right pane). Kept as a guarded no-op because it is
-    // called from every render path.
-    if (!gutter) return;
-    if (scannedFiles.length === 0) {
-        gutter.innerHTML = "";
-        return;
-    }
-
-    let html = "";
-    for (let i = 0; i < scannedFiles.length; i++) {
-        const m = matchResults[i];
-        const cls = m && m.matched ? "matched" : "unmatched";
-        html += `<div class="gutter-row ${cls}">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M5 12h14M12 5l7 7-7 7"/>
-            </svg>
-        </div>`;
-    }
-    gutter.innerHTML = html;
-}
-
 /* ─── Context menu ─────────────────────────────────────────── */
 let contextMenu = null;
 // Row the open menu refers to. Items carry only a data-act marker and the
@@ -6279,11 +6563,13 @@ let contextMenu = null;
 // HTML attribute (esc() doesn't escape quotes, so inline onclick with a
 // quoted path broke — and was attribute-injectable — for names like
 // "Ocean's Eleven"; same bug class the results modal fixed with listeners).
-let ctxIdx = null, ctxPane = null;
+let menuRow = null;
 
 function createContextMenu() {
     const menu = document.createElement("div");
     menu.className = "context-menu glass-panel";
+    menu.setAttribute("role", "group");
+    menu.setAttribute("aria-label", "File actions");
     menu.style.display = "none";
     // ONE delegated listener for every menu item, bound once at creation —
     // innerHTML rebuilds on each open can never detach it.
@@ -6291,7 +6577,8 @@ function createContextMenu() {
         const item = e.target.closest("[data-act]");
         if (!item || item.classList.contains("ctx-disabled")) return;
         const act = item.dataset.act;
-        hideContextMenu();
+        const ctxIdx = hideContextMenu(true);
+        if (ctxIdx < 0) return;
         const f = scannedFiles[ctxIdx];
         switch (act) {
             case "remove": R.removeFile(ctxIdx); break;
@@ -6324,12 +6611,15 @@ function createContextMenu() {
    no backend change at all. */
 async function shiftEpisodes(idx) {
     if (activeJob) return;
-    const gen = sessionGen;
     const anchor = scannedFiles[idx];
     if (!anchor) return;
     const groupKey = anchor.clean_name;
-    const group = scannedFiles.filter(f => f && f.clean_name === groupKey
-                                            && typeof f.episode === "number");
+    const meta = matchResults[idx]?.metadata;
+    if (!meta?.show_id || !meta.datasource) return R.searchMetadata(idx);
+    const context = { datasource: meta.datasource, show_id: String(meta.show_id) };
+    const group = orderRowIndexes(context).map(i => scannedFiles[i]).filter(f =>
+        sameMatchGroup(f, anchor) && typeof f.episode === "number");
+    const current = reviewGuard();
     if (!group.length) {
         status("No episode numbers to shift in this group");
         hideStatusLater(2500);
@@ -6337,13 +6627,13 @@ async function shiftEpisodes(idx) {
     }
 
     const lowest = Math.min(...group.map(f => f.episode));
-    const highest = Math.max(...group.map(f => f.episode));
+    const highest = Math.max(...group.map(f => f.episode_end ?? f.episode));
     const answer = await promptDialog(`Shift ${group.length} episode(s) of "${groupKey}"`, [
         { name: "offset", label: "Episode offset", placeholder: "-100",
           hint: `Currently E${lowest}–E${highest}. Use -${lowest - 1} to start at E1.` },
         { name: "season", label: "Season (leave empty to keep)", placeholder: "" },
     ], { okText: "Shift & re-match" });
-    if (!answer || gen !== sessionGen || activeJob || !group.every(f => scannedFiles.includes(f))) return;
+    if (!answer || !current()) return;
 
     const offset = parseInt(answer.offset, 10);
     if (!Number.isFinite(offset)) {
@@ -6368,7 +6658,10 @@ async function shiftEpisodes(idx) {
         return;
     }
 
-    group.forEach(f => {
+    const changes = new Map();
+    group.forEach(file => {
+        const f = { ...file };
+        changes.set(file, f);
         f.episode += offset;
         if (typeof f.episode_end === "number") f.episode_end += offset;
         if (season !== null) f.season = season;
@@ -6377,97 +6670,143 @@ async function shiftEpisodes(idx) {
         f.absolute = null;
         // The group is being re-evaluated from scratch — an earlier pinned
         // pick should not survive a renumbering.
-        delete f.pinned;
+        f.pinned = false;
     });
 
     status(`Shifted ${group.length} file(s) by ${offset >= 0 ? "+" : ""}${offset}` +
            (season !== null ? ` into season ${season}` : "") + " — re-matching…");
-    doMatch();
+    return rematchShow({ ...context, files: group }, changes);
 }
 
 function showContextMenu(e, idx, pane) {
     e.preventDefault();
     focusRow(idx); // focus the right-clicked row so DEL works for the next one
     if (!contextMenu) contextMenu = createContextMenu();
-    ctxIdx = idx;
-    ctxPane = pane;
+    menuRow = rowGuard(idx);
 
     const f = scannedFiles[idx];
     const m = matchResults[idx];
 
-    let html = `<div class="ctx-item ctx-delete" data-act="remove"><span>🗑 Remove from list</span><kbd>Del</kbd></div>`;
+    let html = `<button type="button" class="ctx-item ctx-delete" data-act="remove"><span>🗑 Remove from list</span><kbd>Del</kbd></button>`;
     html += `<div class="ctx-sep"></div>`;
-    if (pane === "left" && f) {
-        html += `<div class="ctx-item" data-act="copy">📋 Copy path</div>`;
+    if (pane !== "right" && f) {
+        html += `<button type="button" class="ctx-item" data-act="copy">📋 Copy path</button>`;
         // "Show in folder" works only on desktop (Electron exposes shell). In
         // Docker/browser there is no OS file manager to reveal into, so it stays
         // disabled rather than silently doing nothing.
         if (canShowInFolder) {
-            html += `<div class="ctx-item" data-act="reveal">📁 Show in folder</div>`;
+            html += `<button type="button" class="ctx-item" data-act="reveal">📁 Show in folder</button>`;
         } else {
-            html += `<div class="ctx-item ctx-disabled" title="Available in the desktop app">📁 Show in folder</div>`;
+            html += `<button type="button" class="ctx-item ctx-disabled" disabled title="Available in the desktop app">📁 Show in folder</button>`;
         }
     }
-    if (pane === "right") {
+    if (pane !== "left") {
         // Music does not use the TV/movie search — /api/search is tv|movie —
         // and what a music row actually needs is the EDITION, which decides
         // the album artist and the disc layout.
         if (f && f.media_type === "music") {
-            html += `<div class="ctx-item" data-act="release">💿 Choose release…</div>`;
-            html += `<div class="ctx-item" data-act="identify">🎧 Identify from audio…</div>`;
+            html += `<button type="button" class="ctx-item" data-act="release">💿 Choose release…</button>`;
+            html += `<button type="button" class="ctx-item" data-act="identify">🎧 Identify from audio…</button>`;
         } else {
-            html += `<div class="ctx-item" data-act="search">🔍 Search metadata…</div>`;
+            html += `<button type="button" class="ctx-item" data-act="search">🔍 Search metadata…</button>`;
         }
         // What the FILE says, as opposed to what its name says. Offered for
         // anything with media in it, which is every row in this pane.
-        html += `<div class="ctx-item" data-act="inspect">📊 Inspect media…</div>`;
-        html += `<div class="ctx-item" data-act="edit"><span>✏ Edit name manually</span><kbd>F2</kbd></div>`;
+        html += `<button type="button" class="ctx-item" data-act="inspect">📊 Inspect media…</button>`;
+        html += `<button type="button" class="ctx-item" data-act="edit"><span>✏ Edit name manually</span><kbd>F2</kbd></button>`;
         if (m && m.matched && !m.manual) {
-            html += `<div class="ctx-item" data-act="meta">ℹ️ View metadata</div>`;
+            html += `<button type="button" class="ctx-item" data-act="meta">ℹ️ View metadata</button>`;
         }
         if (m && m.matched && m.manual) {
-            html += `<div class="ctx-item" data-act="clear">↺ Clear manual name</div>`;
+            html += `<button type="button" class="ctx-item" data-act="clear">↺ Clear manual name</button>`;
         }
         // Only for series files that actually carry an episode number — the
         // whole group is renumbered, so it is a group action shown on a row.
         if (f && f.media_type === "series" && typeof f.episode === "number") {
             html += `<div class="ctx-sep"></div>`;
-            html += `<div class="ctx-item" data-act="shift">↔ Shift episode numbers…</div>`;
+            html += `<button type="button" class="ctx-item" data-act="shift">↔ Shift episode numbers…</button>`;
             if (m?.title_evidence?.points_to) {
-                html += `<div class="ctx-item" data-act="by-title">Use the episode its title names (${esc(m.title_evidence.points_to_title || "")})</div>`;
+                html += `<button type="button" class="ctx-item" data-act="by-title">Use the episode its title names (${esc(m.title_evidence.points_to_title || "")})</button>`;
             }
         }
         // Named from an earlier confirmed rename, without asking a
         // provider. This asks again.
         if (m?.reused) {
-            html += `<div class="ctx-item" data-act="relookup">↻ Look up again (remembered ${esc((m.reused.saved || "").slice(0, 10))})</div>`;
+            html += `<button type="button" class="ctx-item" data-act="relookup">↻ Look up again (remembered ${esc((m.reused.saved || "").slice(0, 10))})</button>`;
         }
         // One file, one episode: the fix for a single wrong number, where
         // Shift would move the whole group.
         if (f && f.media_type !== "music" && (f.media_type === "series" || f.correction
-                                               || m?.metadata?.show_id)) {
+                                               || m?.show_context?.show_id || m?.metadata?.show_id)) {
             const from = m?.corrected?.detected;
-            html += `<div class="ctx-item" data-act="episode">🎯 Choose episode…${from ? ` (now corrected from ${esc(from)})` : ""}</div>`;
+            html += `<button type="button" class="ctx-item" data-act="episode">🎯 Choose episode…${from ? ` (now corrected from ${esc(from)})` : ""}</button>`;
         }
         // An order belongs to a provider SHOW, so it can only be offered once
         // this row has been matched to one.
         if (m && m.matched && m.metadata && m.metadata.show_id) {
-            html += `<div class="ctx-item" data-act="order">🔢 Episode order…</div>`;
+            html += `<button type="button" class="ctx-item" data-act="order">🔢 Episode order…</button>`;
         }
     }
 
     contextMenu.innerHTML = html;
     contextMenu.style.display = "block";
-    contextMenu.style.left = e.pageX + "px";
-    contextMenu.style.top = e.pageY + "px";
-    
-    setTimeout(() => {
-        document.addEventListener("click", hideContextMenu, { once: true });
-    }, 10);
+    const anchor = leftList.querySelector(`.row-item[data-idx="${idx}"]`)?.getBoundingClientRect?.();
+    const x = e.clientX ?? anchor?.left ?? 0;
+    const y = e.clientY ?? anchor?.bottom ?? 0;
+    // Pointer and row coordinates are viewport pixels. CSS zoom scales
+    // both the fixed offsets and the scrollable menu's available space.
+    const scale = contextMenu.currentCSSZoom || 1;
+    const width = window.innerWidth / scale, height = window.innerHeight / scale;
+    contextMenu.style.maxHeight = height + "px";
+    contextMenu.style.maxWidth = width + "px";
+    contextMenu.style.minWidth = Math.min(190, width) + "px";
+    contextMenu.style.left = Math.max(0, Math.min(x / scale, width - contextMenu.offsetWidth)) + "px";
+    contextMenu.style.top = Math.max(0, Math.min(y / scale, height - contextMenu.offsetHeight)) + "px";
+    contextMenu.scrollTop = 0;
+    contextMenu.querySelectorAll("button[data-act]")[0].focus();
+    document.addEventListener("click", dismissRowMenu);
 }
 
-function hideContextMenu() {
-    if (contextMenu) contextMenu.style.display = "none";
+function dismissRowMenu(e) {
+    if (!contextMenu.contains(e.target)) hideContextMenu();
+}
+
+function hideContextMenu(restore = false) {
+    if (!menuRow) return -1;
+    const idx = menuRow();
+    menuRow = null;
+    document.removeEventListener("click", dismissRowMenu);
+    contextMenu.style.display = "none";
+    if (idx < 0 || rowHiddenCls(idx)) return -1;
+    if (restore) {
+        revealRow(idx);
+        focusRow(idx);
+        leftList.querySelector(`.row-item[data-idx="${idx}"]`)?.focus();
+    }
+    return idx;
+}
+
+function rowMenuKey(e) {
+    // Let the browser activate buttons once on Enter or Space.
+    if (e.key === "Enter" || e.key === " ") return;
+    if (e.key === "Escape") {
+        e.preventDefault();
+        hideContextMenu(true);
+        return;
+    }
+    const items = [...contextMenu.querySelectorAll("button[data-act]")];
+    const current = items.indexOf(document.activeElement);
+    let next;
+    switch (e.key) {
+        case "Home": next = 0; break;
+        case "End": next = items.length - 1; break;
+        case "ArrowUp": next = current - 1; break;
+        case "ArrowDown": next = current + 1; break;
+        case "Tab": next = current + (e.shiftKey ? -1 : 1); break;
+        default: return;
+    }
+    e.preventDefault();
+    items[(next + items.length) % items.length].focus();
 }
 
 /* ─── Saved review sessions — FEAT-001 ─────────────────────────────
@@ -6539,14 +6878,17 @@ async function showSavedReviews() {
     modalTitle.textContent = "Reviews";
     modalBody.innerHTML = `<div style="text-align:center;padding:14px;color:var(--txt3)"><span class="spinner"></span></div>`;
     openModal();
+    const dialog = modalGen;
 
     let data;
     try {
         data = await api("/api/sessions");
     } catch (err) {
+        if (dialog !== modalGen) return;
         modalBody.innerHTML = `<p class="browse-error">${esc(err.message)}</p>`;
         return;
     }
+    if (dialog !== modalGen) return;
     const saved = data.sessions || [];
     if (!saved.length) {
         modalBody.innerHTML = planActionsHtml() + `
@@ -6598,7 +6940,7 @@ async function showSavedReviews() {
    what is NOT sent. Declining is a real answer — nothing happens. */
 const AUDIO_LOOKUP_KEY = "cinesort.acoustidAccepted";
 
-async function acceptedAudioLookup(file) {
+async function acceptedAudioLookup(file, current) {
     try {
         if (localStorage.getItem(AUDIO_LOOKUP_KEY) === "1") return true;
     } catch { /* storage disabled — ask every time, which is the safe side */ }
@@ -6613,7 +6955,7 @@ async function acceptedAudioLookup(file) {
         "Nothing is renamed until you pick a result.",
         { okText: "Identify", cancelText: "Cancel" });
 
-    if (!accepted) return false;
+    if (!accepted || !current()) return false;
     try { localStorage.setItem(AUDIO_LOOKUP_KEY, "1"); } catch { /* ask again next time */ }
     return true;
 }
@@ -6693,10 +7035,9 @@ async function matchWithPick({ event, body, startingStatus, done }) {
     closeModal();
     status(startingStatus, undefined, "match");
 
-    const ticker = startMatchProgressTicker(job);
 
     try {
-        const data = await api("/api/match", {
+        const data = await jobRequest(job, "/api/match", {
             method: "POST",
             body: JSON.stringify({
                 files: filesToMatch,
@@ -6710,22 +7051,17 @@ async function matchWithPick({ event, body, startingStatus, done }) {
         if (!ownsJob(job)) return;
         job.polling = false;
 
-        // `true` = do NOT run the confidence gate over these rows: an
-        // explicit pick is consent. The score stays honest (name similarity
-        // against a deliberately-picked title can be low); the SELECTION
-        // reflects the user's decision.
+        // Select explicit picks, then apply any holds beyond name similarity.
         const applied = mergeMatches(data.results, snapshots, true, job.settings);
         const matched = data.results.filter(r => r.matched && applied.has(r.original)).length;
         renderLeft();   // reflect any rows the gate deselected
         renderRight();
-        renderGutter();
         updateFooter();
         statusDone(done(matched, filesToMatch.length, data.results, applied));
     } catch (err) {
         if (ownsJob(job)) statusDone("Match failed: " + err.message);
     } finally {
         job.polling = false;
-        clearInterval(ticker);
         finishJob(job);
     }
 
@@ -6775,6 +7111,7 @@ window.R = {
         if (!c) return;
         const orig = c._origs[j];
         const idx = _findIdxByOriginal(orig);
+        if (matchResults[idx]) delete matchResults[idx].replace_existing;
         if (idx >= 0) selectedSet.delete(idx);   // exclude from the rename batch
         renderLeft();
         await replanConflicts(`Skipped ${Path.basename(orig)}`);
@@ -6786,10 +7123,10 @@ window.R = {
     async conflictReplace(ci) {
         if (activeJob?.kind === "rename") return;
         const c = _activeConflicts[ci];
-        if (!c || c.type !== "file_exists") return;
+        if (!c || c.type !== "file_exists" || !c.replacement_review) return;
         const idx = _findIdxByOriginal(c.file);
         if (idx < 0) return;
-        matchResults[idx].replace_existing = true;
+        matchResults[idx].replace_existing = c.replacement_review;
         selectedSet.add(idx);            // Skip may have removed it earlier
         renderLeft();
         await replanConflicts(
@@ -6831,6 +7168,7 @@ window.R = {
         const idx = _findIdxByOriginal(c._origs[j]);
         const m = matchResults[idx];
         if (!m) return;
+        delete m.replace_existing;
         m.unique = true;
         await replanConflicts(null);
         if (m.new_name) status(`Renamed to ${m.new_name}`);
@@ -6847,7 +7185,6 @@ window.R = {
         if (!matchResults[idx]?.manual) return;
         matchResults[idx] = null;
         renderRight();
-        renderGutter();
         updateFooter();
     },
     showMetadata(idx) {
@@ -6950,29 +7287,36 @@ window.R = {
     async resumeReview(si) {
         const session = (window._savedReviews || [])[si];
         if (activeJob || !session) return;
-        delete window._savedReviews;
+        const current = reviewGuard();
 
         let data;
         try {
             data = await api(`/api/sessions/${encodeURIComponent(session.id)}`);
         } catch (err) {
+            if (!current()) return;
             statusDone("Could not resume that review: " + err.message);
             return;
         }
+        if (!current()) return;
+        delete window._savedReviews;
         closeModal();
 
         // A new session generation: anything still in flight from the review
         // being replaced cannot write into the one being restored.
+        resetRemap();
+        clearCapacity();
         sessionGen++;
         scannedFiles = data.files || [];
         matchResults = data.matches || [];
+        clearReplacementReviews();
         const wanted = new Set(data.selected || []);
         selectedSet = new Set();
         scannedFiles.forEach((file, i) => {
             // A held row is not re-selected: it cannot be executed anyway,
             // and a checked box that Rename silently skips is a lie.
-            if (wanted.has(file.path) && file.state === "ok") selectedSet.add(i);
+            if (wanted.has(file.path) && file.state === "ok" && !matchResults[i]?.stale) selectedSet.add(i);
         });
+        applyConfidenceGate();
         focusedIdx = null;
 
         const settings = data.settings || {};
@@ -6989,24 +7333,29 @@ window.R = {
 
         renderLeft();
         renderRight();
-        renderGutter();
         updateFooter();
+        planSucceeded();
+        schedulePlanRefresh();
         statusDone(data.held
-            ? `Resumed "${session.name}" — ${data.held} file(s) held: they moved or changed since you saved`
+            ? `Resumed "${session.name}" — ${data.held} file(s) held for a fresh match`
             : `Resumed "${session.name}"`);
     },
 
     async deleteReview(si) {
         const session = (window._savedReviews || [])[si];
         if (!session) return;
+        const current = reviewGuard();
         if (!await confirmDialog(`Delete the saved review "${session.name}"?`,
                                  { okText: "Delete", danger: true })) return;
+        if (!current()) return;
         try {
             await api(`/api/sessions/${encodeURIComponent(session.id)}`, { method: "DELETE" });
         } catch (err) {
+            if (!current()) return;
             statusDone("Could not delete that review: " + err.message);
             return;
         }
+        if (!current()) return;
         showSavedReviews();
     },
 
@@ -7043,13 +7392,18 @@ window.R = {
         const f = scannedFiles[idx];
         if (!f) return;
 
+        const dialog = modalGen, request = ++audioRequest, index = rowGuard(idx);
+        const current = () => !activeJob && dialog === modalGen
+            && request === audioRequest && index() >= 0;
         let capability;
         try {
             capability = await api("/api/music/identify");
         } catch (err) {
+            if (!current()) return;
             statusDone("Could not check acoustic identification: " + err.message);
             return;
         }
+        if (!current()) return;
         if (!capability.available) {
             modalTitle.textContent = "Identify From Audio";
             modalBody.innerHTML = `
@@ -7061,8 +7415,8 @@ window.R = {
             return;
         }
 
-        if (!await acceptedAudioLookup(f)) return;
-        await R.runIdentify(idx);
+        if (!await acceptedAudioLookup(f, current) || !current()) return;
+        await R.runIdentify(index());
     },
 
     async runIdentify(idx) {
@@ -7075,6 +7429,8 @@ window.R = {
             </p>
             <div style="text-align:center;padding:14px;color:var(--txt3)"><span class="spinner"></span></div>`;
         openModal();
+        const dialog = modalGen, index = rowGuard(idx), request = audioRequest;
+        const current = () => dialog === modalGen && request === audioRequest && index() >= 0;
 
         let data;
         try {
@@ -7083,13 +7439,15 @@ window.R = {
                 body: JSON.stringify({ files: [f] }),
             });
         } catch (err) {
+            if (!current()) return;
             modalBody.innerHTML = `<p class="browse-error">${esc(err.message)}</p>
                 <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
                     <button class="glass-btn btn-scan" data-on-click="closeModal">Close</button>
                 </div>`;
             return;
         }
-        if (modalOverlay.classList.contains("hidden") || !scannedFiles.includes(f)) return;
+        if (!current()) return;
+        window._identifyCurrent = current;
 
         const row = (data.results || [])[0] || {};
         const candidates = row.candidates || [];
@@ -7139,7 +7497,9 @@ window.R = {
     async pickIdentified(ci) {
         const candidate = (window._identifyCandidates || [])[ci];
         const f = window._identifyFile;
-        if (activeJob || !candidate || !f || !scannedFiles.includes(f)) return;
+        if (activeJob || !candidate || !f || !window._identifyCurrent?.()) return;
+        const requested = candidate.recording_id?.trim().toLowerCase();
+        if (!requested) return statusDone("No recording ID. Use Match to search by text.");
         delete window._identifyCandidates;
         delete window._identifyFile;
 
@@ -7151,7 +7511,7 @@ window.R = {
         status(`Matching ${candidate.artist} — ${candidate.title}…`, undefined, "match");
 
         try {
-            const data = await api("/api/match", {
+            const data = await jobRequest(job, "/api/match", {
                 method: "POST",
                 body: JSON.stringify({
                     files: [f],
@@ -7163,12 +7523,23 @@ window.R = {
             });
             if (!ownsJob(job)) return;
             job.polling = false;
-            const applied = mergeMatches(data.results, snapshots, true, job.settings);
+            const i = scannedFiles.indexOf(f);
+            if (i < 0 || selectedSet.has(i) !== snapshots.get(f.path).selected
+                    || !rowUnchanged(snapshots.get(f.path), i)
+                    || JSON.stringify(job.settings) !== JSON.stringify(planSettings())) {
+                return statusDone("The review changed. Nothing was applied.");
+            }
+            const row = data.results?.[0];
+            if (data.results?.length !== 1 || row.original !== f.path || !row.matched || !row.new_path
+                    || row.metadata?.recording_id?.toLowerCase() !== requested) {
+                const why = row?.reason || "MusicBrainz did not confirm the selected recording.";
+                return statusDone(`${why} Nothing changed. Use Match for a separate lookup.`);
+            }
+            const applied = mergeMatches([row], snapshots, true, job.settings);
             renderLeft();
             renderRight();
-            renderGutter();
             updateFooter();
-            statusDone(applied.size
+            statusDone(applied.has(f.path)
                 ? `Named from AcoustID: ${candidate.artist} — ${candidate.title}`
                 : "The row changed while identifying — nothing was applied");
         } catch (err) {
@@ -7186,19 +7557,48 @@ window.R = {
        artist, the track order and whether there is a disc 2 all come from
        the release, so this is where a collector decides. The whole album
        group moves together, and nothing outside it is touched. */
-    async chooseRelease(idx) {
+    async chooseRelease(idx, choice = null) {
         if (activeJob) return;
         hideContextMenu();
         const f = scannedFiles[idx];
         if (!f) return;
 
-        // Everything that looks like the same album. Falls back to this one
-        // file when the album is unknown, rather than sweeping the batch.
-        const group = f.album
-            ? scannedFiles.filter(x => x.media_type === "music" && x.album === f.album)
-            : [f];
-
         modalTitle.textContent = "Choose Release";
+        modalBody.textContent = "Finding album tracks…";
+        openModal();
+        const dialog = modalGen, gen = sessionGen;
+        if (!choice) {
+            const revision = reviewRevision();
+            try {
+                choice = await api("/api/music/release/members", {
+                    method: "POST", body: JSON.stringify({ path: f.path,
+                        files: scannedFiles.filter(file => file.media_type === "music") }),
+                });
+            } catch (err) {
+                if (dialog === modalGen) modalBody.textContent = err.message;
+                return;
+            }
+            if (dialog !== modalGen || revision !== reviewRevision()) return;
+        }
+        const paths = new Set(choice.files || []);
+        const group = scannedFiles.filter(file => paths.has(file.path) && file.media_type === "music");
+        if (paths.size !== choice.files?.length || !group.includes(f) || !sameReleasePaths(group.map(file => file.path), paths)) {
+            modalBody.textContent = "Album membership changed. Choose the release again.";
+            return;
+        }
+        const snapshots = captureRows(group), settings = planSettings();
+        const question = releaseQuestion = { group, snapshots, settings, paths, request: 0 };
+        question.current = mine => {
+            if (releaseQuestion !== question || dialog !== modalGen || gen !== sessionGen
+                    || mine !== question.request || activeJob
+                    || JSON.stringify(settings) !== JSON.stringify(planSettings())) return false;
+            const indices = new Map(scannedFiles.map((file, i) => [file, i]));
+            return group.every(file => {
+                const i = indices.get(file), before = snapshots.get(file.path);
+                return i !== undefined && rowUnchanged(before, i) && before.selected === selectedSet.has(i);
+            });
+        };
+
         modalBody.innerHTML = `
             <p style="color:var(--txt2);font-size:12px;margin-bottom:10px">
                 Pick the edition these ${group.length === 1 ? "file" : `${group.length} files`} belong to.
@@ -7206,25 +7606,20 @@ window.R = {
             </p>
             <div style="display:flex;gap:6px;align-items:center">
                 <input type="text" id="release-artist" class="glass-input" style="flex:1"
-                       value="${esc(f.artist || "")}" spellcheck="false" placeholder="Artist…">
+                       value="${esc(choice.artist || "")}" spellcheck="false" placeholder="Artist…">
                 <input type="text" id="release-album" class="glass-input" style="flex:1"
-                       value="${esc(f.album || "")}" spellcheck="false" placeholder="Album…">
+                       value="${esc(choice.album || "")}" spellcheck="false" placeholder="Album…">
                 <button class="glass-btn btn-primary" id="release-go">Search</button>
             </div>
             <div id="release-results" style="margin-top:12px"></div>`;
-        openModal();
-
         const artistEl = $id("release-artist"), albumEl = $id("release-album"),
               out = $id("release-results");
-        const gen = sessionGen;
-        let request = 0;
-
-        const current = (mine) => gen === sessionGen && mine === request
-            && scannedFiles.includes(f) && $id("release-results") === out
-            && !modalOverlay.classList.contains("hidden");
-
+        artistEl.value = choice.artist || "";
+        albumEl.value = choice.album || "";
         const run = async () => {
-            const mine = ++request;
+            if (!question.current(question.request)) return;
+            const mine = ++question.request;
+            question.plan = question.items = null;
             const album = albumEl.value.trim();
             if (!album) { albumEl.focus(); return; }
             out.innerHTML = `<div style="text-align:center;padding:14px;color:var(--txt3)"><span class="spinner"></span></div>`;
@@ -7235,17 +7630,18 @@ window.R = {
                     body: JSON.stringify({ artist: artistEl.value.trim() || null, album }),
                 });
             } catch (err) {
-                if (current(mine)) out.innerHTML = `<p class="browse-error">${esc(err.message)}</p>`;
+                if (question.current(mine)) out.innerHTML = `<p class="browse-error">${esc(err.message)}</p>`;
                 return;
             }
-            if (!current(mine)) return;
-            const items = res.results || [];
+            if (question.current(mine)) show(res.results || []);
+        };
+        const show = items => {
             if (!items.length) {
                 out.innerHTML = `<p style="text-align:center;padding:14px;color:var(--txt3);font-size:12px">No releases — adjust the artist or album and try again.</p>`;
                 return;
             }
-            window._releaseCandidates = items;
-            window._releaseFiles = group;
+            question.items = items;
+            const search = question.request;
             let html = `<div class="candidate-list">`;
             items.forEach((r, ri) => {
                 const facts = [r.year, r.country, r.formats,
@@ -7267,7 +7663,9 @@ window.R = {
             });
             out.innerHTML = html + `</div>`;
             out.querySelectorAll(".release-pick").forEach(button =>
-                button.addEventListener("click", () => R.previewRelease(Number(button.dataset.ri))));
+                button.addEventListener("click", () => {
+                    if (question.current(search)) R.previewRelease(Number(button.dataset.ri), question);
+                }));
         };
 
         $id("release-go").addEventListener("click", run);
@@ -7275,18 +7673,20 @@ window.R = {
             e.stopPropagation();
             if (e.key === "Enter") { e.preventDefault(); run(); }
         }));
-        if (f.album) run(); else albumEl.focus();
+        if (choice.editions?.length) show(choice.editions);
+        else if (choice.album) await run();
+        else albumEl.focus();
     },
 
     /* The disc/track table for a chosen edition, with each file placed on it.
        Shown BEFORE anything is applied: a mapping the app is unsure of is
        marked, because renaming the wrong track of a 27-track box set is not
        something you notice by looking at the result. */
-    async previewRelease(ri) {
-        const release = (window._releaseCandidates || [])[ri];
-        const files = (window._releaseFiles || []).filter(x => scannedFiles.includes(x));
-        if (activeJob || !release || !files.length) return;
-
+    async previewRelease(ri, question = releaseQuestion) {
+        const release = question?.items?.[ri];
+        if (!release || !question.current(question.request)) return;
+        const mine = ++question.request, files = question.group;
+        question.plan = null;
         const out = $id("release-results");
         if (out) out.innerHTML = `<div style="text-align:center;padding:14px;color:var(--txt3)"><span class="spinner"></span></div>`;
 
@@ -7302,11 +7702,17 @@ window.R = {
                 }),
             });
         } catch (err) {
-            if (out) out.innerHTML = `<p class="browse-error">${esc(err.message)}</p>`;
+            if (question.current(mine)) out.innerHTML = `<p class="browse-error">${esc(err.message)}</p>`;
             return;
         }
-        if (!out || modalOverlay.classList.contains("hidden")) return;
-        window._releasePlan = data;
+        if (!question.current(mine)) return;
+        if (data.release?.id !== release.id
+                || !sameReleasePaths((data.results || []).map(r => r.original), question.paths)
+                || !sameReleasePaths((data.mapping || []).map(r => r.path), question.paths)) {
+            out.textContent = "The preview does not cover this album. Choose the release again.";
+            return;
+        }
+        question.plan = data;
 
         let rows = "";
         for (const row of data.mapping) {
@@ -7339,25 +7745,17 @@ window.R = {
                 <button class="glass-btn" data-on-click="closeModal">Cancel</button>
                 <button class="glass-btn btn-scan" id="release-apply">Use this release</button>
             </div>`;
-        $id("release-apply").addEventListener("click", () => R.applyRelease());
+        $id("release-apply").addEventListener("click", () => R.applyRelease(question, mine));
     },
 
     /* Write the chosen edition's names into the rows it mapped — and only
        those rows. */
-    applyRelease() {
-        const data = window._releasePlan;
-        if (activeJob || !data) return;
-        delete window._releasePlan;
-        delete window._releaseCandidates;
-        delete window._releaseFiles;
-
-        const paths = new Set(data.results.map(r => r.original));
-        const files = scannedFiles.filter(x => paths.has(x.path));
-        if (!files.length) { closeModal(); return; }
-
-        const snapshots = captureRows(files);
+    applyRelease(question = releaseQuestion, mine = question?.request) {
+        const data = question?.plan;
+        if (!data || !question.current(mine)) return;
         closeModal();
-        const applied = mergeMatches(data.results, snapshots, true, planSettings());
+        const applied = mergeMatches(data.results, question.snapshots, true, question.settings);
+        const uncertain = new Set(data.mapping.filter(row => row.needs_review).map(row => row.path));
 
         // A mapping the backend was unsure of is applied but NOT selected:
         // the name is there to look at, and Rename leaves it alone until the
@@ -7365,14 +7763,13 @@ window.R = {
         // right for a pick the user made file by file, not for a guess.)
         let held = 0;
         scannedFiles.forEach((file, i) => {
-            if (!applied.has(file.path) || !matchResults[i]?.needs_review) return;
+            if (!applied.has(file.path) || !(uncertain.has(file.path) || matchResults[i]?.needs_review)) return;
             selectedSet.delete(i);
             held++;
         });
 
         renderLeft();
         renderRight();
-        renderGutter();
         updateFooter();
         const named = data.results.filter(r => r.matched && applied.has(r.original)).length;
         statusDone(held
@@ -7388,12 +7785,10 @@ window.R = {
 
         modalTitle.textContent = "Search Metadata";
         const isTv = f.media_type !== "movie";
-        const imdbRow = (appSettings && appSettings.omdb_enabled)
-            ? `<div style="display:flex;gap:6px;align-items:center;margin-top:8px">
+        const imdbRow = `<div style="display:flex;gap:6px;align-items:center;margin-top:8px">
                    <input type="text" id="search-imdb" class="glass-input mono" style="flex:1"
                           placeholder="…or exact IMDb ID (tt1234567)" spellcheck="false" maxlength="12">
-               </div>`
-            : "";
+               </div>`;
 
         modalBody.innerHTML = `
             <p style="color:var(--txt2);font-size:12px;margin-bottom:10px">
@@ -7427,16 +7822,26 @@ window.R = {
                 && scannedFiles.includes(f) && $id("search-results") === out
                 && !modalOverlay.classList.contains("hidden");
             const q = qEl.value.trim();
-            const imdb = imdbEl ? imdbEl.value.trim() : "";
+            const imdb = imdbEl.value.trim() || (/^tt[0-9]{7,8}$/i.test(q) ? q.toLowerCase() : "");
             if (!q && !imdb) { qEl.focus(); return; }
             out.innerHTML = `<div style="text-align:center;padding:14px;color:var(--txt3)"><span class="spinner"></span></div>`;
 
-            // The endpoint returns nothing for tvmaze+movie / omdb+tv — map
-            // those combos to TMDb so the toggle always does what it says.
             const t = tEl.value;
-            let ds = elSource.value;
-            if (t === "movie" && ds === "tvmaze") ds = "tmdb";
-            if (t === "tv" && ds === "omdb") ds = "tmdb";
+            const tmdb = appSettings?.tmdb_enabled !== false;
+            const omdb = appSettings?.omdb_enabled !== false;
+            let ds;
+            if (t === "tv") {
+                ds = elSource.value === "tvmaze" || !tmdb ? "tvmaze" : "tmdb";
+            } else if (omdb && (elSource.value === "omdb" || !tmdb)) {
+                ds = "omdb";
+            } else if (tmdb) {
+                ds = "tmdb";
+            } else if (imdb) {
+                ds = "tvmaze"; // An exact ID can identify a misclassified series.
+            } else {
+                out.textContent = "Add a TMDb or OMDb key in Settings to search films.";
+                return;
+            }
 
             let url = `/api/search?q=${encodeURIComponent(q || "x")}&type=${t}&datasource=${ds}`;
             const y = parseInt(yEl.value, 10);
@@ -7454,7 +7859,7 @@ window.R = {
             if (!current()) return;
             const items = res.results || [];
             if (items.length === 0) {
-                out.innerHTML = `<p style="text-align:center;padding:14px;color:var(--txt3);font-size:12px">No results — adjust the title or year and try again.</p>`;
+                out.innerHTML = `<p style="text-align:center;padding:14px;color:var(--txt3);font-size:12px">${imdb ? "No result for this IMDb ID. Check the ID or search by title." : "No results — adjust the title or year and try again."}</p>`;
                 return;
             }
             // Stash candidates so Select handlers don't re-serialize into HTML.
@@ -7492,10 +7897,7 @@ window.R = {
         qEl.select();
     },
 
-    /* Apply a picked search candidate. Series (tv): re-match the file's whole
-       clean_name group via the existing selected_show_id flow. Movie: build
-       the templated name client-side (no backend movie-id re-match exists)
-       and write it into matchResults like an auto-match. */
+    /* Re-match the detected series group or the selected film by provider ID. */
     async pickSearchResult(idx, ci) {
         const c = (window._searchCandidates || [])[ci];
         const f = window._searchFile;
@@ -7533,13 +7935,18 @@ window.R = {
             return;
         }
 
+        if (c.type === "episode") {
+            statusDone("Search for the series IMDb ID or title to match an episode.");
+            return;
+        }
+
         // Movie: re-match through the backend by exact id — the SAME
         // pipeline auto-matches use, so {tmdbid}/{imdbid}/{y}, score_detail,
         // poster and overview all come out real. (The old client-side
         // formatting forced score 1.0, emptied the id tokens, and duplicated
         // build_new_path's sanitize in JS.)
         window._pendingMatchFiles = [f];
-        await R.selectMovie(c.id, c.datasource);
+        await R.selectMovie(c.tmdb_id ?? c.id, c.datasource);
     },
 
     /* Re-match through the backend with an exact picked id — the movie and
@@ -7552,7 +7959,7 @@ window.R = {
         return matchWithPick({
             event: e,
             body: {
-                datasource: elSource.value,
+                datasource: movieSource || elSource.value,
                 selected_movie_id: String(movieId),
                 selected_movie_source: movieSource,
             },
@@ -7635,8 +8042,11 @@ window.R = {
         }
         // Case 2: Drag within left pane = reorder files
         else if (targetPane === "left" && draggedFrom === "left") {
+            remapSource = remapIndex = null;
+            const focusedFile = scannedFiles[focusedIdx];
             const [movedFile] = scannedFiles.splice(draggedIdx, 1);
             scannedFiles.splice(targetIdx, 0, movedFile);
+            if (focusedFile) focusedIdx = scannedFiles.indexOf(focusedFile);
             
             const [movedMatch] = matchResults.splice(draggedIdx, 1);
             matchResults.splice(targetIdx, 0, movedMatch);
@@ -7653,7 +8063,6 @@ window.R = {
 
             renderLeft();
             renderRight();
-            renderGutter();
             updateTemplatePreview();   // first row may have changed — re-sample it
         }
     },
@@ -7682,6 +8091,14 @@ window.R = {
         }
     },
     
+    async openHelp(event, key) {
+        if (!isElectron) return;
+        event.preventDefault();
+        try {
+            if (await window.electronAPI.openHelp(key, updInfo?.update?.latest)) return;
+        } catch { /* show the same message if the OS browser failed */ }
+        statusDone("Could not open the help page in your browser.");
+    },
     exportHistoryCsv() { exportHistoryCsv(); },
     shiftEpisodes(idx) { return shiftEpisodes(idx); },
     matchByEpisodeTitle(idx) { return matchByEpisodeTitle(idx); },
@@ -7749,10 +8166,11 @@ window.R = {
         rowEl.draggable = false;
         // This row now shows an editor, not what was drawn for it — and it
         // stays that way through any render until the edit ends.
+        pendingNames.delete(f);
         inlineEditing = f;
         forgetDrawnRow(drawn.right, idx);
         rowEl.innerHTML = `
-            <div class="row-icon">${fileIcon("edit")}</div>
+            <div class="row-icon">${editIcon()}</div>
             <div style="flex:1;min-width:0;display:flex;align-items:center;gap:4px;overflow:hidden">
                 <input class="row-edit-input" type="text" spellcheck="false"
                        value="${esc(prefill)}" title="Type a new filename stem — extension is kept automatically">
@@ -7770,7 +8188,7 @@ window.R = {
             const current = scannedFiles.indexOf(f);
             if (gen === sessionGen && current >= 0) R.commitInlineEdit(current, input.value);
         };
-        const cancel  = () => { inlineEditing = null; renderRight(); };
+        const cancel  = () => { pendingNames.delete(f); inlineEditing = null; renderRight(); };
 
         input.addEventListener("keydown", e => {
             // Prevent global shortcuts (Delete, Ctrl+A, Esc) from firing while typing
@@ -7788,6 +8206,11 @@ window.R = {
         if (activeJob?.kind === "rename") return;
         const f = scannedFiles[idx];
         if (!f) return;
+        const currentIndex = rowGuard(idx), settings = planSettings();
+        pendingNames.set(f, currentIndex);
+        const current = () => pendingNames.get(f) === currentIndex
+            && activeJob?.kind !== "rename" && settings.action === elAction.value
+            && settings.output_dir === (elDest?.value.trim() || null) && currentIndex() >= 0;
         inlineEditing = null;
         if (!rawStem.trim()) { renderRight(); return; }   // empty → cancel
 
@@ -7809,11 +8232,14 @@ window.R = {
                 }),
             });
         } catch (err) {
+            if (!current()) return;
             renderRight();
             statusDone(`Could not set that name: ${err.message}`);
             return;
         }
 
+        if (!current()) return;
+        idx = currentIndex();
         matchResults[idx] = {
             matched:  true,
             manual:   true,
@@ -7830,10 +8256,10 @@ window.R = {
         // deselection through the edit, and Rename silently skips the file
         // the user just named.
         selectedSet.add(idx);
+        schedulePlanRefresh();
 
         renderLeft();     // restore the checkbox + undim the left row
         renderRight();
-        renderGutter();
         updateFooter();
         focusRow(idx);
 
@@ -7933,9 +8359,12 @@ function runnerUpNote(other) {
 function episodeTitleNote(candidate) {
     const agree = candidate.title_agreements, differ = candidate.title_disagreements || 0;
     const plural = n => `${n} episode title${n === 1 ? "" : "s"}`;
-    if (!agree && !differ) return "no episode titles to compare";
-    if (!differ) return `${plural(agree)} agree${agree === 1 ? "s" : ""}`;
-    return `${plural(agree)} agree${agree === 1 ? "s" : ""}, ${differ} do${differ === 1 ? "es" : ""} not`;
+    const note = !agree && !differ ? "no episode titles to compare"
+        : `${plural(agree)} agree${agree === 1 ? "s" : ""}`
+            + (differ ? `, ${differ} do${differ === 1 ? "es" : ""} not` : "");
+    return candidate.incomplete_seasons?.length
+        ? `${note} · incomplete season data (${candidate.incomplete_seasons.join(", ")})`
+        : note;
 }
 
 function showEvidenceNote(evidence) {
@@ -7952,16 +8381,15 @@ function matchByEpisodeTitle(idx) {
     const file = scannedFiles[idx];
     const named = matchResults[idx]?.title_evidence?.points_to;
     if (!file || !Array.isArray(named)) return;
-    [file.season, file.episode] = named;
-    file.episode_end = null;
-    file.absolute = null;
-    window._pendingMatchFiles = [file];
-    status(`Trying S${String(named[0]).padStart(2, "0")}E${String(named[1]).padStart(2, "0")} for ${file.filename} — re-matching…`);
-    doMatch();
+    const meta = matchResults[idx]?.metadata;
+    if (!meta?.show_id || !meta.datasource) return R.searchMetadata(idx);
+    return correctEpisode(file, { datasource: meta.datasource, show_id: String(meta.show_id),
+        positions: [named], version: file.file_version, size: Number.isFinite(file.size) ? file.size : null });
 }
 
 function reviewNote(m) {
-    const reasons = reviewReasons(m).join("; ") || "confidence is below the review threshold";
+    const reasons = reviewReasons(m).join("; ") || (m.pinned
+        ? "the saved pick needs confirmation" : "confidence is below the review threshold");
     if (needsCorrection(m)) return `Needs a correction before it can be renamed: ${reasons}`;
     return m.approved ? `Approved by you (was held: ${reasons})` : `Suggestion — tick the file to include it: ${reasons}`;
 }
@@ -7993,15 +8421,17 @@ $id("bulk-clear-unmatched")?.addEventListener("click", () => {
    "Show Name". Flat reuses TV (it's a TV rename in place). */
 const PRESET_SAMPLE = {
     TV:    { clean_name: "Series Name", year: 2024, season: 1, episode: 1, title: "Pilot", media_type: "series" },
+    "Film (collections)": { clean_name: "Movie Name", year: 2024, media_type: "movie" },
     Film:  { clean_name: "Movie Name",  year: 2024, media_type: "movie" },
     Anime: { clean_name: "Anime Name",  year: 2024, absolute: 1, title: "The Journey Begins", media_type: "series" },
     Flat:  { clean_name: "Series Name", year: 2024, season: 1, episode: 1, title: "Pilot", media_type: "series" },
-    Music: { artist: "Artist", album: "Album", track: 1, title: "Song Title", media_type: "music" },
+    Music: { disc: 1, disc_total: 2, artist: "Artist", album: "Album", track: 1, title: "Song Title", media_type: "music" },
 };
 
 /* Best-effort kind from a custom template's tokens (for the badge + sample when
    the template matches no named preset). */
 function inferKind(tpl) {
+    if (/\{(albumartist|discN?)\}/.test(tpl)) return "Music";
     if (/\{artist\}|\{album\}|\{track\}/.test(tpl)) return "Music";
     if (/\{absolute\}/.test(tpl)) return "Anime";
     if (/\{s00e00\}|\{season\}|\{s\}|\{e\}|\{title\}/.test(tpl)) return "TV";
@@ -8081,7 +8511,7 @@ function updateTemplatePreview() {
             badge.textContent = info.label;                 // fixed set / user label — set as text, never markup
             const path = document.createElement("span");
             path.className = "preview-path";
-            path.textContent = data.preview ? "→ " + data.preview : "";
+            path.textContent = data.empty ? "Template produces an empty name" : data.preview ? "→ " + data.preview : "";
             el.append(badge, path);
             // An unrecognised token renders as literal text in the name, which
             // reads as a bug rather than a typo — say which one.
@@ -8134,15 +8564,30 @@ document.addEventListener("mouseup", () => {
    drop with no equivalent. Arrows move the focus, M marks a row and M on a
    second row swaps the two matches — the same operation the drag performs. */
 let remapSource = null;
+let remapIndex = null;
+function resetRemap() {
+    remapSource = remapIndex = draggedIdx = null;
+}
 
-function visibleRowIndexes() {
-    return scannedFiles.map((_, i) => i).filter(i => rowHiddenCls(i) === "");
+// Data renders invalidate membership. Scrolling only changes the mounted slice.
+let visibleCache = null;
+function visibleRows() {
+    if (!visibleCache || visibleCache.count !== scannedFiles.length ||
+            visibleCache.filter !== viewFilter || visibleCache.text !== paneFilterText) {
+        const visible = [], position = new Map();
+        for (let i = 0; i < scannedFiles.length; i++) {
+            if (rowHiddenCls(i) === "") position.set(i, visible.push(i));
+        }
+        visibleCache = { visible, position, count: scannedFiles.length,
+                         filter: viewFilter, text: paneFilterText };
+    }
+    return visibleCache;
 }
 
 function moveRowFocus(step) {
-    const visible = visibleRowIndexes();
+    const { visible, position } = visibleRows();
     if (visible.length === 0) return;
-    const at = visible.indexOf(focusedIdx);
+    const at = (position.get(focusedIdx) || 0) - 1;
     // No focus yet (or the focused row is filtered away): start at the end
     // the user is heading towards rather than refusing to move.
     const next = at < 0
@@ -8150,6 +8595,7 @@ function moveRowFocus(step) {
         : visible[Math.min(Math.max(at + step, 0), visible.length - 1)];
     revealRow(next);
     focusRow(next);
+    leftList.querySelector(`.row-item[data-idx="${next}"]`)?.focus();
 }
 
 function markRemapSource() {
@@ -8176,12 +8622,13 @@ function keyboardRemap() {
     }
     if (remapSource === null) {
         remapSource = focusedIdx;
+        remapIndex = rowGuard(focusedIdx);
         markRemapSource();
         const name = scannedFiles[remapSource]?.filename || "this row";
         status(`Remapping ${name} — move to the other row and press M again, or Escape to cancel.`);
         return;
     }
-    if (remapSource === focusedIdx) { cancelRemap(); return; }
+    if (remapIndex?.() !== remapSource || remapSource === focusedIdx) { cancelRemap(); return; }
     const from = remapSource;
     remapSource = null;
     markRemapSource();
@@ -8194,6 +8641,17 @@ document.addEventListener("keydown", e => {
     // inline edit on a row behind the dialog and Delete removed the selection
     // underneath it — the dialog looked modal and was not.
     if (dialogIsOpen() && e.key !== "Escape") return;
+    if (menuRow && !dialogIsOpen()) return rowMenuKey(e);
+    if (!dialogIsOpen() && (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) {
+        const row = e.target.closest?.(".row-item");
+        const idx = row ? Number(row.dataset.idx) : focusedIdx;
+        if (!e.target.closest?.('textarea, select, input:not([type="checkbox"]), [contenteditable]')
+                && idx !== null && scannedFiles[idx] && !rowHiddenCls(idx)) {
+            revealRow(idx);
+            showContextMenu(e, idx, "both");
+        }
+        return;
+    }
     // Typing is typing: these shortcuts are for the panes, and Delete in the
     // template field used to remove the selected FILES.
     const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "")
@@ -8270,6 +8728,7 @@ function removeSingleFile(idx) {
         ? null
         : idx < scannedFiles.length - 1 ? idx : idx - 1;
 
+    resetRemap();
     scannedFiles.splice(idx, 1);
     matchResults.splice(idx, 1);
 
@@ -8285,7 +8744,6 @@ function removeSingleFile(idx) {
 
     renderLeft();
     renderRight();
-    renderGutter();
     leftCount.textContent = scannedFiles.length;
     btnMatch.disabled = scannedFiles.length === 0;
     updateFooter();
@@ -8297,13 +8755,13 @@ function removeSelected() {
     focusedIdx = null;
     const toRemove = Array.from(selectedSet).sort((a, b) => b - a);
     for (const idx of toRemove) {
+        resetRemap();
         scannedFiles.splice(idx, 1);
         matchResults.splice(idx, 1);
     }
     selectedSet.clear();
     renderLeft();
     renderRight();
-    renderGutter();
     leftCount.textContent = scannedFiles.length;
     btnMatch.disabled = scannedFiles.length === 0;
     updateFooter();
@@ -8315,7 +8773,7 @@ $id("bulk-identical")?.addEventListener("click", findIdenticalFiles);
 $id("btn-inventory")?.addEventListener("click", () => takeInventory());
 
 $id("profile-select")?.addEventListener("change", e => {
-    if (e.target.value) applyProfile(e.target.value);
+    applyProfile(e.target.value);
 });
 $id("profile-manage")?.addEventListener("click", showProfileManager);
 loadProfiles();
@@ -8329,26 +8787,10 @@ modalOverlay.addEventListener("click", e => {
     if (e.target === modalOverlay) R.closeModal();
 });
 
-/* ─── File icon SVG helper ────────────────────────────────── */
-function fileIcon(type) {
-    if (type === "series") {
-        return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#a5b4fc" stroke-width="2">
-            <rect x="2" y="7" width="20" height="15" rx="2"/><polyline points="17 2 12 7 7 2"/>
-        </svg>`;
-    }
-    if (type === "movie") {
-        return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fbbf24" stroke-width="2">
-            <rect x="2" y="2" width="20" height="20" rx="3"/><circle cx="12" cy="12" r="4"/>
-        </svg>`;
-    }
-    if (type === "edit") {
-        return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2">
-            <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
-            <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
-        </svg>`;
-    }
-    return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#6366f1" stroke-width="2">
-        <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="13 2 13 9 20 9"/>
+function editIcon() {
+    return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2">
+        <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
+        <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
     </svg>`;
 }
 

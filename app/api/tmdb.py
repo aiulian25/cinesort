@@ -6,6 +6,8 @@ Free API with generous limits. https://www.themoviedb.org/documentation/api
 import os
 import re
 import httpx
+
+from app.api.draining import DrainingClient
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -73,7 +75,8 @@ class _SearchPage:
 
     @property
     def truncated(self) -> bool:
-        return bool(self.total and self.total > self.returned)
+        return ((type(self.total) is int and self.total > self.returned)
+                or (type(self.pages) is int and self.pages > 1))
 
 
 class SearchResults(list):
@@ -114,7 +117,7 @@ def _payload(resp, expect: str = "") -> dict:
     return data
 
 
-class TMDbClient:
+class TMDbClient(DrainingClient):
     def __init__(self, api_key: Optional[str] = None):
         # Priority: 1) Provided key, 2) Environment variable, 3) None (disabled)
         self.api_key = api_key or os.getenv("TMDB_API_KEY", "")
@@ -150,7 +153,7 @@ class TMDbClient:
         params = {"query": query, "include_adult": "true"}
         if year:
             params["year"] = str(year)
-        resp = await self._client.get("/search/movie", params=params)
+        resp = await self._get("/search/movie", params=params)
         resp.raise_for_status()
         data = _payload(resp, "results")
         # One page is what this app asks for and all it uses; the results
@@ -179,7 +182,7 @@ class TMDbClient:
         params = {"query": query}
         if year:
             params["first_air_date_year"] = str(year)
-        resp = await self._client.get("/search/tv", params=params)
+        resp = await self._get("/search/tv", params=params)
         resp.raise_for_status()
         data = _payload(resp, "results")
         results = SearchResults(page=_page_of(data))
@@ -200,7 +203,7 @@ class TMDbClient:
         return results
 
     async def get_tv_season(self, tv_id: int, season: int) -> list[TMDbEpisode]:
-        resp = await self._client.get(f"/tv/{tv_id}/season/{season}")
+        resp = await self._get(f"/tv/{tv_id}/season/{season}")
         resp.raise_for_status()
         data = _payload(resp, "episodes")
         episodes = []
@@ -221,7 +224,7 @@ class TMDbClient:
         """The alternate orders TMDb publishes for a show — DVD, absolute,
         digital and so on — as summaries. Asked for on demand only: an
         ordinary match never needs it."""
-        resp = await self._client.get(f"/tv/{tv_id}/episode_groups")
+        resp = await self._get(f"/tv/{tv_id}/episode_groups")
         resp.raise_for_status()
         data = _payload(resp, "results")
         return [{
@@ -236,14 +239,14 @@ class TMDbClient:
     async def get_episode_group(self, group_id: str) -> dict:
         """One episode group in full: its groups, and in each the episodes
         with their aired season and episode numbers and their order."""
-        resp = await self._client.get(f"/tv/episode_group/{group_id}")
+        resp = await self._get(f"/tv/episode_group/{group_id}")
         resp.raise_for_status()
         return _payload(resp, "groups")
 
     async def get_tv_details(self, tv_id: int) -> dict:
         """A show's record, with its ids on other databases under
         ``external_ids`` — one request for what used to take two."""
-        resp = await self._client.get(
+        resp = await self._get(
             f"/tv/{tv_id}", params={"append_to_response": "external_ids"})
         resp.raise_for_status()
         return _payload(resp)
@@ -258,12 +261,12 @@ class TMDbClient:
         """
         if not self.enabled:
             return {}
-        resp = await self._client.get(f"/tv/{int(tv_id)}/external_ids")
+        resp = await self._get(f"/tv/{int(tv_id)}/external_ids")
         resp.raise_for_status()
         return _payload(resp)
 
     async def get_movie_details(self, movie_id: int) -> dict:
-        resp = await self._client.get(f"/movie/{movie_id}")
+        resp = await self._get(f"/movie/{movie_id}")
         resp.raise_for_status()
         return _payload(resp)
 
@@ -280,10 +283,7 @@ class TMDbClient:
             return {}
         if not _IMDB_ID_RE.fullmatch(imdb_id):
             raise ValueError(f"Invalid IMDb ID format: {imdb_id!r}")
-        resp = await self._client.get(
+        resp = await self._get(
             f"/find/{imdb_id}", params={"external_source": "imdb_id"})
         resp.raise_for_status()
         return _payload(resp)
-
-    async def close(self):
-        await self._client.aclose()

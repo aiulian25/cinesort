@@ -226,10 +226,10 @@ class NoOMDb:
         return None
 
 
-def match(files, monkeypatch, tmdb_stub):
+def match(files, monkeypatch, tmdb_stub, **options):
     monkeypatch.setattr(main, "tmdb", tmdb_stub)
     monkeypatch.setattr(main, "omdb", NoOMDb())
-    request = main.MatchRequest(files=files, datasource="tmdb")
+    request = main.MatchRequest(files=files, datasource="tmdb", **options)
     with redirect_stderr(io.StringIO()):
         return asyncio.run(main._match_files_impl(request, progress={}))
 
@@ -452,7 +452,33 @@ class PickedShowFails:
 def test_a_picked_show_that_cannot_be_fetched_does_not_sink_the_batch(monkeypatch, status):
     """`--show-id` with a provider outage used to raise out of the whole match:
     the CLI printed a traceback and no JSON document at all."""
-    data = match([EPISODE, FILM], monkeypatch, PickedShowFails(lambda: http_error(status)))
+    from tests.test_matching_corpus import FakeTVmaze
+    fallback = FakeTVmaze({}, [])
+    monkeypatch.setattr(main, "tvmaze", fallback)
+    requested = []
+
+    class Mixed(PickedShowFails):
+        async def get_tv_details(self, tv_id):
+            requested.append(tv_id)
+            return await super().get_tv_details(tv_id)
+
+        async def search_movie(self, query, year=None):
+            return [TMDbResult(id=77, title="Other", year=2001, media_type="movie")]
+
+        async def get_movie_details(self, movie_id):
+            return {}
+
+    data = match([EPISODE, FILM], monkeypatch, Mixed(lambda: http_error(status)),
+                 selected_show_id=101, selected_show_name="Show", selected_show_source="tmdb",
+                 selected_group=main.context_key("Show", "series", None))
+    rows = {row["original"]: row for row in data["results"]}
+    assert requested == [101]
+    assert not rows[EPISODE["path"]]["matched"]
+    film = rows[FILM["path"]]
+    assert film["matched"] and not film.get("pinned")
+    assert film["metadata"]["tmdbid"] == 77
+    assert data["source_errors"]["tmdb"]
+    assert fallback.calls == []
     assert len(data["results"]) == 2       # the film still got an answer
 
 
@@ -599,6 +625,7 @@ def musicbrainz_answering(monkeypatch, answers):
     """A client whose transport plays `answers` in turn. Returns (client,
     requests made, waits slept)."""
     made, slept = [], []
+    monkeypatch.setattr(retry, "monotonic", lambda: sum(slept))
 
     class Transport:
         async def get(self, url, params=None):
@@ -647,13 +674,20 @@ def test_it_is_never_asked_again_without_being_told_when(monkeypatch):
     assert len(made) == 1 and slept == []
 
 
-def test_a_long_wait_it_asks_for_is_capped(monkeypatch):
-    client, _made, slept = musicbrainz_answering(monkeypatch, [
+def test_long_music_wait_defers_even_the_next_track(monkeypatch):
+    client, made, slept = musicbrainz_answering(monkeypatch, [
         (503, {"Retry-After": "600"}, BUSY), (200, {}, RECORDINGS)])
-
-    asyncio.run(client.search_recording("Wolfskald", "I Know"))
-
-    assert slept == [musicbrainz.MAX_RETRY_AFTER]
+    now = 0
+    monkeypatch.setattr(retry, "monotonic", lambda: now)
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(client.search_recording("Wolfskald", "I Know"))
+    now = 599
+    with pytest.raises(retry.Deferred):
+        asyncio.run(client.search_recording("Wolfskald", "Next"))
+    assert len(made) == 1 and slept == []
+    now = 600
+    assert asyncio.run(client.search_recording("Wolfskald", "I Know"))
+    assert len(made) == 2
 
 
 def test_a_busy_musicbrainz_is_explained_on_the_row_not_shown_as_a_raw_error(monkeypatch, tmp_path):
@@ -849,7 +883,9 @@ def test_a_rate_limit_longer_than_the_lookup_can_wait_defers_that_provider(monke
     assert data["results"][0]["metadata"]["datasource"] == "omdb"
     assert [failure["kind"] for failure in data["provider_failures"]][0] == retry.RATE_LIMIT
     assert slept == []
-    assert len(tmdb_stub.queries) <= main.MAX_QUERY_VARIANTS
+    assert len(tmdb_stub.queries) == 1
+    assert data["provider_failures"][0]["retry_after"] == 600
+    assert not data["provider_failures"][0]["fatal"]
 
 
 def test_a_revoked_key_on_one_provider_is_asked_once_and_the_other_still_answers(monkeypatch):
@@ -1051,3 +1087,125 @@ def test_what_the_cache_already_holds_is_still_served_after_a_refusal(monkeypatc
 
     assert first == again == other_provider == ["cached answer"]
     assert calls == ["request", "request"]           # "third" was never sent
+
+
+def test_unpicked_empty_search_uses_one_offline_fallback(monkeypatch):
+    from tests.test_matching_corpus import FakeTVmaze
+    fallback = FakeTVmaze({}, [])
+    monkeypatch.setattr(main, "tvmaze", fallback)
+    data = match([EPISODE, FILM], monkeypatch, PickedShowFails(lambda: http_error(500)))
+    assert fallback.calls == ["tvmaze.search_shows"]
+    assert len(data["results"]) == 2
+
+
+def test_short_wait_then_exhaustion_stops_variants_until_deadline(monkeypatch):
+    clock = [0]
+    monkeypatch.setattr(retry, "monotonic", lambda: clock[0])
+    calls = []
+
+    async def sleep(delay):
+        clock[0] += delay
+
+    async def search(query, year):
+        calls.append((query, year, clock[0]))
+        limited = http_error(429)
+        limited.response.headers["Retry-After"] = "2"
+        raise limited
+
+    monkeypatch.setattr(retry.asyncio, "sleep", sleep)
+    for now in (0, 3, 4):
+        clock[0] = now
+        _, failures = asyncio.run(main._cascade_search(search, "Heat", 1995, provider="tmdb"))
+        assert failures[0]["kind"] == retry.RATE_LIMIT
+    assert calls == [("Heat", 1995, t) for t in (0, 2, 4, 6)]
+
+
+def test_cancelled_wait_still_protects_queued_requests(monkeypatch):
+    monkeypatch.setattr(retry, "monotonic", lambda: 0)
+
+    async def cancel(delay):
+        raise asyncio.CancelledError
+
+    async def limited():
+        error = http_error(429)
+        error.response.headers["Retry-After"] = "2"
+        raise error
+
+    monkeypatch.setattr(retry.asyncio, "sleep", cancel)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(retry.within_limit("tmdb", lambda: retry.with_retry(limited)))
+    with pytest.raises(retry.Deferred):
+        asyncio.run(retry.within_limit("tmdb", lambda: pytest.fail("sent during cooldown")))
+
+
+def test_queued_search_defers_but_cached_film_remains_available(monkeypatch):
+    monkeypatch.setitem(retry.PROVIDER_CONCURRENCY, "tmdb", 1)
+    shared_cache.clear()
+
+    async def run():
+        async def search(q, y):
+            return ["Heat"]
+
+        async def limited():
+            await asyncio.sleep(0)
+            error = http_error(429)
+            error.response.headers["Retry-After"] = "600"
+            raise error
+
+        def unexpected(*args):
+            pytest.fail("sent during cooldown")
+
+        await main._film_search("tmdb", search, str, "Heat", 1995)
+        first, second = await asyncio.gather(
+            retry.within_limit("tmdb", limited),
+            retry.within_limit("tmdb", unexpected), return_exceptions=True)
+        assert isinstance(first, httpx.HTTPStatusError)
+        assert isinstance(second, retry.Deferred)
+        assert await main._film_search("tmdb", unexpected, str, "Heat", 1995) == (["Heat"], [])
+
+    asyncio.run(run())
+
+
+def test_pagination_is_separate_from_merged_choices(monkeypatch, capsys):
+    from app import cli
+
+    class Paged(FilmProvider):
+        async def search_movie(self, query, year=None):
+            rows = await super().search_movie(query, year)
+            return SearchResults(rows, _SearchPage(returned=len(rows), total=134, pages=7))
+
+    movies = Paged([tmdb_heat(), tmdb_heat(), tmdb_heat(950)])
+    other = FilmProvider([omdb_heat()])
+    prompt = match_film(monkeypatch, movies, other)["selections"][0]
+    assert prompt["total_candidates"] == len(prompt["candidates"]) == 3
+    assert prompt["tmdb_more_available"]
+    assert len(movies.queries) == len(other.queries) == 1
+    cli._print_candidates(prompt, True)
+    output = capsys.readouterr()
+    assert "TMDb reports more search results" in output.err
+    assert not output.out
+
+
+def test_duplicate_show_records_are_counted_once_before_slicing():
+    shows = [{"id": i, "name": "Orbit"} for i in range(12)]
+    prompt = main._selection_payload("Orbit", "tvmaze", [shows[0], *shows])
+    assert prompt["total_candidates"] == 12
+    assert len({c["id"] for c in prompt["candidates"]}) == 10
+    assert not prompt.get("tmdb_more_available")
+
+
+def test_tv_prompt_keeps_page_notice_after_deduplication(monkeypatch):
+    class Paged(TwoShows):
+        calls = 0
+
+        async def search_tv(self, query, year=None):
+            self.calls += 1
+            return SearchResults([TMDbResult(id=i, title="Show", year=2000, media_type="tv")
+                                  for i in (1, 1, 2)], _SearchPage(returned=3, pages=2))
+
+    provider = Paged()
+    shared_cache.clear()
+    prompt = match([EPISODE], monkeypatch, provider)["selections"][0]
+    assert prompt["total_candidates"] == 2
+    assert prompt["tmdb_more_available"]
+    assert provider.calls == 1

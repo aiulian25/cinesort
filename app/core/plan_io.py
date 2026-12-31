@@ -35,6 +35,7 @@ from typing import Optional
 
 from app import __version__
 from app.core import decision
+from app.core.detector import is_subtitle_file
 
 PLAN_FORMAT = "cinesort-plan"
 PLAN_VERSION = 1
@@ -48,6 +49,10 @@ MAX_TEXT = 4096
 # consent a document is not allowed to give.
 ROW_MATCH_FIELDS = frozenset({
     "matched", "score", "metadata", "naming", "manual", "reason",
+})
+FILE_FIELDS = frozenset({
+    "source", "video_format", "group", "codec", "audio", "edition", "part",
+    "absolute", "episode_end", "season", "episode", "media_type",
 })
 SETTING_FIELDS = frozenset({"template", "action", "datasource"})
 
@@ -81,11 +86,11 @@ def portable_identity(path: Path) -> Optional[dict]:
 
 
 def identity_matches(recorded: Optional[dict], current: Optional[dict]) -> bool:
-    """Compares only the keys the record carries, so a plan from an older or
-    newer build is judged on what it knows rather than refused."""
-    if not recorded or not current:
-        return False
-    return all(current.get(key) == value for key, value in recorded.items())
+    """A partial fingerprint cannot establish a portable file identity."""
+    return (isinstance(recorded, dict) and current is not None
+            and recorded.get("kind") == current["kind"] == "file"
+            and all(type(recorded.get(key)) is int and recorded[key] == current[key]
+                    for key in ("size", "mtime_ns")))
 
 
 # ── relative paths ───────────────────────────────────────────────────────
@@ -111,12 +116,12 @@ def resolve_under(root: Path, relative: str) -> Optional[Path]:
     if not isinstance(relative, str) or not relative.strip():
         return None
     candidate = PurePosixPath(relative)
-    if candidate.is_absolute() or any(part == ".." for part in candidate.parts):
+    if not candidate.parts or candidate.is_absolute() or ".." in candidate.parts:
         return None
     try:
         root = root.resolve()
         joined = (root / Path(*candidate.parts)).resolve()
-    except OSError:
+    except (OSError, ValueError, RuntimeError):
         return None
     return joined if joined == root or root in joined.parents else None
 
@@ -136,7 +141,10 @@ def build_plan(files: list, matches: list, settings: dict,
     rows, skipped = [], []
 
     for entry, match in zip(files, matches):
-        path = Path(entry.get("path") or "")
+        if not isinstance(entry.get("path"), str) or not entry["path"] or (
+                match is not None and not isinstance(match, dict)):
+            raise PlanError("Each file needs a path and a valid match row.")
+        path = Path(entry["path"])
         relative = relative_to_root(path, source_root)
         if relative is None:
             skipped.append(entry.get("filename") or str(path))
@@ -146,13 +154,27 @@ def build_plan(files: list, matches: list, settings: dict,
             "source": relative,
             "filename": entry.get("filename") or path.name,
             "identity": portable_identity(path),
+            "file": {k: entry[k] for k in FILE_FIELDS if entry.get(k) is not None},
         }
         if match and match.get("matched"):
-            destination = Path(match.get("new_path") or "")
+            proposed = match.get("new_path")
             target_root = destination_root or path.parent
-            row["destination"] = relative_to_root(destination, target_root)
+            row["destination"] = None
+            if isinstance(proposed, str) and proposed.strip():
+                destination = Path(proposed)
+                if settings.get("action") == "rename":
+                    row["destination"] = destination.name
+                else:
+                    row["destination"] = relative_to_root(destination, target_root)
+                    # A series can render above the episode folder. Keep it
+                    # inside the mapped source tree without exporting "../".
+                    if row["destination"] is None and destination_root is None:
+                        row["destination"] = relative_to_root(destination, source_root)
+                        row["destination_base"] = "source"
             row.update({key: _trim(match.get(key)) for key in ROW_MATCH_FIELDS
                         if match.get(key) is not None})
+            if isinstance(row.get("naming"), dict):
+                row["naming"] = {k: v for k, v in row["naming"].items() if k != "base"}
         rows.append(row)
 
     if not rows:
@@ -189,13 +211,14 @@ def parse_plan(text: str) -> dict:
         raise PlanError("That file is too large to be a plan.")
     try:
         document = json.loads(text)
-    except ValueError as exc:
+        json.dumps(document, allow_nan=False)  # Reject non-finite JSON before an API response.
+    except (ValueError, RecursionError) as exc:
         raise PlanError(f"That is not a readable JSON document ({exc}).") from exc
     if not isinstance(document, dict):
         raise PlanError("A plan is a JSON object.")
     if document.get("format") != PLAN_FORMAT:
         raise PlanError("That file is not a CineSort plan.")
-    if document.get("version") != PLAN_VERSION:
+    if type(document.get("version")) is not int or document["version"] != PLAN_VERSION:
         raise PlanError(
             f"That plan is version {document.get('version')}; this build reads "
             f"version {PLAN_VERSION}.")
@@ -222,12 +245,44 @@ def resolve_plan(document: dict, source_root: Path,
     file is missing, changed, or outside the chosen roots comes back held,
     which is the only state in which a plan from elsewhere may arrive.
     """
+    settings = document.get("settings", {})
+    roots = document.get("roots", {})
+    for section in (settings, roots):
+        if not isinstance(section, dict) or any(
+                v is not None and not isinstance(v, str) for v in section.values()):
+            raise PlanError("Invalid plan settings or root hints.")
+    rename = settings.get("action") == "rename"
     resolved, held, refused = [], 0, 0
 
     for row in document.get("rows", []):
         if not isinstance(row, dict):
             refused += 1
             continue
+        for field in ("identity", "metadata", "naming", "file"):
+            if row.get(field) is not None and not isinstance(row[field], dict):
+                raise PlanError(f"Invalid {field} in plan row.")
+        if any(type(row.get(field, False)) is not bool for field in ("matched", "manual")):
+            raise PlanError("Invalid match flags in plan row.")
+        if row.get("score") is not None and (type(row["score"]) not in (float, int)
+                                              or not 0 <= row["score"] <= 1):
+            raise PlanError("Invalid score in plan row.")
+        metadata = row.get("metadata") or {}
+        if any(isinstance(metadata.get(k), (list, dict)) for k in (
+                "title", "show", "artist", "album", "season", "episode", "episode_end",
+                "absolute", "year", "datasource", "show_id", "tmdbid", "imdbid")):
+            raise PlanError("Invalid metadata in plan row.")
+        if row.get("destination_base") not in (None, "source"):
+            raise PlanError("Unknown destination base in plan row.")
+        evidence = row.get("file") or {}
+        naming = row.get("naming")
+        if naming is not None:
+            if (not isinstance(naming.get("bindings"), dict)
+                    or not isinstance(naming.get("template", ""), str)
+                    or naming.get("version", 1) not in (1, 2)
+                    or any(isinstance(v, (list, dict)) for v in naming["bindings"].values())):
+                raise PlanError("Invalid naming inputs in plan row.")
+        if any(isinstance(v, (list, dict)) for v in evidence.values()):
+            raise PlanError("Invalid file evidence in plan row.")
         path = resolve_under(source_root, row.get("source"))
         if path is None:
             refused += 1
@@ -241,22 +296,42 @@ def resolve_plan(document: dict, source_root: Path,
         else:
             state, reason = "ok", None
 
-        destination = None
-        if row.get("destination") and destination_root is not None:
-            destination = resolve_under(destination_root, row["destination"])
-            if destination is None:
+        base = path.parent if rename else (destination_root or path.parent)
+        if not rename and not destination_root and row.get("destination_base") == "source":
+            base = source_root
+        base = base.resolve()
+        destination = resolve_under(base, row.get("destination"))
+        if destination and rename:
+            destination = resolve_under(path.parent, destination.name)
+        if state == "ok" and row.get("matched"):
+            if not row.get("destination"):
+                state, reason = "unresolved", "Missing proposed name. Match this file again."
+            elif destination is None or destination == base or destination.is_dir():
                 state, reason = "outside", HELD_OUTSIDE
+                destination = None
+            elif (not rename and destination_root is None and roots.get("destination")
+                  and destination.parent != path.parent):
+                state, reason = "unresolved", "Map the destination folder for this nested proposal."
+                destination = None
 
-        entry = {"path": str(path), "filename": row.get("filename") or path.name,
-                 "state": state}
+        entry = {k: evidence[k] for k in FILE_FIELDS if k in evidence}
+        if naming:
+            for token in ("part", "source", "vf", "group", "codec", "audio", "edition", "absolute"):
+                value = naming["bindings"].get(token)
+                if value not in (None, ""):
+                    entry.setdefault("video_format" if token == "vf" else token, value)
+        entry.update(path=str(path), filename=path.name, state=state)
         match = None
         if row.get("matched"):
             match = {key: row.get(key) for key in ROW_MATCH_FIELDS
                      if row.get(key) is not None}
             match["original"] = str(path)
             match["matched"] = True
+            match["is_subtitle"] = is_subtitle_file(path)
+            if naming is not None:
+                match["naming"] = {**naming, "base": str(base)}
             if destination is not None:
-                match["new_path"] = str(destination)
+                match["imported_path"] = match["new_path"] = str(destination)
                 match["new_name"] = destination.name
             # Never carried over from a document: consent to replace a file,
             # and any claim that a row is fine. Both are decided here.

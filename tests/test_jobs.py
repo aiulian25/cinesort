@@ -142,25 +142,40 @@ def test_draining_waits_for_the_job_in_flight(coordinator):
     assert coordinator.drain(timeout=3.0) is True        # waited it out
 
 
-def test_shutdown_closes_every_provider_including_musicbrainz(monkeypatch):
-    """MusicBrainz was simply missing from the list, so its connection pool
-    outlived the process's own shutdown."""
-    closed = []
-
-    class Pool:
-        def __init__(self, name): self.name = name
-        async def close(self): closed.append(self.name)
-
-    for name in ("tmdb", "tvmaze", "omdb", "mb"):
-        monkeypatch.setattr(main, name, Pool(name))
-    monkeypatch.setattr(main, "_watch_task", None)
-    main.jobs.resume_admission()
-
+def test_shutdown_closes_every_provider_despite_a_sibling_failure(monkeypatch):
     import asyncio
-    asyncio.run(main.shutdown())
+    from unittest.mock import AsyncMock
+    from app.api import fingerprint
 
-    assert set(closed) == {"tmdb", "tvmaze", "omdb", "mb"}
-    main.jobs.resume_admission()
+    acoustic = fingerprint.AcoustIDClient()
+    monkeypatch.setattr(main, "acoustid", acoustic)
+    monkeypatch.setattr(main, "_watch_task", None)
+    siblings = [AsyncMock() for _ in range(4)]
+    for name, client in zip(("tmdb", "tvmaze", "omdb", "mb"), siblings):
+        monkeypatch.setattr(main, name, client)
+    siblings[0].close.side_effect = RuntimeError("pool failed")
+    opened = []
+
+    def pool(**kwargs):
+        opened.append(AsyncMock())
+        return opened[-1]
+
+    monkeypatch.setattr(fingerprint.httpx, "AsyncClient", pool)
+    try:
+        for lifetime in range(3):
+            main.jobs.resume_admission()
+            if lifetime:
+                acoustic._ensure_client()
+                acoustic._ensure_client()
+            asyncio.run(main.shutdown())
+            assert len(opened) == lifetime
+            assert acoustic._client is None
+            for client in opened:
+                client.aclose.assert_awaited_once()
+            for client in siblings:
+                assert client.close.await_count == lifetime + 1
+    finally:
+        main.jobs.resume_admission()
 
 
 def test_shutdown_awaits_the_watch_task(monkeypatch):
@@ -179,7 +194,7 @@ def test_shutdown_awaits_the_watch_task(monkeypatch):
     class Pool:
         async def close(self): pass
 
-    for name in ("tmdb", "tvmaze", "omdb", "mb"):
+    for name in ("tmdb", "tvmaze", "omdb", "mb", "acoustid"):
         monkeypatch.setattr(main, name, Pool())
 
     async def go():
@@ -508,3 +523,81 @@ def test_a_watch_rule_does_not_ask_for_a_conflict_list_it_never_reads(monkeypatc
     main._watch_state.clear()
 
     assert asked_for == [True]
+
+
+@pytest.mark.parametrize("phase", ["started", "finished", "saved"])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_worker_owns_journal_through_history_commit(tmp_path, store, phase, interrupted):
+    import multiprocessing
+
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.write_bytes(b"video")
+    ctx = multiprocessing.get_context("fork")
+    paused, resume = ctx.Event(), ctx.Event()
+
+    def writer():
+        inner = RenameHistory(store.history_file)
+        original = getattr(inner.journal, phase)
+
+        def pause(*args):
+            if phase != "saved":
+                original(*args)
+            paused.set()
+            assert resume.wait(20)
+            if interrupted:
+                os._exit(12)
+            if phase == "saved":
+                original(*args)
+
+        setattr(inner.journal, phase, pause)
+        main._rename_sync([{"original": str(source), "new_path": str(target)}],
+                          RenameAction.MOVE, "batch", {"current": 0}, store=inner)
+
+    process = ctx.Process(target=writer)
+    process.start()
+    try:
+        assert paused.wait(10)
+        before = store.journal.path.read_bytes()
+        for operation in (store.recover, lambda: store.undo("id"),
+                          lambda: store.undo_batch("batch"), store.clear_history):
+            with pytest.raises(Busy):
+                operation()
+        assert before == store.journal.path.read_bytes()
+    finally:
+        resume.set()
+        process.join(10)
+        if process.is_alive():
+            process.kill()
+            process.join()
+    assert process.exitcode == (12 if interrupted else 0)
+    store.recover()
+    assert not store.recover()
+    entries = store.get_recent()
+    assert len(entries) == 1
+    moved = not interrupted or phase != "started"
+    assert entries[0].success == moved == target.exists()
+    assert entries[0].action == ("move" if moved else "interrupted")
+    assert not store.journal.unfinished()
+
+
+def test_unavailable_library_lock_refuses_mutation(tmp_path, store, monkeypatch):
+    store.library.path.mkdir()
+    monkeypatch.setattr(main, "history", store)
+    source = tmp_path / "video"
+    source.touch()
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
+    response = client.post("/api/rename", json={
+        "operations": [{"original": str(source), "new_path": str(tmp_path / "target")}],
+        "action": "move"})
+    assert response.status_code == 507
+    assert "lock" in response.json()["detail"]
+    assert source.exists()
+
+
+def test_history_endpoints_report_library_contention(store, monkeypatch):
+    monkeypatch.setattr(main, "history", store)
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
+    with store.library.hold(0):
+        assert client.post("/api/undo/id").status_code == 409
+        assert client.post("/api/undo-batch/id").status_code == 409
+        assert client.delete("/api/history").status_code == 409

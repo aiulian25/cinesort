@@ -42,6 +42,8 @@ tools/*
 # and fails the updater tests outright.
 !tools/cross_site_packages.py
 !tools/sign_release.js
+!tools/verify_desktop.py
+!tools/smoke_image.sh
 META-INF/
 net/
 # build/ and electron/ are Electron source — tracked intentionally

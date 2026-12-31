@@ -110,3 +110,50 @@ def test_the_summary_counts_every_file_once_and_reports_a_rate_only_when_there_i
 ])
 def test_each_answer_goes_in_one_box(expected, observed, outcome):
     assert release_report.judge(expected, observed) == outcome
+
+
+def test_versioned_labels_cover_exactly_the_automatic_files(records):
+    labels = {(case, path) for case, rows in release_report.LABELS.items() for path in rows}
+    auto = [r for group in records.values() for r in group if r["expected"]["automatic"]]
+    assert labels == {(r["case"], r["path"]) for r in auto}
+    assert len(auto) == 25
+    assert sum(r["observed"]["submitted"] for r in auto) == 23
+    music = [r for r in auto if r["media"] == "music"]
+    assert len(music) == 5
+    assert all(r["expected"]["recording_id"] and r["expected"]["track"] for r in music)
+    assert all(r["expected"]["release_id"] and r["expected"]["disc"]
+               for r in music if r["case"] == "album-folder")
+
+
+@pytest.mark.parametrize("field", ["recording_id", "release_id", "track", "disc",
+                                  "album", "name", "destination", "submitted"])
+def test_corrupted_music_control_fails_release(records, field):
+    first, second, _ = [r for r in records["holdout"] if r["case"] == "album-folder"]
+    wrong = dict(first["observed"])
+    wrong[field] = second["observed"][field] if field in ("recording_id", "track") else None
+    outcome = release_report.judge(first["expected"], wrong)
+    assert outcome in release_report.FAILURES
+
+
+def test_incorrect_hold_is_distinct_from_an_unwanted_rename():
+    expected = {"matched": False, "automatic": False}
+    outcome = release_report.judge(expected, {"matched": True, "automatic": False})
+    assert outcome == release_report.HELD_ERROR
+    assert outcome in release_report.FAILURES
+
+
+@pytest.mark.parametrize("corruption", ["duplicate source", "duplicate destination", "wrong submission"])
+def test_duplicate_or_misdirected_output_is_rejected(tmp_path, corruption):
+    library = tmp_path / "library"
+    paths = ["one.mkv", "two.mkv"]
+    results = [{"original": str(library / p), "new_path": str(tmp_path / p)} for p in paths]
+    if corruption == "duplicate source":
+        results.append(results[0])
+    if corruption == "duplicate destination":
+        results[1]["new_path"] = results[0]["new_path"]
+    submitted = {r["original"]: r["new_path"] for r in results}
+    if corruption == "wrong submission":
+        submitted[results[0]["original"]] = str(tmp_path / "other.mkv")
+    with pytest.raises(ValueError, match="exactly one|duplicate destination|submitted destination"):
+        release_report.corpus._index_answers({"rows": paths}, library, {
+            "results": results, "automatic": set(submitted), "submitted": submitted}, [])

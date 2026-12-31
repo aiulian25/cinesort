@@ -18,6 +18,8 @@ import json
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from pathlib import Path
 
 import pytest
@@ -162,12 +164,21 @@ def test_a_large_review_plans_every_row_and_finds_the_conflicts(tmp_path):
 
 # ── the runner ───────────────────────────────────────────────────────────
 
-def test_the_runner_writes_a_report_with_medians_counts_and_the_baseline(tmp_path, capsys):
-    report_file = tmp_path / "report.json"
+def test_the_runner_writes_a_report_with_medians_counts_and_the_baseline(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    old = work / "cancellation" / "run-0"
+    old.mkdir(parents=True)
+    note = old / "note"
+    note.write_text("keep")
+    report_file = work / "report.json"
 
     code = runner.main(["--workload", "cancellation", "--repeat", "5",
-                        "--workdir", str(tmp_path / "work"), "--out", str(report_file)])
+                        "--workdir", "work", "--out", "work/report.json"])
 
+    assert note.read_text() == "keep"
+    assert set(work.iterdir()) == {old.parent, report_file}
+    assert list(old.parent.iterdir()) == [old]
     report = json.loads(report_file.read_text())
     result = report["workloads"]["cancellation"]
     stage = result["stages"]["match_cancelled"]
@@ -206,3 +217,118 @@ def test_the_browser_benchmark_refuses_politely_when_there_is_no_browser(tmp_pat
 
     assert proc.returncode == NO_BROWSER_EXIT
     assert "Nothing was measured" in proc.stderr
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
+def test_interrupted_benchmark_cleans_only_private_files(tmp_path, monkeypatch, failure):
+    monkeypatch.chdir(tmp_path)
+    old = tmp_path / "cancellation" / "run-0"
+    old.mkdir(parents=True)
+    note = old / "note"
+    note.write_text("keep")
+
+    def interrupt(name, root, latency):
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "partial").touch()
+        raise failure()
+
+    monkeypatch.setattr(workloads, "run", interrupt)
+    with pytest.raises(failure):
+        runner.main(["--workdir", ".", "--workload", "cancellation"])
+    assert list(tmp_path.rglob("partial")) == []
+    assert list(tmp_path.iterdir()) == [old.parent]
+    assert note.read_text() == "keep"
+
+
+def test_concurrent_measurements_have_private_roots(tmp_path, monkeypatch):
+    barrier = Barrier(2)
+    roots = set()
+
+    def overlap(name, root, latency):
+        root.mkdir(parents=True, exist_ok=True)
+        roots.add(root)
+        barrier.wait(timeout=10)
+        assert root.is_relative_to(tmp_path)
+        assert len(roots) == 2
+        raise RuntimeError("stop after warmup")
+
+    monkeypatch.setattr(workloads, "run", overlap)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(runner.measure, "cancellation", tmp_path, 5, 0) for _ in range(2)]
+        for job in jobs:
+            with pytest.raises(RuntimeError, match="stop after warmup"):
+                job.result()
+    assert not list(tmp_path.iterdir())
+
+
+def test_offline_entry_points_isolate_before_import(tmp_path):
+    import os
+
+    home = tmp_path / "outer"
+    data = home / "data"
+    (data / "config").mkdir(parents=True)
+    (data / "config/keys.env").write_text("TMDB_LANGUAGE=de\n")
+    (home / ".renamer_history.json").write_text("[]")
+
+    def snapshot():
+        return {str(p): (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                for p in home.rglob("*")}
+
+    before = snapshot()
+    env = dict(os.environ, HOME=str(home), CINESORT_DATA_DIR=str(data),
+               CINESORT_CACHE_TTL="0", CINESORT_WATCH_SETTLE_POLLS="99",
+               TMDB_API_KEY="synthetic", TMDB_LANGUAGE="de")
+    report = tmp_path / "bench.json"
+    for args in (["pytest", "--collect-only", "-q", "tests/test_aliases.py"],
+                 ["tests.release_report", "--json"],
+                 ["tests.benchmarks.run", "--workload", "season_fetch", "--out", str(report)]):
+        subprocess.run([sys.executable, "-m", *args], env=env, check=True,
+                       cwd=Path(__file__).resolve().parents[1], capture_output=True, timeout=90)
+        assert snapshot() == before
+    outcome = json.loads(report.read_text())["workloads"]["season_fetch"]
+    assert outcome["deterministic"]
+    assert requests(outcome["counts"], "cold.") == 3
+    assert requests(outcome["counts"], "warm.") == 0
+
+
+@pytest.mark.parametrize("mode,reason", [
+    ("vanish", "ENOENT"), ("exit", "exited"), ("stall", "did not report"), ("small", "--rows"),
+])
+def test_browser_failure_removes_profile(tmp_path, mode, reason):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    browser = tmp_path / "browser"
+    browser.write_text(f"""#!/bin/sh
+if [ "$1" = --version ]; then
+    [ '{mode}' != vanish ] || /bin/rm "$0"
+    echo TestBrowser
+    exit 0
+fi
+if [ '{mode}' = stall ]; then exec /bin/sleep 10; fi
+exit 3
+""")
+    browser.chmod(0o700)
+    proc = subprocess.run([node, BROWSER_SCRIPT, "--rows", "7" if mode == "small" else "8",
+                           "--timeout-ms", "500"], capture_output=True, text=True, timeout=5,
+                          env={"CHROME": str(browser), "TMPDIR": str(tmp_path), "PATH": str(Path(node).parent)})
+    assert proc.returncode == 1 and reason in proc.stderr
+    assert not list(tmp_path.glob("cinesort-bench-profile-*"))
+
+
+def test_divergent_benchmark_omits_aggregate(tmp_path, monkeypatch, capsys):
+    runs = iter(range(6))
+
+    def divergent(*args):
+        i = next(runs)
+        return {"counts": {"requests": i}, "decisions": [("row", str(i))],
+                "peak_in_flight": 1, "stages": {"lookup": 0.1}}
+
+    monkeypatch.setattr(workloads, "run", divergent)
+    output = tmp_path / "report.json"
+    assert runner.main(["--workload", "cancellation", "--out", str(output)]) == 1
+    result = json.loads(output.read_text())["workloads"]["cancellation"]
+    assert not result["stages"]
+    assert [run["counts"]["requests"] for run in result["runs"]] == list(range(6))
+    text = capsys.readouterr().out
+    assert "NOT DETERMINISTIC" in text and "median" not in text

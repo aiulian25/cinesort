@@ -474,3 +474,49 @@ def test_the_page_sends_each_header_once_and_keeps_its_policy():
 
     assert response.headers.get_list("X-Content-Type-Options") == ["nosniff"]
     assert response.headers["Content-Security-Policy"] == main.CONTENT_SECURITY_POLICY
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_expanded_scan_limit(tmp_path, monkeypatch, batch):
+    limit = main.MAX_BATCH_FILES
+    assert limit == 50_000
+    paths = [tmp_path / f"{i}.mkv" for i in range(limit)]
+    paths.extend([paths[0], tmp_path / "sample.mkv"])
+    monkeypatch.setattr(Path, "rglob", lambda *args: iter(paths))
+    monkeypatch.setattr(Path, "is_file", lambda p: p != tmp_path)
+    monkeypatch.setattr(Path, "resolve", lambda p: p)
+    monkeypatch.setattr(main, "_file_entry", lambda p: {"path": str(p)})
+    monkeypatch.setattr(main, "_add_local_ids", lambda files: None)
+    monkeypatch.setattr(main, "scan_progress", {"seen": 0, "media": 0})
+
+    def walk():
+        if batch:
+            return main._scan_batch_sync([str(paths[0]), str(tmp_path)], True)
+        return main._scan_dir_sync(str(tmp_path), True)
+
+    result = walk()
+    assert len(main.MatchRequest(files=result["files"]).files) == limit
+    assert result["skipped"] == 1
+    paths.append(tmp_path / "extra-film.mkv")
+    monkeypatch.setattr(main, "_file_entry", lambda p: pytest.fail("decorated oversized scan"))
+    with pytest.raises(ValueError, match="50,000"):
+        walk()
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_scan_overflow_has_no_partial_results(isolated, tmp_path, monkeypatch, batch):
+    monkeypatch.setattr(main, "MAX_BATCH_FILES", 2)
+    movie = tmp_path / "E10.mkv"
+    movie.touch()
+    (tmp_path / "E2.mkv").symlink_to(movie)
+    (tmp_path / "E3.mkv").touch()
+    (tmp_path / "sample.mkv").touch()
+    api = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
+    endpoint = "/api/scan-batch" if batch else "/api/scan"
+    body = {"paths": [str(tmp_path), str(movie)]} if batch else {"path": str(tmp_path)}
+    result = api.post(endpoint, json=body).json()
+    assert [Path(f["path"]).name for f in result["files"]] == ["E2.mkv", "E3.mkv"]
+    response = api.post(endpoint, json={**body, "include_extras": True})
+    assert response.status_code == 422
+    assert "subfolder" in response.json()["detail"] and "MB" in response.json()["detail"]
+    assert "files" not in response.json()

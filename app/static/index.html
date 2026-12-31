@@ -75,9 +75,8 @@
         <!-- ═══ API Key Banner (shown when TMDb key is missing) ═══ -->
         <div id="key-banner" class="key-banner hidden">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-            <span>No API keys configured — metadata lookup is disabled.
+            <span><span id="key-message">TMDb is not configured. TVmaze and MusicBrainz work without keys.</span>
                 <button id="banner-open-settings" class="banner-link">Open Settings</button>
-                to add your free TMDb key.
             </span>
             <button id="banner-dismiss" class="banner-dismiss" title="Dismiss">&times;</button>
         </div>
@@ -132,7 +131,7 @@
                     </label>
                     <div style="display:flex;gap:5px">
                         <input type="text" id="template" class="glass-input mono" style="flex:1;min-width:0"
-                               value="{name} ({year})/{name} ({year})" spellcheck="false">
+                               value="{name} ({year})/{name} ({year}){partN}" spellcheck="false">
                         <button id="template-save" class="glass-btn" title="Save current template as a preset" style="flex-shrink:0">Save</button>
                     </div>
                 </div>
@@ -178,7 +177,7 @@
                     <button class="preset-btn" data-template="{artist}/{album}/{track} - {title}" title="Music (organise into artist/album folders)">Music</button>
                     <span id="custom-presets"></span>
                 </div>
-                <div class="template-preview" id="template-preview" title="Live preview against the first file"></div>
+                <div class="template-preview" id="template-preview" title="Preview using the first selected file, first scanned file or an example"></div>
             </div>
         </section>
 

@@ -327,6 +327,7 @@ def test_a_position_the_order_does_not_mention_is_held_not_guessed():
     result = run_match(files=[anime_file(2)], datasource=SOURCE,
                        selected_show_id=SHOW_ID)["results"][0]
     assert result["matched"] is False
+    assert result["show_context"]["show_id"] == SHOW_ID
     assert "DVD order" in result["reason"]
     assert "aired order" in result["reason"]
 
@@ -1078,11 +1079,13 @@ def test_listing_and_previewing_never_change_the_order_in_use(grouped):
     assert list(episode_orders.for_show(SOURCE, SHOW_ID)["orders"]) == ["My order"]
 
 
-def test_a_per_file_choice_outranks_even_the_order_in_use(grouped, monkeypatch):
+def test_a_per_file_choice_outranks_even_the_order_in_use(grouped, monkeypatch, tmp_path):
     by_hand(activate=True)
-    file = {**disc_file(1, 1), "size": 5,
+    path = tmp_path / "Test.Show.S01E01.mkv"
+    path.write_bytes(b"video")
+    file = {**disc_file(1, 1), "path": str(path), "size": 5,
             "correction": {"datasource": SOURCE, "show_id": SHOW_ID,
-                           "positions": [[2, 2]], "size": 5}}
+                           "positions": [[2, 2]], "size": 5, "version": main.corrections.file_version(path.stat())}}
 
     sibling = {**disc_file(1, 1), "path": "/media/tv/second copy/Test.Show.S01E01.mkv"}
     result = run_match(files=[file, sibling], datasource=SOURCE,
@@ -1092,3 +1095,115 @@ def test_a_per_file_choice_outranks_even_the_order_in_use(grouped, monkeypatch):
 
     assert (chosen["metadata"]["season"], chosen["metadata"]["episode"]) == (2, 2)
     assert other["metadata"]["episode"] == 3                  # its sibling still follows the order
+
+
+def test_picking_a_show_preserves_the_title_hold_on_its_subtitle():
+    video = dict(explicit_file(2, 1), episode_title="Five")
+    subtitle = {**video, "filename": "Test Show.S02E01.srt",
+                "path": "/media/tv/Test Show.S02E01.srt"}
+    rows = run_match(files=[video, subtitle], datasource=SOURCE, selected_show_id=SHOW_ID)["results"]
+    by_path = {row["original"]: row for row in rows}
+    for row in rows:
+        assert row["pinned"] and row["decision"] == "review"
+        assert "title_position_conflict" in row["reason_codes"]
+    assert by_path[subtitle["path"]]["companion"] == video["path"]
+    assert "companion_held" in by_path[subtitle["path"]]["reason_codes"]
+
+
+@pytest.mark.parametrize("season,first,end,covered", [(1, 1, 2, False), (1, 2, 3, False),
+                                                       (1, 3, 4, False), (2, 2, 3, True)])
+def test_order_preview_checks_the_whole_run(grouped, season, first, end, covered):
+    file = dict(disc_file(season, first), episode_end=end)
+    preview = offered([file])["groups"][0]["preview"]
+    imported()
+    row = run_match(files=[file], datasource=SOURCE, selected_show_id=SHOW_ID)["results"][0]
+    assert row["matched"] is covered
+    assert preview["covered"] == int(covered)
+    if not covered:
+        assert preview["gaps"] == [f"S{season:02d}E{first:02d}-E{end:02d}"]
+
+
+def test_order_preview_duplicate_encodes_are_one_vote(grouped):
+    file = disc_file(1, 1, "Second Wind")
+    data = offered([file, dict(file, filename="another.mkv")])
+    assert data["groups"][0]["preview"]["title_agreements"] == 1
+    assert data["suggested"] is None
+
+
+def test_order_rematch_does_not_remember_a_title_or_override_local_conflicts(grouped, monkeypatch):
+    picks = []
+    monkeypatch.setattr(main, "_remember_pick", lambda *args: picks.append(args))
+    file = dict(disc_file(1, 1), provider_id_conflict=True)
+    row = run_match(files=[file], datasource=SOURCE, selected_show_id=SHOW_ID,
+                    order_rematch=True)["results"][0]
+    assert not picks and not row["pinned"]
+    assert "id_conflict" in row["reason_codes"]
+
+
+def test_order_rematch_keeps_a_conflicting_filename_id_held(grouped):
+    imported()
+    file = dict(disc_file(1, 1), provider_ids={"tmdb": 999999})
+    row = run_match(files=[file], datasource=SOURCE, selected_show_id=SHOW_ID,
+                    order_rematch=True)["results"][0]
+    assert "id_conflict" in row["reason_codes"]
+    assert row["decision"] != "confirmed"
+
+
+@pytest.mark.parametrize("invalid", [{"from_season": "unknown"}, {"from_episode": 1.5},
+                                     {"season": True}, {"episode": 2.7}])
+def test_invalid_position_rejected_before_order_write(invalid):
+    from fastapi.testclient import TestClient
+    from conftest import LOOPBACK_BASE_URL, LOOPBACK_CLIENT
+
+    dvd_order()
+    path = episode_orders.orders_file()
+    before = path.read_bytes()
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
+    row = {"from_season": 1, "from_episode": 1, "season": 1, "episode": 1, **invalid}
+    result = client.post("/api/episode-orders", json={
+        "name": "bad", "datasource": SOURCE, "show_id": SHOW_ID, "entries": [row]})
+    assert result.status_code == 400 and "entry 1" in result.json()["detail"]
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("bad", [{"version": "unknown"}, {"version": 1.2}, {"entries": 42}])
+def test_invalid_order_skipped_beside_active_map(bad):
+    order = dvd_order()
+    path = episode_orders.orders_file()
+    raw = json.loads(path.read_text())
+    show = raw[episode_orders.show_key(SOURCE, SHOW_ID)]
+    show["orders"]["bad"] = {**order, **bad}
+    path.write_text(json.dumps(raw))
+    before = path.read_bytes()
+    assert list(episode_orders.for_show(SOURCE, SHOW_ID)["orders"]) == ["DVD order"]
+    dvd_order()
+    assert any(p.read_bytes() == before for p in path.parent.glob("episode_orders.json.recovery-*"))
+
+
+def test_fractional_first_csv_position_is_not_a_header():
+    with pytest.raises(episode_orders.OrderError):
+        episode_orders.validate_entries(episode_orders.parse_csv("1,1.5,2\n2,1,3"))
+
+
+def test_future_order_schema_refuses_save():
+    dvd_order()
+    path = episode_orders.orders_file()
+    path.write_text('{"schema": 99, "shows": {}}')
+    with pytest.raises(episode_orders.OrderError):
+        dvd_order()
+    assert path.read_text() == '{"schema": 99, "shows": {}}'
+
+
+def test_indexed_order_is_job_local_and_preserves_position_priority():
+    episode_orders.save_order(SOURCE, SHOW_ID, "Mixed", [
+        {"from": "S00E01", "season": 0, "episode": 3},
+        {"from": "1", "season": 2, "episode": 1},
+    ], activate=True)
+    snapshot = episode_orders.OrderSnapshot()
+    indexed = snapshot.active_order(SOURCE, int(SHOW_ID))
+    raw = episode_orders.active_order(SOURCE, SHOW_ID)
+    for position in [(0, 1, 1), (None, 1, None), (3, 2, 1), (1, 1, None)]:
+        assert episode_orders.remap(indexed, *position) == episode_orders.remap(raw, *position)
+    episode_orders.activate(SOURCE, SHOW_ID, None)
+    assert snapshot.active_order(SOURCE, SHOW_ID) is indexed
+    assert episode_orders.OrderSnapshot().active_order(SOURCE, SHOW_ID) is None

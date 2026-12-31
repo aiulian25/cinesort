@@ -372,3 +372,227 @@ def test_an_ordinary_batch_reports_no_partials(library):
     counted = asyncio.run(main._rename_response(
         RenameAction.MOVE, "batch-1", results, [], [], False, None))
     assert (counted["success"], counted["partial"], counted["failed"]) == (1, 0, 0)
+
+
+@pytest.mark.parametrize("action", [RenameAction.COPY, RenameAction.REFLINK, RenameAction.HARDLINK])
+@pytest.mark.parametrize("change", ["replace", "edit", "remove", "unchanged"])
+def test_recovered_copy_undo_requires_surviving_source(library, monkeypatch, action, change):
+    import os
+    import shutil
+    from app.core import renamer
+
+    store, source, destination = library
+    # Exercise clone staging even on filesystems without native reflink.
+    monkeypatch.setattr(renamer, "_reflink_copy", shutil.copy2)
+    run(store, [{"original": str(source), "new_path": str(destination)}], action)
+    recovered = RenameHistory(store.history_file)
+    recovered.recover()
+    row, = recovered.get_recent(10)
+    if change == "replace":
+        other = source.with_suffix(".new")
+        other.write_bytes(b"x" * source.stat().st_size)
+        os.utime(other, ns=(source.stat().st_atime_ns, source.stat().st_mtime_ns))
+        other.replace(source)
+    elif change == "edit":
+        source.write_bytes(source.read_bytes() + b"edited")
+    elif change == "remove":
+        source.unlink()
+
+    before = destination.read_bytes()
+    original = source.read_bytes() if source.exists() else None
+    ok, message = recovered.undo(row.id)
+    assert ok == (change == "unchanged"), message
+    assert (source.read_bytes() if source.exists() else None) == original
+    if ok:
+        assert not destination.exists()
+        assert not recovered.undo(row.id)[0]
+    else:
+        assert destination.read_bytes() == before
+        assert not recovered.get_recent(10)[0].undone_at
+
+
+def test_replay_after_missing_saved_marker_is_idempotent(library, monkeypatch):
+    store, source, destination = library
+    store.journal.started("batch", "unknown", str(source), str(destination))
+    monkeypatch.setattr(store.journal, "saved", lambda batches: None)
+    assert store.recover()
+    assert not store.recover()
+    reopened = RenameHistory(store.history_file)
+    assert not reopened.recover()
+    assert [(e.id, e.action) for e in reopened.get_recent()] == [("unknown", "interrupted")]
+
+
+def test_replay_preserves_future_journal_lines(library):
+    store, source, destination = library
+    future = json.dumps({"v": 99, "batch": "later", "state": "planned"})
+    store.journal.path.write_text(future + "\n")
+    store.journal.started("batch", "unknown", str(source), str(destination))
+    assert store.recover()
+    assert future in store.journal.path.read_text()
+    assert not store.recover()
+
+
+def test_history_failure_after_move_reports_recovery(library, monkeypatch):
+    store, source, destination = library
+    monkeypatch.setattr(main, "history", store)
+
+    def fail(entries):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_save", fail)
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
+    response = client.post("/api/rename", json={
+        "operations": [{"original": str(source), "new_path": str(destination)}],
+        "action": "move"})
+    assert response.status_code == 507
+    assert "recovery" in response.json()["detail"].lower()
+    assert destination.exists() and not source.exists()
+    reopened = RenameHistory(store.history_file)
+    assert reopened.recover()
+    assert not reopened.recover()
+    assert len(reopened.get_recent()) == 1 and reopened.get_recent()[0].success
+
+
+def test_incomplete_terminal_record_keeps_the_unknown_outcome(library):
+    store, source, destination = library
+    store.journal.started("batch", "unknown", str(source), str(destination))
+    store.journal._append({"batch": "batch", "state": COMMITTED, "op": "unknown",
+                           "entry": {"id": "unknown"}})
+    store.recover()
+    assert [(e.id, e.action) for e in store.get_recent()] == [("unknown", "interrupted")]
+
+
+def test_repeated_terminal_lines_produce_one_history_entry(library):
+    store, source, destination = library
+    _, entries = run(store, [{"original": str(source), "new_path": str(destination)}])
+    store.journal.finished("batch-1", entries[0])
+    assert store.recover()
+    assert not store.recover()
+    assert [e.id for e in store.get_recent()] == [entries[0].id]
+
+
+def upgrade_operation(source, destination):
+    from app.core.renamer import replacement_review
+
+    destination.parent.mkdir(exist_ok=True)
+    destination.write_bytes(b"previous")
+    return {"original": str(source), "new_path": str(destination), "replace_existing": True,
+            "replacement_review": replacement_review(source, destination, RenameAction.MOVE)}
+
+
+@pytest.mark.parametrize("phase", ["park", "restore", "art"])
+@pytest.mark.parametrize("boundary", ["before", "after", "recorded"])
+def test_secondary_moves_have_durable_boundaries(library, monkeypatch, phase, boundary):
+    store, source, destination = library
+    if phase == "art":
+        source = source.rename(source.with_suffix(".flac"))
+        destination = destination.with_suffix(".flac")
+        (source.parent / "cover.jpg").write_bytes(b"cover")
+        (source.parent / "front.jpg").write_bytes(b"front")
+        op = {"original": str(source), "new_path": str(destination)}
+    else:
+        op = upgrade_operation(source, destination)
+    if phase == "restore":
+        def fail(*args):
+            raise OSError("failed incoming move")
+        monkeypatch.setattr(main.shutil, "move", fail)
+
+    class PowerLoss(BaseException):
+        pass
+
+    append = store.journal._append
+
+    def interrupt(record):
+        entry = record.get("entry", record)
+        orig = entry.get("original", "")
+        selected = {"park": orig == str(destination), "restore": ".replaced-" in orig,
+                    "art": orig.endswith("cover.jpg")}[phase]
+        if selected and "entry" in record and boundary == "after":
+            raise PowerLoss
+        append(record)
+        if selected and ((boundary == "before" and record["state"] == STARTED)
+                         or (boundary == "recorded" and "entry" in record)):
+            raise PowerLoss
+
+    monkeypatch.setattr(store.journal, "_append", interrupt)
+    with pytest.raises(PowerLoss):
+        run(store, [op])
+    reopened = RenameHistory(store.history_file)
+    assert reopened.recover() and not reopened.recover()
+    rows = reopened.get_recent()
+    assert len(rows) == len({r.id for r in rows}) == (3 if phase == "restore" else 2)
+    related = next(r for r in rows if r.original != str(source) and
+                   (phase != "restore" or ".replaced-" in r.original))
+    assert related.success == (boundary == "recorded")
+    if not related.success:
+        assert related.action == "interrupted"
+        assert not reopened.undo(related.id)[0]
+    assert Path(related.destination).exists() == (boundary != "before")
+    if phase == "art":
+        assert (source.parent / "front.jpg").read_bytes() == b"front"
+    if phase == "restore" and boundary == "recorded":
+        assert next(r for r in rows if r.original == str(destination)).undone_at
+
+
+def test_recovered_upgrade_undo_order(library):
+    store, source, destination = library
+    run(store, [upgrade_operation(source, destination)])
+    assert store.recover()
+    rows = store.get_recent()
+    assert [r.original for r in rows] == [str(source), str(destination)]
+    outcomes = store.undo_batch("batch-1")
+    assert [r["success"] for r in outcomes] == [True, True]
+    assert source.read_bytes() == b"movie bytes" and destination.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("failure", ["park_start", "park_finish", "art_start", "art_finish", "track_finish"])
+def test_recording_failure_stops_secondary_work(library, monkeypatch, failure):
+    store, source, destination = library
+    source = source.rename(source.with_suffix(".flac"))
+    destination = destination.with_suffix(".flac")
+    cover = source.parent / "cover.jpg"
+    front = source.parent / "front.jpg"
+    cover.write_bytes(b"cover")
+    front.write_bytes(b"front")
+    upgrading = failure.startswith("park")
+    op = (upgrade_operation(source, destination) if upgrading else
+          {"original": str(source), "new_path": str(destination)})
+    append = store.journal._append
+
+    def full(record):
+        row = record.get("entry", record)
+        if "original" in row:
+            which = {str(source): "track", str(destination): "park", str(cover): "art"}
+            label = which.get(row["original"], "") + ("_finish" if "entry" in record else "_start")
+            if label == failure:
+                raise OSError(errno.ENOSPC, "journal full")
+        append(record)
+
+    monkeypatch.setattr(store.journal, "_append", full)
+    results, entries = run(store, [op])
+    assert "could not record" in results[-1]["error"]
+    assert front.read_bytes() == b"front"
+    assert source.exists() == upgrading
+    assert cover.exists() == (failure != "art_finish")
+    if failure == "park_finish":
+        assert not destination.exists()
+        assert Path(entries[0].destination).read_bytes() == b"previous"
+    elif failure == "park_start":
+        assert destination.read_bytes() == b"previous"
+    else:
+        assert destination.read_bytes() == b"movie bytes"
+    store.add_batch(entries)
+    assert not store.recover()
+    assert len(store.get_recent()) == len(entries)
+
+
+def test_history_limit_retains_only_recorded_part_of_upgrade(library):
+    store, source, destination = library
+    results, entries = run(store, [upgrade_operation(source, destination)])
+    later = [HistoryEntry(id=f"later-{i}", timestamp="t", action="test",
+                          original="a", destination="b", success=True) for i in range(999)]
+    store.add_batch(entries + later)
+    assert len(store.get_recent(2000)) == 1000
+    assert [r["id"] for r in store.undo_batch("batch-1")] == [entries[1].id]
+    assert source.read_bytes() == b"movie bytes"
+    assert Path(results[0]["parked"]).read_bytes() == b"previous"

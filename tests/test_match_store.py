@@ -15,6 +15,7 @@ import json
 import stat
 import sys
 from datetime import datetime, timedelta
+from itertools import permutations
 from pathlib import Path
 
 import pytest
@@ -181,6 +182,9 @@ def test_activating_an_episode_order_afterwards_invalidates_what_was_stored(libr
 @pytest.mark.parametrize("hint", [
     {"provider_ids": {"tmdb": 999}},                 # the name now carries another id
     {"season": 4, "episode": 9},                     # its own numbers say otherwise
+    {"season": None, "episode": 99},
+    {"season": 99, "episode": None},
+    {"season": 1, "episode": 1, "episode_end": 2},
     {"media_type": "movie"},                         # it no longer reads as an episode
 ])
 def test_a_file_that_now_says_something_else_about_itself_is_looked_up(library, monkeypatch, hint):
@@ -233,7 +237,8 @@ def test_a_correction_outranks_the_store(library, monkeypatch):
     provider_cache.clear()
     files = scan(show)
     files[0]["correction"] = {"datasource": "tmdb", "show_id": "1396",
-                              "positions": [[2, 1]], "size": files[0]["size"]}
+                              "positions": [[2, 1]], "size": files[0]["size"],
+                              "version": files[0]["file_version"]}
 
     rows = {row["filename"]: row for row in match(files)}
 
@@ -622,3 +627,114 @@ def test_look_up_again_forgets_a_file_reached_by_another_path(library, monkeypat
 
     assert removed == {"removed": 1}
     assert list(reused_by_name(match(scan(elsewhere))).values()) == [False, True, True]
+
+
+@pytest.mark.parametrize("change", [
+    {"episode": 2}, {"season": 1}, {"episode_end": 2}, {"show_id": 9},
+    {"episode_order": {"name": "DVD", "version": 1}}, {"show": None},
+])
+def test_moved_identity_conflicts_are_permanent_in_any_order(change):
+    first = dict(show="Orbit", show_id=5, season=0, episode=1)
+    second = {**first, **change}
+    for claims in ((first, second), (first, second, first), (first, second, dict(first, episode=3))):
+        rows = [record(f"/{i}/A.mkv", **claim) for i, claim in enumerate(claims)]
+        for ordering in permutations(rows):
+            entries = {r["path"]: dict(r, language="") for r in ordering}
+            index = match_store.by_identity(entries)
+            fp = rows[0]["fingerprint"]
+            assert match_store.find(entries, index, "/new/A.mkv", fp, "") is None
+            for path, entry in entries.items():
+                assert match_store.find(entries, index, path, fp, "") is entry
+
+
+def test_only_complete_compatible_positions_can_move():
+    for episode in (None, 1):
+        entries = {str(i) + "/A.mkv": dict(record(show="Orbit", show_id=5, season=0,
+                                                episode=episode), language="") for i in range(2)}
+        assert bool(match_store.by_identity(entries)) == (episode == 1)
+
+
+def test_replaced_file_cannot_borrow_another_paths_pin():
+    old = dict(record(size=12), language="")
+    other = dict(record(size=13), language="")
+    entries = {"/a/A.mkv": old, "/b/A.mkv": other}
+    index = match_store.by_identity(entries)
+    assert match_store.find(entries, index, "/a/A.mkv", other["fingerprint"], "") is None
+    assert match_store.find(entries, index, "/new/A.mkv", other["fingerprint"], "") is other
+
+
+@pytest.mark.parametrize("invalid", [{"size": None}, {"kind": None}, {"mtime_ns": "1"}])
+def test_partial_versions_do_not_pin_a_moved_file(invalid):
+    entry = dict(record(), language="")
+    entry["fingerprint"].update(invalid)
+    assert not match_store.by_identity({"/a/A.mkv": entry})
+
+
+def test_aware_timestamp_survives_beside_invalid_fingerprint():
+    match_store.remember([record("/a"), record("/b")], "")
+    path = match_store.store_file()
+    raw = json.loads(path.read_text())
+    raw["entries"]["/a"]["saved"] = datetime.now().astimezone().isoformat()
+    raw["entries"]["/b"]["fingerprint"]["mtime_ns"] = "123"
+    path.write_text(json.dumps(raw))
+    before = path.read_bytes()
+    assert list(match_store.load()) == ["/a"]
+    assert match_store.remember([record("/c")], "") == 1
+    assert any(p.read_bytes() == before for p in path.parent.glob("matches.json.recovery-*"))
+
+
+@pytest.mark.parametrize("schema", [2, "2", True, 1.5])
+def test_unknown_schema_without_entries_stays_intact(schema):
+    path = match_store.store_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"schema": schema, "rows": []}))
+    before = path.read_bytes()
+    assert match_store.remember([record()], "") == 0
+    assert path.read_bytes() == before
+
+
+def test_failed_recovery_copy_blocks_rewrite(monkeypatch):
+    from app.core import config
+    path = match_store.store_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"truncated")
+
+    def full(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(config.tempfile, "mkstemp", full)
+    assert match_store.remember([record()], "") == 0
+    assert path.read_bytes() == b"truncated"
+
+
+def test_legacy_missing_timestamp_remains_manageable_but_never_reusable():
+    old = record()
+    old["fingerprint"].pop("mtime_ns")
+    assert match_store.remember([old], "") == 1
+    entries = match_store.load()
+    assert list(entries) == [old["path"]]
+    assert not match_store.by_identity(entries)
+    assert not match_store.usable(entries[old["path"]], old["fingerprint"], "")
+    assert match_store.clear() == 1
+
+
+def test_order_snapshot_is_read_once_per_job_in_worker(library, monkeypatch):
+    import threading
+
+    show = organize(library)
+    files = scan(show)
+    reads = []
+    load = episode_orders.load
+
+    def count(**kwargs):
+        reads.append(threading.current_thread())
+        return load(**kwargs)
+
+    monkeypatch.setattr(episode_orders, "load", count)
+    assert all(row.get("reused") for row in match(files))
+    assert len(reads) == 1 and reads[0] is not threading.current_thread()
+    episode_orders.save_order("tmdb", "1396", "DVD",
+                              [{"from": "S01E01", "season": 1, "episode": 2}], activate=True)
+    reads.clear()
+    assert not any(row.get("reused") for row in match(files))
+    assert len(reads) == 1 and reads[0] is not threading.current_thread()

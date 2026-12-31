@@ -112,7 +112,8 @@ def test_a_txxx_frame_keeps_its_value_rather_than_its_description(tmp_path):
     treating that NUL as a multi-value separator threw the value away."""
     payload = b"\x03" + b"MusicBrainz Release Track Id\x00" + RECORDING_ID.encode()
     tags = read_tags(id3(tmp_path / "a.mp3", [("TXXX", payload)]))
-    assert tags["musicbrainz_recording_id"] == RECORDING_ID
+    assert tags["musicbrainz_release_track_id"] == RECORDING_ID
+    assert "musicbrainz_recording_id" not in tags
 
 
 def test_a_ufid_frame_is_read_only_for_musicbrainz(tmp_path):
@@ -461,3 +462,31 @@ def test_the_length_reaches_the_scan_entry_with_the_other_tags(tmp_path):
     entry = main._file_entry(path)
 
     assert entry["tags"]["duration_ms"] == 200000
+
+
+@pytest.mark.parametrize("order", ["TR", "RT", "T", "R"])
+def test_picard_frame_identity_reaches_lookup(tmp_path, monkeypatch, order):
+    import asyncio
+    track = "cafecafe-1111-4444-8888-aaaaaaaaaaaa"
+    frames = {"T": ("TXXX", b"\x03MusicBrainz Release Track Id\x00" + track.encode()),
+              "R": ("UFID", b"http://musicbrainz.org\x00" + RECORDING_ID.encode())}
+    path = id3(tmp_path / "01.mp3", [frames[key] for key in order])
+    entry = main._file_entry(path)
+    tags = entry["tags"]
+    assert tags.get("musicbrainz_release_track_id") == (track if "T" in order else None)
+    assert tags.get("musicbrainz_recording_id") == (RECORDING_ID if "R" in order else None)
+    calls = []
+
+    async def lookup(identifier):
+        calls.append(identifier)
+
+    async def search(*args):
+        return []
+
+    monkeypatch.setattr(main.mb, "lookup_recording", lookup)
+    monkeypatch.setattr(main.mb, "search_recording", search)
+    monkeypatch.setattr(main, "cached", lambda key, factory: factory())
+    for source in (entry, dict(entry, tags={"musicbrainz_recording_id": track})):
+        calls.clear()
+        asyncio.run(main._match_files_impl(main.MatchRequest(files=[source]), progress={}))
+        assert calls == ([RECORDING_ID] if "R" in order else [])

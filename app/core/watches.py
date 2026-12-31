@@ -17,6 +17,7 @@ always accepted arbitrary absolute destinations, and the real boundary is the
 process user's filesystem permissions (PUID/PGID + mounted volumes in Docker).
 """
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -50,7 +51,7 @@ def _clamped_confidence(value) -> Optional[float]:
         return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(number):
         return None
@@ -65,7 +66,19 @@ def _clean(entry, check_fs: bool) -> Optional[dict]:
     """Normalized watch dict, or None when the entry is unusable."""
     if not isinstance(entry, dict):
         return None
-    folder = str(entry.get("folder") or "").strip()
+    if any(not isinstance(entry.get(key), str)
+           for key in ("folder", "template", "datasource", "action")):
+        return None
+    if entry.get("output_dir") is not None and not isinstance(entry["output_dir"], str):
+        return None
+    types = entry.get("media_types")
+    if types is not None:
+        if not isinstance(types, list):
+            return None
+        types = [t for t in types if t in ALLOWED_MEDIA_TYPES]
+        if not types:
+            return None
+    folder = entry["folder"].strip()
     template = str(entry.get("template") or "").strip()
     ds = entry.get("datasource")
     action = entry.get("action")
@@ -98,10 +111,7 @@ def _clean(entry, check_fs: bool) -> Optional[dict]:
         "include_extras": bool(entry.get("include_extras", False)),
         # None = follow the global review threshold.
         "min_confidence": _clamped_confidence(entry.get("min_confidence")),
-        # None = every type. An empty list means the same thing: a rule that
-        # matches nothing is a broken rule, not an intent.
-        "media_types": [t for t in (entry.get("media_types") or [])
-                        if t in ALLOWED_MEDIA_TYPES] or None,
+        "media_types": types,  # Absent or null is the legacy all-types rule.
     }
 
 
@@ -132,6 +142,10 @@ def save_watches(entries: list) -> list:
         raise ValueError(f"At most {MAX_WATCHES} watch folders are supported")
     cleaned = []
     for i, e in enumerate(entries):
+        if isinstance(e, dict) and e.get("media_types") is not None:
+            types = e["media_types"]
+            if not isinstance(types, list) or not types or any(t not in ALLOWED_MEDIA_TYPES for t in types):
+                raise ValueError(f"Watch #{i + 1}: choose at least one supported media type")
         v = _clean(e, check_fs=True)
         if v is None:
             raise ValueError(
@@ -146,3 +160,15 @@ def save_watches(entries: list) -> list:
     tmp.write_text(json.dumps(cleaned, indent=2), encoding="utf-8")
     tmp.replace(f)
     return cleaned
+
+
+def rule_key(rule: dict) -> str:
+    """Stable across reload and reordering, fresh when the rule's intent changes."""
+    types = sorted(set(rule.get("media_types") or ALLOWED_MEDIA_TYPES))
+    normalized = json.dumps({**rule, "media_types": types}, sort_keys=True)
+    return hashlib.sha256(normalized.encode()).hexdigest()
+
+
+def enabled_rules(rules: list) -> list:
+    """One observation per distinct enabled rule per poll."""
+    return list({rule_key(w): w for w in rules if w.get("enabled", True)}.values())

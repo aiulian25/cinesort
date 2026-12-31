@@ -125,7 +125,7 @@ def test_part_token_renders_and_collapses():
 def test_two_parts_of_one_film_get_distinct_paths():
     """The whole point: identical bindings apart from the part number must no
     longer produce identical destinations."""
-    template = "{n} ({y})/{n} ({y}){partN}"
+    template = TEMPLATES["movie"]
     first = apply_template(template, {"n": "Movie", "y": 2010, "partN": " - Part 1"})
     second = apply_template(template, {"n": "Movie", "y": 2010, "partN": " - Part 2"})
     assert first != second
@@ -488,3 +488,21 @@ def test_a_range_is_rendered_only_when_it_runs_forwards(episode, episode_end, ex
     from app.core.formatter import format_sxe
 
     assert format_sxe(1, episode, episode_end) == expected
+
+
+def test_default_split_suffix_survives_long_movie_title():
+    bindings = {"n": "界" * 100, "y": 2010, "partN": " - Part 2"}
+    path = build_new_path(SOURCE, TEMPLATES["movie"], bindings)
+    assert path.name.endswith(" - Part 2.mkv")
+    assert len(path.name.encode()) <= MAX_NAME_BYTES
+    assert not build_new_path(SOURCE, "{n}", bindings).name.endswith(" - Part 2.mkv")
+
+
+def test_disc_preview():
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
+    for total, folder in [(1, ""), (2, "Disc 1/"), ("bad", "")]:
+        sample = {"media_type": "music", "track": 4, "title": "Orbit",
+                  "tags": {"album_artist": "Nova", "disc": 1, "disc_total": total}}
+        response = client.post("/api/preview-template", json={
+            "template": "{albumartist}/{discN}{track} - {title}", "sample": sample})
+        assert response.json()["preview"] == f"Nova/{folder}04 - Orbit"

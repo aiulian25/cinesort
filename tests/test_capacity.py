@@ -389,3 +389,31 @@ def test_the_cost_of_one_operation_is_what_it_was_without_a_forecast(library):
         capacity.SAME_DEVICE_FREE, 0)
     assert capacity.operation_cost(source, target / "a.mkv", "copy", GIGABYTE) == (
         capacity.WRITES_BYTES, GIGABYTE)
+
+
+@pytest.mark.parametrize("second", [1, 2, None])
+def test_space_is_spent_once_per_known_device(library, monkeypatch, second):
+    monkeypatch.setattr(capacity, "free_space", lambda folder: (100, 200, folder))
+    monkeypatch.setattr(capacity, "device_of", lambda folder: 1 if folder.name == "a" else second)
+    rows = [operation(library / name, library / name / "out", 70) for name in ("a", "b")]
+    report = capacity.forecast(rows, "copy")
+    assert len(report["destinations"]) == 2
+    if second == 1:
+        [device] = report["devices"]
+        assert device["bytes_needed"] == 140 and device["fits"] is False
+    else:
+        assert len(report["devices"]) == 2
+        assert report["devices"][0]["fits"] is True
+        assert report["devices"][1]["fits"] is (True if second else None)
+
+
+def test_unknown_cost_and_keeplink(library, monkeypatch):
+    row = operation(library / "missing", library / "library" / "out", None)
+    report = capacity.forecast([row], "copy")
+    assert report["destinations"][0]["fits"] is None
+    assert report["devices"][0]["fits"] is None
+    row["size"] = 100
+    assert capacity.forecast([row], "keeplink")["bytes_needed"] == 0
+    counted_devices(monkeypatch, {str(library / "library"): 999})
+    assert capacity.forecast([row], "keeplink")["bytes_needed"] == 100
+    assert capacity.forecast([row], "test")["bytes_needed"] == 0

@@ -17,13 +17,17 @@ import argparse
 import json
 import os
 import platform
-import shutil
 import statistics
 import subprocess
 import sys
 import tempfile
 from collections import Counter
 from pathlib import Path
+
+from tests._isolation import bootstrap, check_offline
+
+if __name__ == "__main__":
+    bootstrap()
 
 from . import workloads
 
@@ -86,17 +90,21 @@ def _stage_summary(samples: list) -> dict:
 def measure(name: str, workdir: Path, repetitions: int, latency: float) -> dict:
     """One warmup and `repetitions` measured runs of one workload."""
     runs = []
-    for attempt in range(repetitions + 1):
-        root = workdir / name / f"run-{attempt}"
-        runs.append(workloads.run(name, root, latency))
-        shutil.rmtree(root)
+    workdir.mkdir(parents=True, exist_ok=True)
+    for _ in range(repetitions + 1):
+        with tempfile.TemporaryDirectory(dir=workdir, prefix="sample-") as sample:
+            runs.append(workloads.run(name, Path(sample), latency))
     measured = runs[1:]
     first = runs[0]
     deterministic = all(
+        run["stages"].keys() == first["stages"].keys() and
         (run["counts"], run["peak_in_flight"], run["decisions"])
         == (first["counts"], first["peak_in_flight"], first["decisions"]) for run in runs)
     _function, sizes, _small, cache_state = workloads.WORKLOADS[name]
     history = BASELINE["workloads"][name]
+    if not deterministic:
+        return {"sizes": sizes, "cache_state": cache_state, "deterministic": False,
+                "runs": runs, "stages": {}, "historical": history["historical"], "since": history["since"]}
     return {
         "sizes": sizes,
         "cache_state": cache_state,
@@ -122,6 +130,12 @@ def summary(report: dict) -> str:
     for name, result in report["workloads"].items():
         lines.append(f"{name}  [{result['cache_state']}]"
                      + ("" if result["deterministic"] else "  ** NOT DETERMINISTIC **"))
+        if not result["deterministic"]:
+            for i, run in enumerate(result["runs"]):
+                label = f"run {i}" if i else "warmup"
+                lines.append(f"    {label}: counts={run['counts']}, peak={run['peak_in_flight']}, "
+                             f"decisions={dict(Counter(row[1] for row in run['decisions']))}")
+            continue
         for stage, numbers in result["stages"].items():
             p95 = f", p95 {numbers['p95_ms']} ms" if "p95_ms" in numbers else ""
             lines.append(f"    {stage}: median {numbers['median_ms']} ms "
@@ -152,16 +166,15 @@ def main(argv=None) -> int:
     if args.repeat < MIN_REPETITIONS:
         parser.error(f"--repeat must be at least {MIN_REPETITIONS}")
 
-    workdir = Path(args.workdir) if args.workdir else Path(tempfile.mkdtemp(prefix="cinesort-bench-"))
-    workdir.mkdir(parents=True, exist_ok=True)
-    report = {"environment": environment(workdir, args.repeat, args.latency_ms), "workloads": {}}
-    try:
+    parent = Path(args.workdir).resolve() if args.workdir else None
+    if parent is not None:
+        parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=parent, prefix="cinesort-bench-") as directory:
+        workdir = Path(directory)
+        report = {"environment": environment(workdir, args.repeat, args.latency_ms), "workloads": {}}
         for name in args.workload or list(workloads.WORKLOADS):
             report["workloads"][name] = measure(name, workdir, args.repeat,
                                                 args.latency_ms / MILLISECONDS)
-    finally:
-        if not args.workdir:
-            shutil.rmtree(workdir, ignore_errors=True)
 
     if args.out:
         Path(args.out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -170,4 +183,6 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    result = main()
+    check_offline()
+    sys.exit(result)

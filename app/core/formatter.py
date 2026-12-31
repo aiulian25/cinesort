@@ -12,7 +12,7 @@ from typing import Optional, Any
 # Default templates, in the layout Plex, Jellyfin and Kodi expect
 TEMPLATES = {
     "series": "{n}/Season {s}/{n} - {s00e00} - {t}",
-    "movie": "{n} ({y})/{n} ({y})",
+    "movie": "{n} ({y})/{n} ({y}){partN}",
     "music": "{artist}/{album}/{track} - {title}",
     "anime": "{n}/{n} - {absolute} - {t}",
 }
@@ -93,9 +93,7 @@ KNOWN_TOKENS = frozenset(t["name"] for t in TOKENS)
 
 _TOKEN_RE = re.compile(r'\{(\w+)\}')
 
-# The ONE token whose value is allowed to add a directory level, because that
-# is what it is for: {collectionN} is "Iron Man Collection/" precisely so a
-# franchise film nests one folder deeper. Every other token carries text.
+# Only these two bindings can add a folder (franchise or disc).
 PATH_TOKENS = frozenset({"collectionN", "discN"})
 
 # A slash inside a VALUE is part of a name, not structure. Metadata was
@@ -229,6 +227,20 @@ def truncate_component(name: str, reserve: int = 0) -> str:
     return raw[:budget].decode("utf-8", errors="ignore").rstrip(". ")
 
 
+def validate_components(path: Path) -> None:
+    if any(len(part.encode("utf-8")) > MAX_NAME_BYTES for part in path.parts):
+        raise ValueError(f"Each folder and filename must fit in {MAX_NAME_BYTES} UTF-8 bytes.")
+
+
+def with_marker(path: Path, marker: str, tag: str = "") -> Path:
+    """Reserve the marker, optional subtitle tag and extension before cutting."""
+    tail = tag + marker + path.suffix
+    stem = truncate_component(path.stem.removesuffix(tag), reserve=len(tail.encode("utf-8")))
+    if not stem:
+        raise ValueError(f"Filename suffix and extension leave no room in {MAX_NAME_BYTES} bytes.")
+    return path.with_name(stem + tail)
+
+
 def build_new_path(
     original: Path,
     template: str,
@@ -262,7 +274,15 @@ def build_new_path(
     # Directory components are truncated too: a long {n} folder would fail
     # mkdir with the same error.
     parts[:-1] = [truncate_component(p) for p in parts[:-1]]
-    parts[-1] = truncate_component(parts[-1], reserve=len(ext.encode("utf-8"))) + ext
+    # Keep a terminal part marker distinct even when a long title is cut.
+    film_default = template in (TEMPLATES["movie"], "{name} ({year})/{name} ({year}){partN}")
+    marker = bindings.get("partN") if film_default else ""
+    if not (isinstance(marker, str) and re.fullmatch(r" - Part [0-9]{1,9}", marker)
+            and parts[-1].endswith(marker)):
+        marker = ""
+    tail = marker + ext
+    parts[-1] = truncate_component(parts[-1].removesuffix(marker),
+                                   reserve=len(tail.encode("utf-8"))) + tail
 
     base = output_dir if output_dir else original.parent
     return base.joinpath(*parts)

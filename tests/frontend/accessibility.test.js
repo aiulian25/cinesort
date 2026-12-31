@@ -56,6 +56,9 @@ class Element {
     addEventListener(type, cb) {
         this.listeners.set(type, [...(this.listeners.get(type) || []), cb]);
     }
+    removeEventListener(type, cb) {
+        this.listeners.set(type, (this.listeners.get(type) || []).filter(fn => fn !== cb));
+    }
     dispatch(type, props = {}) {
         return Promise.all((this.listeners.get(type) || []).map(cb => cb({
             target: this, preventDefault() {}, stopPropagation() {}, ...props,
@@ -84,6 +87,9 @@ class Element {
     remove() {}
 }
 
+const markup = fs.readFileSync(path.join(__dirname, '../../app/static/index.html'), 'utf8');
+const staticIds = new Set([...markup.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]));
+
 function app() {
     const elements = new Map(), timeouts = new Map();
     const requests = [];
@@ -100,7 +106,7 @@ function app() {
     };
     const document = Object.assign(new Element(), {
         body: new Element(), documentElement: new Element(),
-        getElementById: id => ids.get(id) || el(id),
+        getElementById: id => ids.get(id) || (staticIds.has(id) ? el(id) : null),
         querySelector: () => null,
         querySelectorAll: () => [],
         createElement: tag => new Element(tag.toUpperCase()),
@@ -139,7 +145,7 @@ function app() {
             openModal, closeModal, openDialog, closeDialog, dialogIsOpen,
             announce, status, statusDone, statusHide, confirmDialog,
             moveRowFocus, keyboardRemap, remapRows, focusRow,
-            leftRowHtml, rightRowHtml, drawRows,
+            leftRowHtml, rightRowHtml, drawRows, renderWatchesCard,
             dialogs() { return openDialogs; },
             focusedRow() { return focusedIdx; },
             remapSource() { return remapSource; },
@@ -378,11 +384,14 @@ const READABLE = [
     ['--txt', ['--surface-1', '--surface-2', '--canvas']],
     ['--txt2', ['--surface-1', '--surface-2', '--canvas']],
     ['--txt3', ['--surface-1', '--surface-2', '--surface-3', '--canvas']],
-    ['--row-dim', ['--surface-1', '--canvas']],
+    ['--row-dim', ['--surface-1', '--surface-2', '--canvas']],
+    ['--canvas', ['--red']],
     ['--green', ['--surface-1']],
     ['--amber', ['--surface-1']],
     ['--red', ['--surface-1']],
     ['--info', ['--surface-1']],
+    ['--accent-text', ['--surface-1', '--surface-2', '--surface-3', '--canvas']],
+    ['--on-accent', ['--accent', '--accent-hover', '--accent-active']],
 ];
 
 for (const [name, theme] of Object.entries(themes())) {
@@ -544,4 +553,89 @@ test('keyboard remap works between a row on the page and one that was scrolled a
 
     assert.equal(a.matches()[0].metadata.title, 'T300');
     assert.equal(a.matches()[300].metadata.title, 'T0');
+});
+
+test('Enter and Space activate only the focused confirmation button over a modal', async () => {
+    for (const key of ['Enter', ' ']) {
+        for (const cancel of [true, false]) {
+            const a = app();
+            openedModal(a);
+            const opener = a.document.activeElement;
+            const overlay = a.el('confirm-overlay');
+            overlay.ownerDocument = a.document;
+            overlay.ownerIds = a.ids;
+            const query = overlay.querySelector.bind(overlay);
+            overlay.querySelector = selector => selector === '.confirm-msg' ? new Element() : query(selector);
+            const answer = a.confirmDialog('Confirm?', { danger: true });
+            if (cancel) await a.key('Tab');
+            const target = a.document.activeElement;
+            assert.equal(target.id, cancel ? 'confirm-cancel' : 'confirm-ok');
+            let prevented = false;
+            await a.key(key, { target, preventDefault() { prevented = true; } });
+            // The browser dispatches click only if native activation was allowed.
+            assert.equal(prevented, false);
+            await target.dispatch('click');
+            assert.equal(await answer, !cancel);
+            assert.equal(a.document.activeElement, opener);
+            assert.equal(a.dialogs().length, 1);
+        }
+    }
+});
+
+test('clearing every media type explains the problem without saving a wider rule', async () => {
+    const a = app();
+    a.route(req => ({ body: req.url === '/api/watches' ? { watches: [{ folder: '/media' }] } : {} }));
+    a.el('watches-card-slot');  // normally supplied by the Settings dialog
+    await a.renderWatchesCard();
+    const walk = el => [el, ...el.children.flatMap(walk)];
+    const controls = walk(a.el('watches-card-slot'));
+    const boxes = controls.filter(el => el.dataset.mediaType);
+    assert.equal(boxes.length, 3);
+    boxes.forEach(el => { el.checked = false; });
+    await controls.find(el => el.textContent === 'Save watches').dispatch('click');
+    assert.ok(controls.some(el => /at least one media type/.test(el.textContent)));
+    assert.ok(!a.requests.some(req => req.url === '/api/watches' && req.method === 'POST'));
+});
+
+test('keyboard actions stay on the selected file and Escape returns to its row', async () => {
+    const a = app();
+    a.rows();
+    a.focusRow(1);
+    const option = new Element();
+    option.ownerDocument = a.document;
+    option.scrollIntoView = () => {};
+    a.el('left-list').querySelector = () => option;
+    await a.key('F10', { shiftKey: true });
+    const menu = a.document.body.children.find(el => el.className?.includes('context-menu'));
+    assert.ok(menu);
+    for (const act of ['episode', 'inspect', 'copy']) assert.match(menu.innerHTML, new RegExp('<button[^>]+data-act="' + act + '"'));
+    assert.equal(a.document.activeElement, menu.children[0]);
+    await a.key('ArrowDown');
+    assert.equal(a.document.activeElement, menu.children[1]);
+    await a.key("Delete");
+    assert.equal(a.removedCount(), 3);
+    await a.key("Tab", { shiftKey: true });
+    assert.equal(a.document.activeElement, menu.children[0]);
+    await a.key('Escape');
+    assert.equal(a.document.activeElement, option);
+    assert.equal(a.focusedRow(), 1);
+    await a.key('ContextMenu');
+    a.rows(['new', 'replacement']);
+    const item = menu.children[0];
+    item.dataset.act = 'remove';
+    item.closest = () => item;
+    await menu.dispatch('click', { target: item });
+    assert.equal(a.removedCount(), 2);
+});
+
+test('music menu exposes release and inspection while keeping desktop reveal disabled', async () => {
+    const a = app();
+    a.setRows([{ path: '/track.mp3', filename: 'track.mp3', media_type: 'music' }], [], [0]);
+    a.focusRow(0);
+    await a.key('ContextMenu');
+    const menu = a.document.body.children.find(el => el.className?.includes('context-menu'));
+    for (const act of ['release', 'identify', 'inspect']) {
+        assert.match(menu.innerHTML, new RegExp('<button[^>]+data-act="' + act + '"'));
+    }
+    assert.match(menu.innerHTML, /<button[^>]+disabled[^>]*>📁 Show in folder/);
 });

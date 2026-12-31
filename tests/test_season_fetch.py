@@ -384,6 +384,8 @@ def test_an_episode_past_the_end_of_its_season_is_not_matched(match):
     result = match(OutageTMDb(), season=2, episode=7)
 
     assert result["matched"] is False
+    assert result["metadata"] is None and result["show_context"] == {
+        "show_id": "7", "show": "Anime Show", "datasource": "tmdb"}
     assert result["reason_codes"] == [decision.EPISODE_MISSING]
     assert result["reason"] == "S02E07 is not in 'Anime Show': season 2 ends at episode 2."
 
@@ -411,6 +413,7 @@ def test_a_season_that_failed_to_load_is_named_as_that_and_not_as_a_missing_epis
     absolute = match(OutageTMDb(fail_on={1}), absolute=1)
 
     assert pair["reason_codes"] == [decision.SEASON_UNAVAILABLE]
+    assert pair["show_context"]["show_id"] == "7" and not pair["matched"]
     assert absolute["reason_codes"] == [decision.SEASON_UNAVAILABLE]
 
 
@@ -519,6 +522,7 @@ def test_two_episodes_on_one_date_are_held_whatever_order_they_arrive_in(match, 
     result = match(stub, date="2024-05-01")
 
     assert result["matched"] is False
+    assert result["show_context"]["show_id"] == "7"
     assert (result["decision"], result["reason_codes"]) == (
         decision.REVIEW, [decision.DATE_AMBIGUOUS])
     assert result["reason"] == ("S01E01 and S01E02 of 'Anime Show' both fit 2024-05-01 — "
@@ -954,3 +958,91 @@ def test_a_match_under_an_imported_order_fetches_the_seasons_it_maps_to(monkeypa
     assert (result["metadata"]["season"], result["metadata"]["episode"]) == (2, 1)
     assert seasons_asked == [2]
     assert stub.calls == []
+
+
+def test_cancel_during_title_comparison_stops_queued_seasons_and_shows(monkeypatch, tmp_path):
+    from tests.test_match_confidence import TwoOffices, office_file
+
+    progress = {}
+
+    class Cancel(TwoOffices):
+        async def get_tv_season(self, tv_id, season):
+            progress["cancel_requested"] = True
+            return await super().get_tv_season(tv_id, season)
+
+    provider = Cancel()
+    monkeypatch.setenv("CINESORT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(main, "tmdb", provider)
+    monkeypatch.setattr(main, "SEASON_FETCH_CONCURRENCY", 1)
+    provider_cache.clear()
+    files = [office_file(2, "Diversity Day"), office_file(3, "Health Care", season=2)]
+    answer = asyncio.run(main._match_files_impl(
+        main.MatchRequest(files=files, datasource="tmdb"), progress=progress))
+    assert len(provider.season_calls) == 1
+    assert not answer.get("selections")
+    assert all(not r["matched"] for r in answer["results"])
+
+
+@pytest.mark.parametrize("order", [(1, 2), (2, 1)])
+def test_partial_episode_claim_requires_unique_complete_position(match, order):
+    class Catalogue(OutageTMDb):
+        async def get_tv_season(self, tv_id, season):
+            items = [Episode(season, n) for n in order]
+            for item in items:
+                item.title = "Hidden Garden" if item.episode == 1 else "Winter Falls"
+            return items
+
+    stub = Catalogue(season_numbers=order)
+    for fields in ({}, {"episode": 1}, {"episode": 1, "episode_end": 2},
+                   {"episode_title": "Hidden Garden"}):
+        row = match(stub, **fields)
+        assert not row["matched"] and not row.get("new_path")
+    assert match(stub, season=1, episode_title="Hidden Garden")["metadata"]["episode"] == 1
+    run = dict(episode=1, episode_end=2)
+    assert not match(Catalogue(fail_on=[2]), **run)["matched"]
+    one = Catalogue(season_numbers=(1,))
+    assert not match(one, episode=1, episode_end=3)["matched"]
+    assert match(one, **run)["new_name"].startswith("Anime Show - S01E01-E02 - ")
+
+
+@pytest.mark.parametrize("failed, seasons, position", [
+    ({2}, (1, 2), 3), ({2}, (1, 2, 3), 3), ({1, 2}, (1, 2), 1),
+])
+def test_failed_ordinal_bounds(match, failed, seasons, position):
+    stub = OutageTMDb(fail_on=failed, season_numbers=seasons)
+    assert match(stub, absolute=position)["reason_codes"] == [decision.SEASON_UNAVAILABLE]
+    if position > 1:
+        assert match(stub, absolute=2)["new_name"] == "Anime Show - S01E02 - S1E2.mkv"
+    stub.fail_on.clear()
+    assert match(stub, absolute=position)["matched"]
+
+
+def test_failed_special_does_not_extend_regular_numbering(match):
+    stub = OutageTMDb(fail_on={0}, season_numbers=(0, 1))
+    assert match(stub, absolute=3)["reason_codes"] == [decision.EPISODE_MISSING]
+
+
+def test_failed_season_with_known_size_does_not_extend_the_show(match):
+    class Counted(OutageTMDb):
+        async def get_tv_details(self, tv_id):
+            details = await super().get_tv_details(tv_id)
+            for entry in details["seasons"]:
+                entry["episode_count"] = 2
+            return details
+
+    stub = Counted(fail_on={2}, season_numbers=(0, 1, 2, 3))
+    assert match(stub, absolute=6)["reason_codes"] == [decision.SEASON_UNAVAILABLE]
+    beyond = match(stub, absolute=7)
+    assert beyond["reason_codes"] == [decision.EPISODE_MISSING]
+    assert "ends at 6" in beyond["reason"]
+
+
+@pytest.mark.parametrize("position, seasons, failed", [
+    (0, (1, 2), {2}),
+    (3, (1, 3), set()),
+])
+def test_absolute_misses_that_a_retry_cannot_resolve(match, position, seasons, failed):
+    result = match(OutageTMDb(fail_on=failed, season_numbers=seasons), absolute=position)
+    assert result["reason_codes"] == [decision.EPISODE_MISSING]
+    assert not result["matched"]
+    assert not main._is_temporary_miss(result)

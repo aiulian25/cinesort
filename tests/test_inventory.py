@@ -353,3 +353,72 @@ def test_the_inventory_never_opens_an_nfo(tmp_path, monkeypatch):
     result = take(tmp_path)
 
     assert result["observations"] is not None
+
+
+def test_inventory_names_only_and_one_detection_per_file(tmp_path, monkeypatch):
+    from app.core import audio_tags
+    audio = [make(tmp_path / f"Band - Song.{ext}") for ext in ("flac", "mp3", "ogg")]
+    for n in range(4):
+        for ext in ("mkv", "srt"):
+            make(tmp_path / f"Film.S01E0{n+1}.{ext}")
+    calls, tags = [], []
+    original = inventory.detect
+
+    def counted(path, **kwargs):
+        calls.append(path)
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(inventory, "detect", counted)
+    monkeypatch.setattr(audio_tags, "read_tags", lambda path: tags.append(path) or {})
+    with monkeypatch.context() as guard:
+        guard.setattr(Path, "open", lambda *a, **kw: pytest.fail("opened media"))
+        take(tmp_path)
+    assert not tags
+    assert len(calls) == len(set(calls)) == 11
+    main._file_entry(audio[0])
+    assert tags == [audio[0]]
+
+
+def test_inventory_discloses_limit_only_for_extra_file(tmp_path, client, monkeypatch):
+    monkeypatch.setattr(inventory, "MAX_FILES", 2)
+    for name in ("A.srt", "B.srt"):
+        make(tmp_path / name)
+    def report():
+        return client.post("/api/inventory", json={"path": str(tmp_path)}).json()
+    assert report()["complete"]
+    make(tmp_path / "A.mkv")
+    data = report()
+    assert data["truncated"] and not data["complete"]
+    assert data["summary"]["files"] == 2 and data["note"]
+    assert not kinds(data, inventory.ORPHAN_COMPANION)
+
+
+def test_failed_listing_is_not_an_empty_mount(tmp_path, client, monkeypatch):
+    original = inventory.os.scandir
+
+    def denied(folder):
+        if folder == tmp_path:
+            raise PermissionError("unreadable")
+        return original(folder)
+
+    monkeypatch.setattr(inventory.os, "scandir", denied)
+    data = client.post("/api/inventory", json={"path": str(tmp_path)}).json()
+    assert data["skipped"] == 1 and not data["complete"]
+    assert "empty" not in data["note"]
+
+
+def test_one_subtitle_is_not_a_convention(tmp_path):
+    for n in range(1, 5):
+        make(tmp_path / f"Show.S01E0{n}.mkv")
+    make(tmp_path / "Show.S01E01.srt")
+    assert not kinds(take(tmp_path), inventory.MISSING_SUBTITLE)
+    make(tmp_path / "Show.S01E02.srt")
+    (tmp_path / "Show.S01E03.srt").symlink_to(tmp_path / "missing")
+    assert not kinds(take(tmp_path), inventory.MISSING_SUBTITLE)
+
+
+def test_secondary_inventory_pass_can_stop(tmp_path):
+    files = [make(tmp_path / f"Show.S01E0{n}.mkv") for n in range(1, 5)]
+    remaining = iter([False] * len(files) + [True])
+    with pytest.raises(inventory.InventoryCancelled):
+        inventory.observe(tmp_path, files, lambda: next(remaining))

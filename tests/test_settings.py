@@ -6,6 +6,7 @@ blank field, an inverted pair, an out-of-range number, a hand-edited config
 file. None of them may quietly lower the bar.
 """
 
+import asyncio
 import os
 import sys
 from pathlib import Path
@@ -63,8 +64,15 @@ def isolated(monkeypatch, tmp_path):
     """Never touch the developer's ~/.config/cinesort."""
     monkeypatch.setenv("CINESORT_DATA_DIR", str(tmp_path))
     original_ttl = provider_cache.ttl
+    clients = (main.TMDbClient(), main.OMDbClient())
+    monkeypatch.setattr(main, "tmdb", clients[0])
+    monkeypatch.setattr(main, "omdb", clients[1])
     yield
+    for provider in {*clients, main.tmdb, main.omdb}:
+        if isinstance(provider, (main.TMDbClient, main.OMDbClient)):
+            asyncio.run(provider.close())
     provider_cache.ttl = original_ttl
+    provider_cache.clear()
 
 
 @pytest.fixture
@@ -91,7 +99,7 @@ def test_an_inverted_threshold_pair_is_refused(client):
 
 @pytest.mark.parametrize("payload", [
     {"low_confidence": 1.5}, {"review_confidence": -0.1},
-    {"watch_interval": 5}, {"cache_ttl": -1},
+    {"watch_interval": 1.99}, {"cache_ttl": -1},
 ])
 def test_out_of_range_values_are_refused(client, payload):
     assert client.post("/api/settings", json=payload).status_code == 422
@@ -610,7 +618,8 @@ def test_an_interrupted_write_keeps_the_previous_file_and_leaves_no_copy(tmp_pat
 
     assert (directory / "keys.env").read_text(encoding="utf-8") == before
     # No key-bearing leftovers, at any permission.
-    assert sorted(p.name for p in directory.iterdir()) == ["keys.env"]
+    assert sorted(p.name for p in directory.iterdir()) == ["keys.env", "keys.env.lock"]
+    assert (directory / "keys.env.lock").read_bytes() == b""
 
 
 def test_the_config_directory_is_created_private(tmp_path):
@@ -837,3 +846,141 @@ def test_clearing_the_response_cache_does_not_forget_file_matches(client, monkey
     assert client.post("/api/match-store/clear").json() == {"removed": 1}
     assert provider_cache.get(("probe",)) == "value"
     assert client.get("/api/match-store").json()["entries"] == 0
+
+
+@pytest.mark.parametrize("key,value,payload", [
+    ("REVIEW", "0.6", {"low_confidence": .7, "review_confidence": .8}),
+    ("LOW", "0.4", {"low_confidence": .05, "review_confidence": .1}),
+    ("REVIEW", "0.9", {"low_confidence": .7}),
+    ("LOW", "0.1", {"review_confidence": .3}),
+])
+def test_override_cannot_invert_live_or_saved_pair(client, monkeypatch, tmp_path, key, value, payload):
+    monkeypatch.setenv(f"CINESORT_{key}_CONFIDENCE", value)
+    user_config.snapshot_environment()
+    write_config(tmp_path, "CINESORT_WATCH_INTERVAL=5\n")
+    path = user_config.config_file()
+    before = path.read_bytes(), main._thresholds()
+    response = client.post("/api/settings", json=payload)
+    assert response.status_code == 422
+    assert "low_confidence" in response.json()["detail"]["errors"]
+    assert (path.read_bytes(), main._thresholds()) == before
+    assert main._watch_floor({})[0] == before[1][1]
+
+
+@pytest.mark.parametrize("key,value", [("REVIEW", "0.7"), ("LOW", "0.3")])
+def test_valid_override_restart(client, monkeypatch, key, value):
+    monkeypatch.setenv(f"CINESORT_{key}_CONFIDENCE", value)
+    user_config.snapshot_environment()
+    response = client.post("/api/settings", json={"low_confidence": .5, "review_confidence": .8})
+    assert response.status_code == 200
+    assert main._thresholds() == ((.5, .7) if key == "REVIEW" else (.3, .8))
+    for name in user_config.THRESHOLD_KEYS:
+        os.environ.pop(name, None)
+    user_config.snapshot_environment()
+    user_config.load_config()
+    assert main._thresholds() == (.5, .8)
+
+
+@pytest.mark.parametrize("seconds", [1, 2, 2.5, 5, 9, 10, 86400, 86401])
+def test_interval_agreement(client, monkeypatch, seconds):
+    key = "CINESORT_WATCH_INTERVAL"
+    valid = 2 <= seconds <= 86400
+    assert _validate_for(key, str(seconds)) is valid
+    response = client.post("/api/settings", json={"watch_interval": seconds})
+    assert response.status_code == (200 if valid else 422)
+    monkeypatch.setenv(key, str(seconds))
+    assert main._watch_interval() == (seconds if valid else 60)
+    if valid:
+        assert client.post("/api/settings", json={"tmdb_language": "de"}).status_code == 200
+        assert effective(client)["watch_interval"] == seconds
+
+
+@pytest.mark.parametrize("ttl,override", [(0, False), (120, False), (120, True), (None, False)])
+def test_isolated_settings_cold_start(tmp_path, ttl, override):
+    import subprocess
+
+    env = {k: v for k, v in os.environ.items() if k not in main.user_config.MANAGED_KEYS}
+    env.pop("CINESORT_DATA_DIR", None)
+    env.update(HOME=str(tmp_path), XDG_CONFIG_HOME=str(tmp_path / "xdg"))
+    folder = tmp_path / "xdg/cinesort"
+    if ttl == 120:
+        env["CINESORT_DATA_DIR"] = str(tmp_path)
+        folder = tmp_path / "config"
+    folder.mkdir(parents=True, mode=0o700)
+    if ttl is not None:
+        (folder / "keys.env").write_text(
+            f"CINESORT_CACHE_TTL={ttl}\nTMDB_LANGUAGE=de\nTMDB_API_KEY=synthetic123\n")
+    if override:
+        env.update(CINESORT_CACHE_TTL="45", CINESORT_TRAY="0", TMDB_LANGUAGE="it",
+                   TMDB_API_KEY="overridden123")
+    script = """
+import asyncio, sys
+from app.core.cache import provider_cache
+import app.main as main
+ttl, lang, enabled, phase = sys.argv[1:]
+async def check():
+    assert provider_cache is main.provider_cache
+    state = await main.get_settings()
+    assert state['cache_ttl'] == provider_cache.ttl == float(ttl)
+    assert state['tmdb_language'] == main.tmdb.language == lang
+    assert state['tmdb_enabled'] == (enabled == 'yes')
+    provider_cache.set('cold', 'value')
+    assert provider_cache.get('cold') == ('value' if float(ttl) else None)
+    if phase == 'edit':
+        saved = await main.post_settings(main.SettingsRequest(
+            clear_tmdb=True, tmdb_language='fr', keep_in_tray=True))
+        current = await main.get_settings()
+        for key in ('tmdb_language', 'keep_in_tray', 'cache_ttl', 'tmdb_enabled'):
+            assert saved['effective'][key] == current[key], key
+        assert current['keep_in_tray'] == (lang != 'it')
+        assert current['tmdb_language'] == main.tmdb.language == ('it' if lang == 'it' else 'fr')
+        assert current['tmdb_enabled'] == (lang == 'it')
+        assert not current['tmdb_key_removable']
+        assert bool(saved['not_applied']) == (lang == 'it')
+asyncio.run(check())
+"""
+    expected = str(45 if override else ttl if ttl is not None else 900)
+    for phase in ("edit", "restart"):
+        lang = "it" if override else "fr" if phase == "restart" else "de" if ttl is not None else ""
+        enabled = override or (phase == "edit" and ttl is not None)
+        subprocess.run([sys.executable, "-c", script, expected, lang, "yes" if enabled else "no", phase],
+                       env=env, check=True, timeout=45)
+
+
+def test_settings_handoff_during_active_job(monkeypatch):
+    from app.core.cache import job_local
+    import httpx
+
+    old = main.tmdb
+    started, release = asyncio.Event(), asyncio.Event()
+    key = ("tmdb", "details", 1001)
+    provider_cache.clear()
+
+    async def get(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return httpx.Response(200, request=httpx.Request("GET", "https://example.invalid"),
+                              json={"external_ids": {"imdb_id": "tt0000001"}})
+
+    monkeypatch.setattr(old._client, "get", get)
+
+    async def fresh():
+        return {"name": "fresh"}
+
+    @job_local
+    async def job():
+        generation = provider_cache.generation
+        pending = asyncio.create_task(main.cached(key, lambda: old.get_tv_details(1001)))
+        await started.wait()
+        await main.post_settings(main.SettingsRequest(tmdb_language="de"))
+        assert not old._client.is_closed
+        release.set()
+        details = await pending
+        assert old._client.is_closed
+        assert await main._show_imdb_id(1001, details, generation) == "tt0000001"
+        assert provider_cache.get(("tmdb", "external_ids", 1001)) is None
+        assert provider_cache.get(key) is None
+        assert await main.cached(key, fresh) == {"name": "fresh"}
+
+    asyncio.run(asyncio.wait_for(job(), 3))
+    assert asyncio.run(job_local(main.cached)(key, fresh)) == {"name": "fresh"}

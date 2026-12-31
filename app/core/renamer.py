@@ -5,17 +5,21 @@ it left on disk.
 """
 
 import errno
+import hashlib
+import json
 import os
 import shutil
 import stat
 import subprocess
 import tempfile
+from contextlib import nullcontext
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
+from app.core.formatter import validate_components, with_marker
 from app.core.scope import canonical, require
 
 
@@ -57,6 +61,9 @@ class RenameResult:
     # the file DID move — undo must still be able to put it back — but a
     # caller counting outcomes must not report this as a clean one.
     partial: Optional[str] = None
+    source_identity: Optional[dict] = None
+    retained_path: Optional[Path] = None
+    failure_phase: Optional[str] = None
 
 
 def describe_path(path: Path) -> Optional[dict]:
@@ -76,7 +83,7 @@ def describe_path(path: Path) -> Optional[dict]:
     elif stat.S_ISDIR(st.st_mode):
         kind = "dir"
     else:
-        kind = "file"
+        kind = "file" if stat.S_ISREG(st.st_mode) else "special"
     return {
         "kind": kind,
         "size": st.st_size,
@@ -84,6 +91,46 @@ def describe_path(path: Path) -> Optional[dict]:
         "inode": st.st_ino,
         "device": st.st_dev,
     }
+
+
+@dataclass(frozen=True)
+class Occupancy:
+    noop: bool = False
+    review: Optional[str] = None
+
+
+def occupied_destination(source: Path, destination: Path, action: RenameAction) -> Occupancy:
+    """Decide whether an occupied effective path is a no-op, replaceable or blocked."""
+    incoming = describe_path(source)
+    existing = describe_path(destination)
+    if not incoming or not existing or existing["kind"] in ("dir", "special"):
+        return Occupancy()
+    try:
+        paths = [str(p.parent.resolve() / p.name) for p in (source, destination)]
+        if paths[0] == paths[1]:
+            return Occupancy(noop=True)
+        # Never follow a final destination link, even one back to the source.
+        if existing["kind"] == "symlink" or action == RenameAction.RENAME:
+            return Occupancy()
+        if _same_object(incoming, existing):
+            return Occupancy(noop=action == RenameAction.HARDLINK)
+        if incoming["kind"] == "symlink":
+            target = source.resolve(strict=True)
+            if str(target) == paths[1]:
+                return Occupancy(noop=True)
+            incoming["target"] = describe_path(target)
+            if not incoming["target"] or _same_object(incoming["target"], existing):
+                return Occupancy()
+            paths.append(str(target))
+    except (OSError, RuntimeError):
+        return Occupancy()
+    # Preserve 64-bit stat fields without sending them through JS numbers.
+    snapshot = json.dumps([paths, action, incoming, existing], sort_keys=True)
+    return Occupancy(review=hashlib.sha256(snapshot.encode()).hexdigest())
+
+
+def replacement_review(source: Path, destination: Path, action: RenameAction) -> Optional[str]:
+    return occupied_destination(source, destination, action).review
 
 
 def claim_path(path: Path) -> None:
@@ -143,6 +190,15 @@ def commit_to(destination: Path, write) -> None:
 STAGING_PREFIX = ".cinesort-partial-"
 
 
+class StageCommitError(OSError):
+    """The write completed, but the final name could not be installed."""
+
+    def __init__(self, cause: OSError, staged: Path):
+        self.retained_path = staged
+        super().__init__(cause.errno, f"{cause.strerror or cause}. The complete file is at "
+                         f"{staged}. Check both paths before moving it to finish.")
+
+
 def _staged_write(destination: Path, write) -> None:
     """Build `destination`'s content in a file this operation owns, then commit.
 
@@ -157,7 +213,7 @@ def _staged_write(destination: Path, write) -> None:
     clone needs a name, not a file), as long as the content ends up there.
     """
     handle, name = tempfile.mkstemp(
-        prefix=f"{STAGING_PREFIX}{destination.name}.", dir=destination.parent)
+        prefix=STAGING_PREFIX, dir=destination.parent)
     os.close(handle)
     staged = Path(name)
     try:
@@ -173,9 +229,7 @@ def _staged_write(destination: Path, write) -> None:
         # The content is complete and the source may already be gone (a
         # cross-device move deletes it once the copy lands), so the staged
         # file is the only copy — it stays, and the error says where it is.
-        raise OSError(exc.errno, f"{exc.strerror}. The complete file is at "
-                                 f"{staged} — move it to {destination} to "
-                                 f"finish, or delete it to discard it.") from None
+        raise StageCommitError(exc, staged) from exc
 
 
 def _same_object(first: Optional[dict], second: Optional[dict]) -> bool:
@@ -195,7 +249,15 @@ def _same_object(first: Optional[dict], second: Optional[dict]) -> bool:
 MAX_PARK_ATTEMPTS = 100
 
 
-def park_existing(destination: Path) -> Path:
+def validate_destination(path: Path, replacing=False) -> None:
+    validate_components(path)
+    if replacing:
+        # Reserve the longest possible timestamp and retry counter.
+        with_marker(path, f".replaced-00000000-000000-{MAX_PARK_ATTEMPTS}")
+
+
+def park_existing(destination: Path, *, reviewed: Optional[Callable[[], bool]] = None,
+                  record_move=None) -> Path:
     """Move whatever occupies `destination` aside and return where it went.
 
     A quality upgrade has to free the destination, and the only acceptable way
@@ -206,33 +268,41 @@ def park_existing(destination: Path) -> Path:
     """
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     # A second replacement within the same second would collide — count up
-    # rather than clobber the first one. Each candidate is RESERVED, not
-    # tested: the gap between "does this name exist?" and os.replace is long
+    # rather than clobber the first one. Each free candidate is reserved.
+    # The gap between "does this name exist?" and os.replace is long
     # enough for a concurrent upgrade to park its own file there and have it
     # overwritten a moment later.
     for counter in range(1, MAX_PARK_ATTEMPTS + 1):
         suffix = "" if counter == 1 else f"-{counter}"
-        parked = destination.with_name(
-            f"{destination.stem}.replaced-{stamp}{suffix}{destination.suffix}")
-        try:
-            claim_path(parked)
-            break
-        except FileExistsError:
+        parked = with_marker(destination, f".replaced-{stamp}{suffix}")
+        if describe_path(parked) is not None:
             continue
-    else:
-        raise OSError(errno.EEXIST,
-                      f"Could not reserve a name to move {destination.name} aside "
-                      f"after {MAX_PARK_ATTEMPTS} attempts")
-    try:
-        # Replaces nothing but the placeholder just reserved above.
-        os.replace(destination, parked)
-    except OSError:
-        release_claim(parked)   # don't leave an empty .replaced- file behind
-        raise
-    return parked
+        collision = False
+        try:
+            with record_move(destination, parked, "park") if record_move else nullcontext():
+                try:
+                    claim_path(parked)
+                except FileExistsError:
+                    collision = True
+                    raise
+                try:
+                    if reviewed is not None and not reviewed():
+                        raise FileExistsError(errno.EEXIST, "Destination changed. Review Replace again.")
+                    os.replace(destination, parked)
+                except OSError:
+                    release_claim(parked)
+                    raise
+        except FileExistsError:
+            if collision:
+                continue
+            raise
+        return parked
+    raise OSError(errno.EEXIST,
+                  f"Could not reserve a name to move {destination.name} aside "
+                  f"after {MAX_PARK_ATTEMPTS} attempts")
 
 
-def _restore_parked(parked: Optional[Path], destination: Path) -> Optional[str]:
+def _restore_parked(parked: Optional[Path], destination: Path, record_move=None) -> Optional[str]:
     """Undo a park after the rename that displaced the file failed.
 
     A failed upgrade must not leave the user with neither file where they left
@@ -248,7 +318,8 @@ def _restore_parked(parked: Optional[Path], destination: Path) -> Optional[str]:
     if parked is None:
         return None
     try:
-        commit_to(destination, lambda: os.replace(parked, destination))
+        with record_move(parked, destination, "restore") if record_move else nullcontext():
+            commit_to(destination, lambda: os.replace(parked, destination))
         return None
     except OSError:
         return (f" The file that was replaced could not be put back and is at "
@@ -275,7 +346,7 @@ def _collision_error(source: Path, destination: Path, occupant: dict) -> str:
     return f"Destination already exists: {destination}"
 
 
-def _dry_run(source: Path, destination: Path, replace_existing: bool) -> RenameResult:
+def _dry_run(source: Path, destination: Path, replace_existing: Optional[str]) -> RenameResult:
     """What a move or copy to `destination` would do, without doing it.
 
     A dry run used to report success before any check ran, so it promised
@@ -295,10 +366,11 @@ def _dry_run(source: Path, destination: Path, replace_existing: bool) -> RenameR
         return refuse(str(exc))
     occupant = describe_path(destination)
     if occupant is not None:
-        if destination.resolve() == source.resolve():
+        decision = occupied_destination(source, destination, RenameAction.TEST)
+        if decision.noop:
             return RenameResult(original=source, destination=destination,
                                 action=RenameAction.TEST, success=True, noop=True)
-        if occupant["kind"] == "dir" or not replace_existing:
+        if not replace_existing or replace_existing != decision.review:
             return refuse(_collision_error(source, destination, occupant))
     return RenameResult(original=source, destination=destination,
                         action=RenameAction.TEST, success=True)
@@ -308,11 +380,12 @@ def execute_rename(
     source: Path,
     destination: Path,
     action: RenameAction = RenameAction.MOVE,
-    replace_existing: bool = False,
+    replace_existing: Optional[str] = None,
+    record_move=None,
 ) -> RenameResult:
     """Execute a rename operation.
 
-    `replace_existing` turns "destination already exists" from a refusal into an
+    The review digest in `replace_existing` turns "destination already exists" from a refusal into an
     upgrade: the old file is parked (moved aside, never deleted) and the new one
     takes its place. If the rename then fails, the parked file is put BACK — a
     failed upgrade must not leave the user with neither file where they left it.
@@ -332,6 +405,8 @@ def execute_rename(
     # destination is not the one it was handed. A no-op unless
     # CINESORT_SCOPE_TO_BROWSE_ROOTS is set.
     try:
+        effective = source.parent / destination.name if action == RenameAction.RENAME else destination
+        validate_destination(effective, replace_existing)
         require(source, "This rename's source")
     except ValueError as exc:
         return RenameResult(
@@ -354,8 +429,8 @@ def execute_rename(
             # The effective destination: in-place, so it inherits the source's
             # folder rather than whatever folder the caller named.
             require(dest_in_place, "This rename's destination")
-            if dest_in_place == source:
-                # Same name: os.rename(p, p) would succeed and change nothing.
+            occupant = describe_path(dest_in_place)
+            if occupant and occupied_destination(source, dest_in_place, action).noop:
                 return RenameResult(
                     original=source,
                     destination=dest_in_place,
@@ -363,7 +438,6 @@ def execute_rename(
                     success=True,
                     noop=True,
                 )
-            occupant = describe_path(dest_in_place)
             if occupant is not None:
                 return RenameResult(
                     original=source,
@@ -420,18 +494,11 @@ def execute_rename(
             destination = pinned_parent / destination.name
             occupant = describe_path(destination)
             if occupant is not None:
-                if destination.resolve() == source.resolve():
+                decision = occupied_destination(source, destination, action)
+                if decision.noop:
                     return RenameResult(original=source, destination=destination,
                                         action=action, success=True, noop=True)
-                if action == RenameAction.HARDLINK and _same_object(
-                        occupant, describe_path(source)):
-                    # The link this action would create is already there.
-                    # Reporting a collision would be wrong, and reporting a
-                    # plain success would let undo delete a link CineSort did
-                    # not make.
-                    return RenameResult(original=source, destination=destination,
-                                        action=action, success=True, noop=True)
-                if occupant["kind"] == "dir" or not replace_existing:
+                if not replace_existing or replace_existing != decision.review:
                     return RenameResult(
                         original=source,
                         destination=destination,
@@ -441,7 +508,14 @@ def execute_rename(
                     )
                 # Free the destination and fall through to the ordinary
                 # dispatch below; the except clauses restore it on failure.
-                parked = park_existing(destination)
+                parked = park_existing(
+                    destination, record_move=record_move, reviewed=lambda: replacement_review(
+                        source, destination, action) == replace_existing)
+
+        source_identity = None
+        if action in (RenameAction.COPY, RenameAction.REFLINK, RenameAction.HARDLINK,
+                      RenameAction.SYMLINK):
+            source_identity = describe_path(source)
 
         # Every action that writes a destination goes through commit_to, which
         # holds the name for the duration: move and copy both replace their
@@ -504,12 +578,18 @@ def execute_rename(
             success=True,
             parked=parked,
             identity=describe_path(destination),
+            # A source replaced during the operation cannot authorize deletion.
+            source_identity=(source_identity if source_identity and
+                             describe_path(source) == source_identity else None),
             partial=partial,
         )
 
     except OSError as exc:
-        note = _restore_parked(parked, destination)
-        if exc.errno == errno.EOPNOTSUPP:
+        note = _restore_parked(parked, destination, record_move)
+        retained = exc.retained_path if isinstance(exc, StageCommitError) else None
+        if retained is not None:
+            msg = exc.strerror
+        elif exc.errno == errno.EOPNOTSUPP:
             msg = (
                 "The target filesystem does not support symbolic links or "
                 "copy-on-write reflinks (e.g. ext4, SMB/CIFS, FAT32, or exFAT). "
@@ -546,9 +626,11 @@ def execute_rename(
             action=action,
             success=False,
             error=msg + (note or ""),
+            retained_path=retained,
+            failure_phase="commit" if retained is not None else None,
         )
     except Exception as exc:
-        note = _restore_parked(parked, destination)
+        note = _restore_parked(parked, destination, record_move)
         return RenameResult(
             original=source,
             destination=destination,

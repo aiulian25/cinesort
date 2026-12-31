@@ -7,6 +7,8 @@ Set OMDB_API_KEY env var to activate; without it the client is disabled.
 
 import os
 import httpx
+
+from app.api.draining import DrainingClient
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -55,7 +57,7 @@ def raise_if_auth_error(data: dict) -> None:
             response=httpx.Response(401, request=request))
 
 
-class OMDbClient:
+class OMDbClient(DrainingClient):
     def __init__(self, api_key: Optional[str] = None):
         key = api_key or os.getenv("OMDB_API_KEY", "")
         self.enabled = bool(key)
@@ -87,7 +89,7 @@ class OMDbClient:
         if year:
             params["y"] = str(year)
 
-        resp = await self._client.get("/", params=params)
+        resp = await self._get("/", params=params)
         resp.raise_for_status()
         data = _payload(resp)
 
@@ -136,7 +138,7 @@ class OMDbClient:
             raise ValueError(f"Invalid IMDb ID format: {imdb_id!r}")
 
         params = {"apikey": self._api_key, "i": imdb_id, "plot": "short"}
-        resp = await self._client.get("/", params=params)
+        resp = await self._get("/", params=params)
         resp.raise_for_status()
         data = _payload(resp)
 
@@ -168,6 +170,3 @@ class OMDbClient:
             imdb_rating=rating,
             genres=genres,
         )
-
-    async def close(self):
-        await self._client.aclose()

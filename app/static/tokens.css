@@ -21,7 +21,8 @@
 
     /* Brand / primary action */
     --accent: #2563eb;
-    --accent-hover: #3b76f6;
+    --accent-text: #92baff;
+    --accent-hover: #2660da;
     --accent-active: #1d4fd7;
     --on-accent: #ffffff;
     --accent-t: rgba(37, 99, 235, .18);
@@ -49,7 +50,7 @@
     --glass: var(--surface-1);     /* legacy alias — panels are opaque now */
     --glass-hover: var(--surface-2);
     --glass-active: var(--surface-3);
-    --row-dim: #7f7f8c;
+    --row-dim: #93939f;
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, .45);
     --shadow-md: 0 4px 14px rgba(0, 0, 0, .45);
     --shadow-lg: 0 14px 36px rgba(0, 0, 0, .55);
@@ -79,6 +80,7 @@
     --txt3: #67676e;
 
     --accent: #2563eb;
+    --accent-text: #1843ae;
     --accent-hover: #1d4fd7;
     --accent-active: #1a45bd;
     --on-accent: #ffffff;
@@ -101,7 +103,7 @@
     --scrim: rgba(20, 24, 40, .32);
     --menu-bg: #ffffff;
     --input-bg: #f1f1f3;
-    --row-dim: #6e6e74;
+    --row-dim: #585860;
     --shadow-sm: 0 1px 2px rgba(24, 24, 27, .06);
     --shadow-md: 0 6px 16px rgba(24, 24, 27, .08);
     --shadow-lg: 0 12px 32px rgba(24, 24, 27, .14);

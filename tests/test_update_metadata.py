@@ -150,3 +150,39 @@ def test_junk_in_the_asset_list_does_not_break_the_check(monkeypatch):
 
     assert [a["name"] for a in update["assets"]] == ["cinesort_9_amd64.deb"]
     assert update["unverified_assets"] == 0      # non-dicts are not assets at all
+
+
+@pytest.mark.parametrize("tag, expected", [(None, "failed"), ("bad", "failed"),
+                                            ("v99.0.0", "newer"), ("v0.0.1", "current")])
+def test_overlapping_version_checks_share_the_final_answer(monkeypatch, tag, expected):
+    import asyncio
+    calls = []
+
+    class Slow(StubClient):
+        async def get(self, url):
+            calls.append(url)
+            await asyncio.sleep(.03)
+            if tag is None:
+                raise OSError("offline")
+            return StubResponse({"tag_name": tag})
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", lambda **kwargs: Slow(None))
+
+    async def run():
+        auto, forced = await asyncio.gather(main.get_version(False), main.get_version(True))
+        assert auto == forced == await main.get_version(True)
+        assert auto["check_state"] == expected
+        assert bool(auto.get("check_failed")) == (expected == "failed")
+        assert len(calls) == 1
+        main._update_cache["checked_at"] -= 60
+        assert await main.get_version(False) == auto
+        assert len(calls) == 1
+        await main.get_version(True)
+        assert len(calls) == 2
+        monkeypatch.setenv("CINESORT_UPDATE_CHECK", "0")
+        for force in (True, False):
+            result = await main.get_version(force)
+            assert result["check_disabled"] and result["check_state"] == "disabled"
+            assert result["update"] is None
+        assert len(calls) == 2
+    asyncio.run(run())

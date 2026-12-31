@@ -1,0 +1,145 @@
+{
+  "orbit-episode-present": {
+    "Orbit.S02E02.mkv": {
+      "destination": "Orbit.mkv"
+    }
+  },
+  "office-episode-title-in-filename": {
+    "The.Office.US.S01E02.Diversity.Day.720p.HDTV.x264-LOL.mkv": {
+      "destination": "The Office (US).mkv"
+    }
+  },
+  "matrix-id-in-generated-name": {
+    "The Matrix (1999) [imdbid-tt0133093].mkv": {
+      "destination": "library/The Matrix.mkv"
+    }
+  },
+  "control-movie": {
+    "Glass.Harbor.2014.1080p.BluRay.x264.mkv": {
+      "destination": "library/Glass Harbor.mkv"
+    }
+  },
+  "control-multi-episode": {
+    "Tidewater.S01E01-E02.mkv": {
+      "destination": "Tidewater.mkv"
+    }
+  },
+  "control-special": {
+    "Tidewater.S00E01.mkv": {
+      "destination": "Tidewater.mkv"
+    }
+  },
+  "control-localized-title": {
+    "Luces.del.Puerto.S01E01.mkv": {
+      "destination": "Harbor Lights.mkv"
+    }
+  },
+  "control-subtitle": {
+    "Tidewater.S01E03.mkv": {
+      "destination": "Tidewater.mkv"
+    },
+    "Tidewater.S01E03.en.srt": {
+      "destination": "Tidewater.en.srt"
+    }
+  },
+  "control-music": {
+    "The Lanterns - Paper Boats.mp3": {
+      "artist": "The Lanterns",
+      "album": "Low Tide",
+      "track": 3,
+      "recording_id": "00000000-0000-4000-8000-000000000001",
+      "destination": "library/The Lanterns/Low Tide/03 - Paper Boats.mp3"
+    }
+  },
+  "film-release-name": {
+    "Salt.Road.2009.1080p.BluRay.x264-GRP.mkv": {
+      "destination": "library/Salt Road (2009).mkv"
+    }
+  },
+  "film-remake-chosen-by-year": {
+    "Quiet.Meridian.1974.mkv": {
+      "destination": "library/Quiet Meridian (1974).mkv"
+    }
+  },
+  "film-id-agrees-with-its-name": {
+    "Paper Tigers Club (2012) [tmdbid-7006].mkv": {
+      "destination": "library/Paper Tigers Club (2012).mkv"
+    }
+  },
+  "film-without-a-year": {
+    "Salt.Road.mkv": {
+      "destination": "library/Salt Road (2009).mkv"
+    }
+  },
+  "episode-release-name": {
+    "Cold.Harbour.Road.S01E02.720p.WEB.mkv": {
+      "destination": "Cold Harbour Road - S01E02 - Milepost Two.mkv"
+    }
+  },
+  "reboot-chosen-by-year": {
+    "Lantern.Bay.1988.S01E02.mkv": {
+      "destination": "Lantern Bay - S01E02 - Harbour Master.mkv"
+    }
+  },
+  "reboot-chosen-by-episode-titles": {
+    "Lantern.Bay.S01E02.Low.Light.mkv": {
+      "destination": "Lantern Bay - S01E02 - Low Light.mkv"
+    },
+    "Lantern.Bay.S01E03.Undertow.mkv": {
+      "destination": "Lantern Bay - S01E03 - Undertow.mkv"
+    }
+  },
+  "range-inside-its-season": {
+    "Lantern.Bay.2015.S01E01-E02.mkv": {
+      "destination": "Lantern Bay - S01E01-E02 - Arrivals & Low Light.mkv"
+    }
+  },
+  "special": {
+    "Lantern.Bay.2015.S00E01.mkv": {
+      "destination": "Lantern Bay - S00E01 - The Making of Lantern Bay.mkv"
+    }
+  },
+  "show-only-the-other-provider-has": {
+    "Glasswater.S01E02.mkv": {
+      "destination": "Glasswater - S01E02 - Delta.mkv"
+    }
+  },
+  "single-track": {
+    "Mara Venn - Slow Tide.mp3": {
+      "artist": "Mara Venn",
+      "album": "Estuary",
+      "track": 2,
+      "recording_id": "00000000-0000-4000-8000-000000009102",
+      "destination": "library/Mara Venn/Estuary/02 - Slow Tide.mp3"
+    }
+  },
+  "album-folder": {
+    "Mara Venn/Estuary/01 - Headwater.mp3": {
+      "disc": 1,
+      "release_id": "22222222-0000-4000-8000-000000000091",
+      "artist": "Mara Venn",
+      "album": "Estuary",
+      "track": 1,
+      "recording_id": "00000000-0000-4000-8000-000000009101",
+      "destination": "organized/Mara Venn/Estuary/01 - Headwater.mp3"
+    },
+    "Mara Venn/Estuary/02 - Slow Tide.mp3": {
+      "disc": 1,
+      "release_id": "22222222-0000-4000-8000-000000000091",
+      "artist": "Mara Venn",
+      "album": "Estuary",
+      "track": 2,
+      "recording_id": "00000000-0000-4000-8000-000000009102",
+      "destination": "organized/Mara Venn/Estuary/02 - Slow Tide.mp3"
+    },
+    "Mara Venn/Estuary/03 - Brackish.mp3": {
+      "disc": 1,
+      "release_id": "22222222-0000-4000-8000-000000000091",
+      "artist": "Mara Venn",
+      "album": "Estuary",
+      "track": 3,
+      "recording_id": "00000000-0000-4000-8000-000000009103",
+      "destination": "organized/Mara Venn/Estuary/03 - Brackish.mp3"
+    }
+  }
+}

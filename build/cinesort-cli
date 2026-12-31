@@ -1,0 +1,21 @@
+#!/bin/sh
+# CineSort headless CLI — installed by the cinesort package.
+#
+# The interpreter is CHOSEN, not assumed. This used to exec the bundled venv
+# unconditionally, so on a machine where that venv cannot run the app — a
+# different Python minor version, or an arm64 install carrying the build
+# machine's x86_64 extensions — the window worked (it had rebuilt a runtime in
+# the user's home) and the CLI died on an ImportError. Same order and same
+# check as the app: the user-local rebuild first, because it only exists when
+# the bundled one could not be used, and each candidate must import what the
+# backend imports before it is used. Mirrors electron/runtime.js.
+resources=/opt/CineSort/resources
+for py in "$HOME/.local/share/cinesort/venv/bin/python3" \
+          /opt/CineSort/resources/venv/bin/python3; do
+  [ -x "$py" ] || continue
+  "$py" -I -B "$resources/app/app/runtime_probe.py" "$resources/requirements.txt" "$(uname -m)" 2>/dev/null || continue
+  exec "$py" -I -B "$resources/app/app/cli.py" "$@"
+done
+echo "cinesort-cli: no usable Python runtime." >&2
+echo "Launch the CineSort app once so it can build its runtime, then retry." >&2
+exit 1

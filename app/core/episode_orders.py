@@ -34,6 +34,7 @@ produced this name?" years later.
 """
 
 import csv
+import threading
 import io
 import json
 import re
@@ -41,7 +42,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from app.core.config import config_file, write_private
+from app.core.config import config_file, preserve_before_rewrite, write_private
 from app.core.jobs import STORE_LOCK_TIMEOUT, store_lock
 
 # Bounds. A show has tens of episodes, not thousands, and the file is read on
@@ -117,11 +118,16 @@ def format_position(season: Optional[int], episode: int) -> str:
     return f"S{season:02d}E{episode:02d}"
 
 
+def _whole(value, where):
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,18}", value.strip()):
+        return int(value)
+    raise OrderError(f"{where}: positions and versions must be whole numbers.")
+
+
 def _check_target(season, episode, where: str) -> tuple[int, int]:
-    try:
-        season, episode = int(season), int(episode)
-    except (TypeError, ValueError):
-        raise OrderError(f"{where}: the target season and episode must be whole numbers.")
+    season, episode = _whole(season, where), _whole(episode, where)
     if not 0 <= season <= MAX_SEASON:
         raise OrderError(f"{where}: season {season} is out of range (0–{MAX_SEASON}).")
     if not 1 <= episode <= MAX_EPISODE:
@@ -137,7 +143,8 @@ def validate_entries(rows) -> list[dict]:
     pointing at one aired episode (two files, one destination). Both are
     refused here, where there is still a person to tell.
     """
-    rows = list(rows or [])
+    if not isinstance(rows, (list, tuple)):
+        raise OrderError("An order needs a list of entries.")
     if not rows:
         raise OrderError("An order needs at least one entry.")
     if len(rows) > MAX_ENTRIES:
@@ -153,11 +160,8 @@ def validate_entries(rows) -> list[dict]:
             from_season, from_episode = parse_position(str(row.get("from")))
         else:
             raw_season = row.get("from_season")
-            from_season = None if raw_season in (None, "", "-") else int(raw_season)
-            try:
-                from_episode = int(row.get("from_episode"))
-            except (TypeError, ValueError):
-                raise OrderError(f"{where}: the source position is missing.")
+            from_season = None if raw_season in (None, "", "-") else _whole(raw_season, where)
+            from_episode = _whole(row.get("from_episode"), where)
         if not 1 <= from_episode <= MAX_EPISODE:
             raise OrderError(f"{where}: source episode {from_episode} is out of "
                              f"range (1–{MAX_EPISODE}).")
@@ -265,7 +269,10 @@ def parse_csv(text: str) -> list[dict]:
             raise OrderError(f"line {number}: expected "
                              f"\"source, season, episode\", got {line!r}.")
         if number == 1 and not fields[1].lstrip("-").isdigit():
-            continue        # a header row, named however the author liked
+            try:
+                parse_position(fields[0])
+            except OrderError:
+                continue        # header, not a numbered source with a bad target
         try:
             parse_position(fields[0])
         except OrderError as exc:
@@ -276,7 +283,7 @@ def parse_csv(text: str) -> list[dict]:
     return rows
 
 
-def load() -> dict:
+def load(*, writing=False) -> dict:
     """Every stored order. A malformed or hand-truncated file degrades to "no
     orders" rather than failing a match, exactly as aliases.json does."""
     path = orders_file()
@@ -284,7 +291,11 @@ def load() -> dict:
         return {}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except OSError:
+        if writing:
+            raise
+        return {}
+    except (ValueError, RecursionError):
         return {}
     if not isinstance(raw, dict):
         return {}
@@ -305,12 +316,15 @@ def _clean_show(show) -> Optional[dict]:
         if not isinstance(order, dict):
             continue
         try:
+            version = _whole(order.get("version", 1), "order version")
+            if version < 1:
+                continue
             entries = validate_entries(order.get("entries"))
         except OrderError:
             continue        # one unusable map does not discard the others
         orders[str(name)[:MAX_NAME_LENGTH]] = {
             "entries": entries,
-            "version": int(order.get("version") or 1),
+            "version": version,
             "provenance": str(order.get("provenance") or "")[:MAX_PROVENANCE_LENGTH],
             "updated": str(order.get("updated") or "")[:32],
             **_group_fields(order),
@@ -318,7 +332,7 @@ def _clean_show(show) -> Optional[dict]:
     if not orders:
         return None
     active = show.get("active")
-    active = str(active) if active in orders else None
+    active = active if isinstance(active, str) and active in orders else None
     return {"active": active, "orders": orders}
 
 
@@ -341,6 +355,14 @@ def _write_lock():
 def _write(shows: dict) -> None:
     path = orders_file()
     path.parent.mkdir(parents=True, exist_ok=True)
+
+    def recognized(raw):
+        if "schema" in raw or "version" in raw:
+            raise OrderError("Unsupported episode order format. Open it with a compatible CineSort.")
+        return len(raw) <= MAX_SHOWS and all(
+            key and row is not None and _clean_show(row) == row for key, row in raw.items())
+
+    preserve_before_rewrite(path, recognized)
     write_private(path, json.dumps(shows, indent=2))
 
 
@@ -391,7 +413,7 @@ def save_order(source: str, show_id, name: str, rows, provenance: str = "",
     entries = validate_entries(rows)
 
     with _write_lock():
-        shows = load()
+        shows = load(writing=True)
         show = shows.setdefault(key, {"active": None, "orders": {}})
         _room_for(shows, show, name)
         order = _stored(show, name, entries, provenance)
@@ -442,7 +464,7 @@ def save_provider_order(source: str, show_id, group: dict, rows,
     provenance = f"TMDb episode group {group['id']} ({group_type_name(group.get('type'))})"
 
     with _write_lock():
-        shows = load()
+        shows = load(writing=True)
         show = shows.setdefault(key, {"active": None, "orders": {}})
         name = _name_for_group(show, group)
         _room_for(shows, show, name)
@@ -462,7 +484,7 @@ def activate(source: str, show_id, name: Optional[str]) -> bool:
     False when there is nothing by that name to activate."""
     key = show_key(source, show_id)
     with _write_lock():
-        shows = load()
+        shows = load(writing=True)
         show = shows.get(key)
         if not show:
             return False
@@ -478,7 +500,7 @@ def forget(source: str, show_id, name: str) -> bool:
     order rather than leaving it pointing at nothing."""
     key = show_key(source, show_id)
     with _write_lock():
-        shows = load()
+        shows = load(writing=True)
         show = shows.get(key)
         if not show or name not in show["orders"]:
             return False
@@ -489,6 +511,36 @@ def forget(source: str, show_id, name: str) -> bool:
             del shows[key]
         _write(shows)
     return True
+
+
+class OrderSnapshot:
+    """One lazy, read-only view shared by stored rows and concurrent groups."""
+
+    def __init__(self):
+        self._orders = None
+        self._lock = threading.Lock()
+
+    def active_order(self, source, show_id):
+        key = show_key(source, show_id)
+        if not key:
+            return None
+        if self._orders is None:
+            with self._lock:
+                if self._orders is None:
+                    self._orders = self._index(load())
+        return self._orders.get(key)
+
+    @staticmethod
+    def _index(shows):
+        result = {}
+        for key, show in shows.items():
+            name = show.get("active")
+            order = show["orders"].get(name)
+            if order:
+                positions = {(e["from_season"], e["from_episode"]): (e["season"], e["episode"])
+                             for e in order["entries"]}
+                result[key] = {**order, "name": name, "_positions": positions}
+        return result
 
 
 def active_order(source: str, show_id) -> Optional[dict]:
@@ -527,6 +579,9 @@ def remap(order: dict, season, episode, absolute) -> Optional[tuple[int, int]]:
         # pinned past the confidence gate, because an order supplied it.
         wanted.append((None, int(episode)))
 
+    positions = (order or {}).get("_positions")
+    if positions is not None:
+        return next((positions[key] for key in wanted if key in positions), None)
     for key in wanted:
         for entry in entries:
             if (entry["from_season"], entry["from_episode"]) == key:

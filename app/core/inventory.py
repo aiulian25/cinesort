@@ -25,6 +25,7 @@ Nothing here opens a media file, writes anything, or changes a single byte.
 """
 
 import os
+import stat
 from collections import Counter
 from pathlib import Path
 from typing import Callable, Iterable, Optional
@@ -77,28 +78,45 @@ def _name_shape(name: str) -> str:
     return "".join(shape)[:80]
 
 
-def walk(root: Path, *, recursive: bool = True,
-         should_cancel: Optional[Callable[[], bool]] = None) -> list[Path]:
-    """Every file under `root`, bounded and cancellable.
+class WalkResult(list):
+    """Paths with coverage information for the observation pass."""
+    truncated = False
+    skipped = 0
 
-    `os.scandir` via rglob's own iteration, checked between entries so a walk
-    of a slow share can be stopped.
-    """
-    found: list[Path] = []
-    walker = root.rglob("*") if recursive else root.iterdir()
-    for entry in walker:
-        if should_cancel is not None and should_cancel():
+
+def _checked(items, should_cancel):
+    for item in items:
+        if should_cancel and should_cancel():
             raise InventoryCancelled()
-        if len(found) >= MAX_FILES:
-            break
+        yield item
+
+
+def walk(root: Path, *, recursive: bool = True,
+         should_cancel: Optional[Callable[[], bool]] = None) -> WalkResult:
+    """Count only files toward the cap and never follow directory links."""
+    found = WalkResult()
+    pending = [root]
+    while pending:
+        folder = pending.pop()
         try:
-            # is_file() follows symlinks, so a BROKEN link answers False —
-            # and a broken link is the thing most worth reporting, so it is
-            # kept explicitly rather than filtered away here.
-            if entry.is_file() or entry.is_symlink():
-                found.append(entry)
+            with os.scandir(folder) as entries:
+                for entry in _checked(entries, should_cancel):
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if recursive:
+                                pending.append(Path(entry.path))
+                            continue
+                        if not entry.is_symlink() and not entry.is_file():
+                            continue
+                    except OSError:
+                        found.skipped += 1
+                        continue
+                    if len(found) == MAX_FILES:
+                        found.truncated = True
+                        return found
+                    found.append(Path(entry.path))
         except OSError:
-            continue
+            found.skipped += 1
     return found
 
 
@@ -108,20 +126,29 @@ def observe(root: Path, files: Iterable[Path],
     entries, observations = [], []
     by_folder: dict[Path, list[Path]] = {}
 
-    for path in files:
-        if should_cancel is not None and should_cancel():
-            raise InventoryCancelled()
-        by_folder.setdefault(path.parent, []).append(path)
-
-        broken = path.is_symlink() and not path.exists()
+    truncated = getattr(files, "truncated", False)
+    skipped = getattr(files, "skipped", 0)
+    identities = {}
+    for path in _checked(files, should_cancel):
+        broken = False
         try:
-            size = None if broken else path.stat().st_size
+            info = path.lstat()
+            linked = stat.S_ISLNK(info.st_mode)
+            if linked:
+                try:
+                    info = path.stat()
+                except FileNotFoundError:
+                    broken = True
+            size = None if broken else info.st_size
         except OSError:
-            size = None
+            skipped += 1
+            continue
+        if not broken:
+            by_folder.setdefault(path.parent, []).append(path)
 
         entry = {"path": str(path), "filename": path.name,
                  "folder": str(path.parent), "size": size,
-                 "is_link": path.is_symlink(), "media_type": None,
+                 "is_link": linked, "media_type": None,
                  "clean_name": None, "observations": []}
 
         if broken:
@@ -129,7 +156,9 @@ def observe(root: Path, files: Iterable[Path],
             observations.append({"kind": BROKEN_LINK, "path": str(path),
                                  "detail": f"{path.name} points at something that is not there."})
         elif _is_media(path):
-            result = detect(path)
+            result = detect(path, read_tags=False)
+            if path.suffix.lower() in VIDEO_EXTENSIONS:
+                identities[path] = _release_identity(result)
             entry["media_type"] = result.media_type.value
             entry["clean_name"] = result.clean_name
             # A name detection cannot get a title out of will not match, and
@@ -142,13 +171,21 @@ def observe(root: Path, files: Iterable[Path],
                                      "detail": f"Nothing usable as a title in {path.name}."})
         entries.append(entry)
 
-    observations.extend(_companion_observations(by_folder))
-    observations.extend(_naming_observations(by_folder))
+    complete = not truncated and not skipped
+    if complete:
+        observations.extend(_companion_observations(by_folder, identities, should_cancel))
+        observations.extend(_naming_observations(by_folder, should_cancel))
 
     kinds = Counter(observation["kind"] for observation in observations)
     types = Counter(entry["media_type"] for entry in entries if entry["media_type"])
     return {
         "root": str(root),
+        "complete": complete, "truncated": truncated, "skipped": skipped,
+        "note": None if complete else (
+            "Incomplete inventory. "
+            + (f"Stopped at {MAX_FILES} files. " if truncated else "")
+            + f"Unreadable entries or folders: {skipped}. "
+            + "Companion and naming checks were skipped. Try a smaller readable folder."),
         "files": entries,
         "observations": observations,
         "summary": {
@@ -161,7 +198,7 @@ def observe(root: Path, files: Iterable[Path],
     }
 
 
-def _release_identity(path: Path):
+def _release_identity(result):
     """Which release this name refers to, or None if it says nothing usable.
 
     By the same detection the rest of CineSort uses, because a subtitle and
@@ -169,7 +206,6 @@ def _release_identity(path: Path):
     "Show.S01E01.1080p.BluRay.mkv". Comparing stems reported every tagged
     library's subtitles as orphans AND every video as missing one.
     """
-    result = detect(path)
     name = (result.clean_name or "").strip().lower()
     if len(name) < 2:
         return None
@@ -179,42 +215,36 @@ def _release_identity(path: Path):
     return (name, season, number, result.year)
 
 
-def _companion_observations(by_folder: dict) -> list[dict]:
-    """Subtitles and artwork with nothing to belong to, and the reverse."""
+def _companion_observations(by_folder, identities, should_cancel):
+    """Compare each companion with the video identities already detected."""
     found = []
     for paths in by_folder.values():
-        videos = {_release_identity(p) for p in paths
-                  if p.suffix.lower() in VIDEO_EXTENSIONS} - {None}
-
-        for path in paths:
+        videos = {p: identities[p] for p in _checked(paths, should_cancel) if p in identities}
+        known = set(videos.values()) - {None}
+        subtitled = set()
+        for path in _checked(paths, should_cancel):
             suffix = path.suffix.lower()
-            if suffix not in COMPANION_EXTENSIONS:
+            if suffix not in COMPANION_EXTENSIONS and suffix not in SUBTITLE_EXTENSIONS:
                 continue
             if path.stem.lower() in ARTWORK_NAMES:
-                continue          # cover.jpg belongs to the folder, not a file
-            if _release_identity(path) in videos:
                 continue
-            found.append({"kind": ORPHAN_COMPANION, "path": str(path),
-                          "detail": f"{path.name} has no video beside it."})
-
-    # A video with no subtitle in a folder where everything else has one.
-    for paths in by_folder.values():
-        videos = [p for p in paths if p.suffix.lower() in VIDEO_EXTENSIONS]
-        if len(videos) < MIN_FOLDER_FOR_NAMING:
+            identity = _release_identity(detect(path, read_tags=False))
+            if identity not in known:
+                found.append({"kind": ORPHAN_COMPANION, "path": str(path),
+                              "detail": f"{path.name} has no video beside it."})
+            elif suffix in SUBTITLE_EXTENSIONS:
+                subtitled.add(identity)
+        if len(videos) < MIN_FOLDER_FOR_NAMING or None in videos.values():
             continue
-        subtitled = {_release_identity(p) for p in paths
-                     if p.suffix.lower() in SUBTITLE_EXTENSIONS} - {None}
-        if not subtitled:
-            continue
-        for video in videos:
-            if _release_identity(video) not in subtitled:
-                found.append({"kind": MISSING_SUBTITLE, "path": str(video),
-                              "detail": f"{video.name} has no subtitle, "
-                                        f"while others in this folder do."})
+        missing = [p for p in _checked(videos, should_cancel) if videos[p] not in subtitled]
+        if len(missing) == 1:
+            video = missing[0]
+            found.append({"kind": MISSING_SUBTITLE, "path": str(video),
+                          "detail": f"{video.name} has no subtitle while every other video here does."})
     return found
 
 
-def _naming_observations(by_folder: dict) -> list[dict]:
+def _naming_observations(by_folder: dict, should_cancel) -> list[dict]:
     """Files that do not look like their neighbours.
 
     Only where there IS a convention to be out of step with: a folder where
@@ -222,15 +252,16 @@ def _naming_observations(by_folder: dict) -> list[dict]:
     """
     found = []
     for folder, paths in by_folder.items():
-        media = [p for p in paths if _is_media(p)]
+        media = [p for p in _checked(paths, should_cancel) if _is_media(p)]
         if len(media) < MIN_FOLDER_FOR_NAMING:
             continue
-        shapes = Counter(_name_shape(p.name) for p in media)
+        names = {p: _name_shape(p.name) for p in _checked(media, should_cancel)}
+        shapes = Counter(names.values())
         majority, count = shapes.most_common(1)[0]
         if count / len(media) < NAMING_MAJORITY:
             continue
-        for path in media:
-            if _name_shape(path.name) != majority:
+        for path in _checked(media, should_cancel):
+            if names[path] != majority:
                 found.append({"kind": INCONSISTENT_NAMING, "path": str(path),
                               "detail": f"{path.name} is not named like the "
                                         f"{count} other files in this folder."})

@@ -12,6 +12,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
     // Downloads have no UI in the Electron renderer — the CSV export hands its
     // URL to the OS browser instead (main.js restricts it to this backend).
     openExternal: (url) => ipcRenderer.invoke("shell:openExternal", url),
+    openHelp: (key, version) => ipcRenderer.invoke("shell:openHelp", key, version),
+    supportsUpdate: names => ipcRenderer.invoke("update:supports", names),
     // Desktop tray mode. Mirrors the saved setting into the running shell so
     // toggling it in Settings takes effect without a restart.
     setTray: (enabled) => ipcRenderer.invoke("tray:set", !!enabled),
@@ -63,6 +65,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
     // Fired when an installed update awaits a restart (deb/rpm upgrade seen
     // on disk, or a replaced AppImage). Payload: {latest, running, mode}.
     // The renderer shows the themed restart prompt.
+    pendingRestart: () => ipcRenderer.invoke("update:pending"),
     onUpdateRestartPending: (cb) => {
         ipcRenderer.removeAllListeners("update:restart-pending");
         ipcRenderer.on("update:restart-pending", (_evt, info) => cb(info));

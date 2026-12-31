@@ -32,10 +32,9 @@ const { spawn, execFileSync } = require("child_process");
 
 // Everything the backend imports at startup. Checked as one statement: a
 // partial list is how a venv missing only `fastapi` was called healthy.
-const REQUIRED_IMPORTS = ["pydantic_core", "uvicorn", "httpx", "fastapi"];
-const IMPORT_PROBE = `import ${REQUIRED_IMPORTS.join(", ")}`;
-
-const PYTHON_MIN_MINOR = 9;          // require Python >= 3.9
+const PROBE = path.join(__dirname, "..", "app", "runtime_probe.py");
+const DEFAULT_PINS = path.join(__dirname, "..", "requirements.txt");
+const PYTHON_MIN_MINOR = 11;
 const PYTHON_MAX_MINOR = 20;         // upper bound of the versioned-name search
 const PYTHON_SEARCH_PREFIXES = ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"];
 
@@ -160,10 +159,10 @@ function architectureProblem(venvDir, arch) {
     return "";
 }
 
-/** Run `python -c "import …"` for every import the server needs. */
-function probeImports(pythonPath, { run = defaultProbeRunner } = {}) {
+/** Verify installed versions and imports with the same script as the native CLI. */
+function probeImports(pythonPath, { run = defaultProbeRunner, requirementsFile = DEFAULT_PINS, arch = process.arch } = {}) {
     try {
-        run(pythonPath, ["-c", IMPORT_PROBE]);
+        run(pythonPath, ["-I", "-B", PROBE, requirementsFile, archTag(arch) || arch]);
         return true;
     } catch (err) {
         return { error: err.message };
@@ -175,9 +174,24 @@ function defaultProbeRunner(pythonPath, args) {
 }
 
 /** The identity a cached health answer is valid for. */
-function healthIdentity(pythonPath, { appVersion, requirements }) {
+function packageIdentity(venv) {
+    const python = readVenvPythonVersion(venv);
+    if (!python) return "";
+    const site = path.join(venv, "lib", `python${python.major}.${python.minor}`, "site-packages");
+    if (!fs.existsSync(site)) return "";
+    const metadata = fs.readdirSync(site).filter(name => name.endsWith(".dist-info")).sort()
+        .map(name => path.join(site, name, "METADATA"));
+    return JSON.stringify([site, ...metadata].map(file => {
+        const stat = fs.statSync(file);
+        return [file, stat.ino, stat.ctimeMs];
+    }));
+}
+
+function healthIdentity(pythonPath, { appVersion, requirements, arch, requirementsFile }) {
     const real = fs.realpathSync(pythonPath);
     return {
+        schema: 2, arch, pins: readRequirementsFingerprint(requirementsFile),
+        packages: packageIdentity(path.dirname(path.dirname(pythonPath))),
         real,
         mtimeMs: fs.statSync(real).mtimeMs,
         venv: fs.realpathSync(path.dirname(path.dirname(pythonPath))),
@@ -187,7 +201,7 @@ function healthIdentity(pythonPath, { appVersion, requirements }) {
 }
 
 function sameIdentity(a, b) {
-    return !!a && !!b && ["real", "mtimeMs", "venv", "appVersion", "requirements"]
+    return !!a && !!b && ["schema", "arch", "pins", "packages", "real", "mtimeMs", "venv", "appVersion", "requirements"]
         .every(key => a[key] === b[key]);
 }
 
@@ -200,7 +214,7 @@ function sameIdentity(a, b) {
  * to be retried on the next launch, not remembered as hopeless.
  */
 function runtimeHealth(venvDir, {
-    arch = process.arch, appVersion = "", requirements = "", stateDir = null,
+    arch = process.arch, appVersion = "", requirements = "", stateDir = null, requirementsFile = DEFAULT_PINS,
     run = defaultProbeRunner,
 } = {}) {
     const python = venvPython(venvDir);
@@ -210,7 +224,7 @@ function runtimeHealth(venvDir, {
     if (archProblem) return { ok: false, reason: `wrong architecture: ${archProblem}` };
 
     let identity;
-    try { identity = healthIdentity(python, { appVersion, requirements }); }
+    try { identity = healthIdentity(python, { appVersion, requirements, arch, requirementsFile }); }
     catch (err) { return { ok: false, reason: `interpreter is unusable: ${err.message}` }; }
 
     const marker = stateDir ? path.join(stateDir, HEALTH_NAME) : null;
@@ -222,7 +236,7 @@ function runtimeHealth(venvDir, {
         } catch {}
     }
 
-    const probe = probeImports(python, { run });
+    const probe = probeImports(python, { run, arch, requirementsFile });
     if (probe !== true) {
         return { ok: false, reason: `missing dependencies (${probe.error})` };
     }
@@ -237,18 +251,25 @@ function runtimeHealth(venvDir, {
 
 /** Find a system Python binary. Returns { path, major, minor } or null. */
 function probeSystemPython(preferMinor = null, {
-    prefixes = PYTHON_SEARCH_PREFIXES, exists = fs.existsSync,
+    prefixes = PYTHON_SEARCH_PREFIXES, exists = fs.existsSync, run = defaultProbeRunner,
 } = {}) {
-    if (preferMinor !== null) {
+    function compatible(file, minor) {
+        if (!exists(file)) return false;
+        try {
+            run(file, ["-I", "-c", `import sys; sys.exit(sys.version_info[:2] != (3, ${minor}))`]);
+            return true;
+        } catch { return false; }
+    }
+    if (Number.isInteger(preferMinor) && preferMinor >= PYTHON_MIN_MINOR) {
         for (const pre of prefixes) {
             const p = path.join(pre, `python3.${preferMinor}`);
-            if (exists(p)) return { path: p, major: 3, minor: preferMinor };
+            if (compatible(p, preferMinor)) return { path: p, major: 3, minor: preferMinor };
         }
     }
     for (let minor = PYTHON_MAX_MINOR; minor >= PYTHON_MIN_MINOR; minor--) {
         for (const pre of prefixes) {
             const p = path.join(pre, `python3.${minor}`);
-            if (exists(p)) return { path: p, major: 3, minor };
+            if (compatible(p, minor)) return { path: p, major: 3, minor };
         }
     }
     return null;
@@ -387,7 +408,7 @@ async function buildRuntime({
         });
         onProgress("verifying");
         // The same check the launch path makes, before this replaces anything.
-        if (probeImports(venvPython(scratch), { run: probe }) !== true) {
+        if (probeImports(venvPython(scratch), { run: probe, arch, requirementsFile }) !== true) {
             throw new Error("the new environment still cannot import the app's dependencies");
         }
     } catch (err) {
@@ -424,7 +445,7 @@ async function buildRuntime({
  */
 function resolveExistingRuntime({
     resourcesPath = "", projectRoot = "", homeDir = os.homedir(),
-    arch = process.arch, appVersion = "", requirements = "", stateDir = null,
+    arch = process.arch, appVersion = "", requirements = "", stateDir = null, requirementsFile = DEFAULT_PINS,
     run = defaultProbeRunner,
 } = {}) {
     const bundled = resourcesPath ? path.join(resourcesPath, "venv") : "";
@@ -440,7 +461,7 @@ function resolveExistingRuntime({
     for (const candidate of candidates) {
         if (!candidate.venvDir || !fs.existsSync(venvPython(candidate.venvDir))) continue;
         const health = runtimeHealth(candidate.venvDir,
-                                    { arch, appVersion, requirements, stateDir, run });
+                                    { arch, appVersion, requirements, requirementsFile, stateDir, run });
         if (health.ok) return { ...candidate, python: venvPython(candidate.venvDir), health };
         problems.push(`${candidate.source}: ${health.reason}`);
     }
@@ -460,7 +481,7 @@ function venvPackageHint({ exists = fs.existsSync } = {}) {
 }
 
 module.exports = {
-    REQUIRED_IMPORTS, IMPORT_PROBE, MANIFEST_NAME, HEALTH_NAME,
+    MANIFEST_NAME, HEALTH_NAME,
     PYTHON_MIN_MINOR, PYTHON_MAX_MINOR, PYTHON_SEARCH_PREFIXES,
     archTag, userVenvDir, venvPython,
     requirementsFingerprint, readRequirementsFingerprint,

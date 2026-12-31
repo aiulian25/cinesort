@@ -257,3 +257,38 @@ def test_a_batch_larger_than_the_cap_is_refused(client):
 
 def test_cancelling_nothing_is_not_an_error(client):
     assert client.post("/api/duplicates-cancel").status_code == 200
+
+
+def test_linked_names_cached_reads_and_preserved_timestamp_replacement(tmp_path):
+    import os
+    a, b = tmp_path / "a", tmp_path / "b"
+    first = write(a, b"same")
+    os.link(a, b)
+    pair = [first, dict(first, path=str(b), filename="b")]
+    report = checksums.find_identical(pair)
+    assert report["bytes_read"] == 4
+    assert report["reclaimable"] == 0
+    assert report["logical_duplicate_bytes"] == 4
+    assert checksums.find_identical(pair)["bytes_read"] == 0
+    stamp = a.stat().st_mtime_ns
+    b.unlink()
+    b.write_bytes(b"else")
+    os.utime(b, ns=(stamp, stamp))
+    assert checksums.find_identical(pair)["groups"] == []
+
+
+def test_file_changed_during_read_is_unknown(tmp_path, monkeypatch):
+    paths = [tmp_path / name for name in ("a", "b")]
+    files = [write(path, b"same") for path in paths]
+    original = checksums.file_digest
+
+    def replace(path, **options):
+        digest = original(path, **options)
+        if path == paths[0]:
+            path.write_bytes(b"else")
+        return digest
+
+    monkeypatch.setattr(checksums, "file_digest", replace)
+    report = checksums.find_identical(files)
+    assert not report["groups"]
+    assert report["failures"][0]["filename"] == "a"

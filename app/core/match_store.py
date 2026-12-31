@@ -40,7 +40,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
-from app.core.config import config_file, write_private
+from app.core.config import config_file, preserve_before_rewrite, write_private
 from app.core.jobs import Busy, STORE_LOCK_TIMEOUT, store_lock
 
 ENABLE_KEY = "CINESORT_REMEMBER_MATCHES"
@@ -52,9 +52,9 @@ MAX_TEXT = 300
 EVIDENCE_RENAMED = "renamed"            # a rename of this match succeeded
 
 # What a name is rendered from, and what says which record it is.
-TEXT_FIELDS = ("show", "title", "range_title", "air_date", "tmdbid", "imdbid",
+TEXT_FIELDS = ("show", "position_verified", "title", "range_title", "air_date", "tmdbid", "imdbid",
                "collection", "datasource", "show_id", "corrected_from")
-NUMBER_FIELDS = ("year", "show_year", "season", "episode", "episode_end")
+NUMBER_FIELDS = ("year", "show_year", "season", "episode", "episode_end", "absolute")
 ORDER_FIELDS = ("name", "version", "group_id")
 FINGERPRINT_FIELDS = ("kind", "size", "mtime_ns", "inode", "device")
 NANOSECONDS = 1_000_000_000
@@ -115,7 +115,11 @@ def record_of(metadata: dict) -> Optional[tuple]:
 
 
 def _fingerprint(raw) -> Optional[dict]:
-    if not isinstance(raw, dict):
+    # Older records may lack a timestamp. Keep them visible for management,
+    # but version_of still refuses reuse without an exact integer timestamp.
+    if (not isinstance(raw, dict) or raw.get("kind") != "file"
+            or type(raw.get("size")) is not int or raw["size"] < 0
+            or (raw.get("mtime_ns") is not None and type(raw["mtime_ns"]) is not int)):
         return None
     return {field: raw.get(field) for field in FINGERPRINT_FIELDS}
 
@@ -128,18 +132,26 @@ def _clean(entry) -> Optional[dict]:
     saved = entry.get("saved")
     if not metadata or not fingerprint or not isinstance(saved, str):
         return None
+    try:
+        datetime.fromisoformat(saved)
+    except ValueError:
+        return None
     return {"fingerprint": fingerprint, "metadata": metadata,
             "language": _text(entry.get("language")) or "",
             "evidence": _text(entry.get("evidence")) or EVIDENCE_RENAMED,
-            "saved": saved[:32]}
+            "saved": saved}
 
 
 def _is_current(entry: dict) -> bool:
-    try:
-        saved = datetime.fromisoformat(entry["saved"])
-    except ValueError:
-        return False
-    return datetime.now() - saved <= timedelta(days=MAX_AGE_DAYS)
+    saved = datetime.fromisoformat(entry["saved"])
+    return datetime.now(saved.tzinfo) - saved <= timedelta(days=MAX_AGE_DAYS)
+
+
+def _supported(raw):
+    schema = raw.get("schema", SCHEMA_VERSION)
+    if type(schema) is not int or schema != SCHEMA_VERSION:
+        raise NewerStore("Unsupported matches.json schema. Use a compatible CineSort.")
+    return isinstance(raw.get("entries"), dict)
 
 
 def _read() -> dict:
@@ -150,13 +162,10 @@ def _read() -> dict:
         return {}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (ValueError, RecursionError):
         return {}
-    if not isinstance(raw, dict) or not isinstance(raw.get("entries"), dict):
+    if not isinstance(raw, dict) or not _supported(raw):
         return {}
-    schema = raw.get("schema")
-    if isinstance(schema, int) and schema > SCHEMA_VERSION:
-        raise NewerStore(f"matches.json is schema {schema}; this version reads {SCHEMA_VERSION}")
     entries = {}
     for key, entry in raw["entries"].items():
         cleaned = _clean(entry)
@@ -169,7 +178,7 @@ def load() -> dict:
     """Every usable entry, or none: reading never fails a match."""
     try:
         return _read()
-    except NewerStore:
+    except (OSError, NewerStore):
         return {}
 
 
@@ -179,7 +188,9 @@ def version_of(fingerprint: Optional[dict]) -> Optional[tuple]:
     below the second (SMB keeps 100 ns, some FAT-derived shares two seconds
     — a difference this still tolerates only within the same second), and
     about inodes and devices entirely."""
-    if not fingerprint or fingerprint.get("mtime_ns") is None:
+    if (not fingerprint or fingerprint.get("kind") != "file"
+            or type(fingerprint.get("size")) is not int or fingerprint["size"] < 0
+            or type(fingerprint.get("mtime_ns")) is not int):
         return None
     return (fingerprint.get("kind"), fingerprint.get("size"),
             fingerprint["mtime_ns"] // NANOSECONDS)
@@ -192,6 +203,23 @@ def identity_of(path, fingerprint: Optional[dict]) -> Optional[tuple]:
     return (Path(str(path)).name, version) if version else None
 
 
+def _portable_record(entry: dict) -> Optional[tuple]:
+    """A portable match names one film or episode run, not just a show."""
+    meta = entry["metadata"]
+    record = record_of(meta)
+    if not record:
+        return None
+    key = (record, entry.get("language"), meta.get("tmdbid"), meta.get("imdbid"))
+    if not meta.get("show"):
+        return ("movie", key)
+    season, episode, end = meta.get("season"), meta.get("episode"), meta.get("episode_end")
+    if (season is None or season < 0 or episode is None or episode < 0
+            or (end is not None and end < episode)):
+        return None
+    return ("series", key, season, episode, end, meta.get("episode_order"),
+            meta.get("absolute"), meta.get("air_date"), meta.get("position_verified"))
+
+
 def by_identity(entries: dict) -> dict:
     """identity → entry, for looking a file up by what it is. Two entries
     with one identity are the same file in two places, confirmed as
@@ -201,9 +229,12 @@ def by_identity(entries: dict) -> dict:
         identity = identity_of(path, entry["fingerprint"])
         if identity is None:
             continue
-        other = found.get(identity)
-        agrees = other is None or record_of(other["metadata"]) == record_of(entry["metadata"])
-        found[identity] = entry if agrees else None
+        if identity not in found:
+            found[identity] = entry if _portable_record(entry) is not None else None
+        elif found[identity] is not None and (
+                _portable_record(found[identity]) != _portable_record(entry)):
+            # Keep the conflict for the entire load, including later duplicates.
+            found[identity] = None
     return {identity: entry for identity, entry in found.items() if entry is not None}
 
 
@@ -219,8 +250,8 @@ def find(entries: dict, identities: dict, path: str, fingerprint: Optional[dict]
     """The usable entry for the file at `path`: the one stored under that
     path, else the one stored for a file of the same name and version."""
     at_path = entries.get(path)
-    if usable(at_path, fingerprint, language):
-        return at_path
+    if at_path is not None:
+        return at_path if usable(at_path, fingerprint, language) else None
     elsewhere = identities.get(identity_of(path, fingerprint))
     return elsewhere if usable(elsewhere, fingerprint, language) else None
 
@@ -229,6 +260,12 @@ def _write(entries: dict) -> None:
     kept = dict(list(entries.items())[-MAX_ENTRIES:])      # oldest first out
     path = store_file()
     path.parent.mkdir(parents=True, exist_ok=True)
+
+    def recognized(raw):
+        return (_supported(raw) and set(raw) <= {"schema", "entries"}
+                and all(row is not None and _clean(row) == row for row in raw["entries"].values()))
+
+    preserve_before_rewrite(path, recognized)
     write_private(path, json.dumps({"schema": SCHEMA_VERSION, "entries": kept}))
 
 

@@ -68,10 +68,13 @@ def test_all_known_types_are_accepted():
     assert clean(media_types=list(ALLOWED_MEDIA_TYPES))["media_types"] == list(ALLOWED_MEDIA_TYPES)
 
 
-@pytest.mark.parametrize("value", [[], ["bogus"], None, "movie"])
-def test_an_empty_or_unusable_selection_means_every_type(value):
-    """A rule that matches nothing is a broken rule, not an intent."""
-    assert clean(media_types=value)["media_types"] is None
+@pytest.mark.parametrize("value", [[], ["bogus"], None, "movie", "", 1])
+def test_only_a_null_or_absent_filter_defaults_to_all_types(value):
+    result = clean(media_types=value)
+    if value is None:
+        assert result["media_types"] is None
+    else:
+        assert result is None
 
 
 # ── the existing contract is untouched ───────────────────────────────────
@@ -358,7 +361,7 @@ def test_a_failed_operation_is_retried_not_forgotten(watched, monkeypatch):
     assert media.exists()
     assert "will retry" in messages()[-1]
 
-    state = main._watch_state[str(watched.resolve())]
+    state = state_of(watched)
     assert str(media.resolve()) not in state["done"]
     assert state["retry"][str(media.resolve())]["attempts"] == 1
 
@@ -387,13 +390,19 @@ def test_retries_back_off_and_then_stop(watched, monkeypatch):
 
     # Generous: each attempt waits longer than the last, so the poll count has
     # to cover the whole doubling sequence.
-    poll(rule(watched), 200)
+    async def run():
+        return [item for _ in range(200) for item in await main._watch_one(rule(watched))]
 
-    state = main._watch_state[str(watched.resolve())]
+    outcomes = asyncio.run(run())
+    assert [item["attempts"] for item in outcomes] == [1, 2, 3, 4, 5]
+    assert [item["next_poll"] for item in outcomes] == [item["poll"] for item in outcomes[1:]] + [None]
+    assert outcomes[-1]["status"] == "exhausted"
+    assert any("after 5 attempts" in m for m in messages())
+    state = state_of(watched)
     assert str(media.resolve()) in state["done"]      # stopped trying
     assert str(media.resolve()) not in state["retry"]
     assert any("gave up on Show.S01E01.mkv" in m for m in messages())
-    assert sum("will retry" in m for m in messages()) == main.WATCH_RETRY_LIMIT
+    assert sum("will retry" in m for m in messages()) == main.WATCH_RETRY_LIMIT - 1
 
 
 # ── a rule does not re-organize its own output ───────────────────────────
@@ -441,6 +450,8 @@ def test_a_conflict_at_full_score_never_reaches_the_rename_worker(watched, monke
 
     assert media.exists()
     assert "nothing safe to organize" in messages()[-1]
+    assert "1.00 <" not in messages()[-1]
+    assert "placed for certain" in messages()[-1]
 
 
 def test_a_result_without_a_decision_is_left_in_place(watched, monkeypatch):
@@ -604,7 +615,7 @@ def video(folder, name="Show.S01E01.mkv", content=b"x" * 10):
 
 
 def state_of(folder):
-    return main._watch_state[str(folder)]
+    return main._watch_state[main.rule_key(rule(folder))]
 
 
 def test_nothing_is_detected_while_files_settle(watched, monkeypatch):
@@ -790,7 +801,7 @@ def test_lookups_that_keep_failing_back_off_and_then_stop(watched, monkeypatch):
     poll(rule(watched), 200)
     state = state_of(watched)
 
-    assert len(batches) == main.WATCH_RETRY_LIMIT + 1
+    assert len(batches) == main.WATCH_RETRY_LIMIT
     assert str(media) in state["done"] and str(media) not in state["retry"]
     assert any("gave up on Show.S01E01.mkv" in message for message in messages())
 
@@ -979,3 +990,298 @@ def test_after_a_restart_a_copied_file_is_recognised_without_asking_a_provider(
 
     assert asked == []
     assert [bool(row.get("reused")) for row in matched] == [True]
+
+
+def test_watch_reports_each_retained_stage_once_without_retry(watched, monkeypatch):
+    dest = watched.parent / "organized"
+    stub_match(monkeypatch, destination=lambda f: str(dest / f["filename"]))
+    for n in (1, 2):
+        (watched / f"Show.S01E0{n}.mkv").write_bytes(b"video")
+    replace = os.replace
+
+    def deny(staged, destination):
+        if Path(destination).parent == dest:
+            raise OSError(errno.ENOSPC, "full")
+        replace(staged, destination)
+
+    monkeypatch.setattr(os, "replace", deny)
+    config = rule(watched, action="copy")
+    settle(config)
+    poll(config, 4)
+    stages = list(dest.glob(".cinesort-partial-*"))
+    assert len(stages) == 2
+    for stage in stages:
+        assert stage.read_bytes() == b"video"
+        assert any(str(stage) in message for message in messages())
+    assert not main._watch_state[main.rule_key(config)]["retry"]
+
+
+def test_watch_leaves_captions_with_the_unmatched_local_video(watched, monkeypatch):
+    local, remote = watched / "A/Movie.mkv", watched / "B/Movie.mkv"
+    caption = local.with_suffix(".en.srt")
+    destination = watched / "B/Found.mkv"
+    for path in (local, remote, caption):
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"fixture")
+
+    async def matched(req, **kwargs):
+        videos = [f for f in req.files if f["path"].endswith(".mkv")]
+        subs = [f for f in req.files if f["path"].endswith(".srt")]
+        results = [{"original": f["path"], "matched": f["path"] == str(remote),
+                    "score": 1 if f["path"] == str(remote) else 0,
+                    "new_path": str(destination) if f["path"] == str(remote) else None}
+                   for f in videos]
+        assert not main._pair_subtitles(subs, videos, results)
+        main._apply_decisions(results)
+        return {"results": results, "conflicts": [], "source_errors": {}, "selections": []}
+
+    monkeypatch.setattr(main, "_match_files_impl", matched)
+    settle(rule(watched, recursive=True, action="move"))
+    assert destination.exists() and not remote.exists()
+    assert local.exists() and caption.exists()
+    assert not destination.with_suffix(".en.srt").exists()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_same_folder_rules_observe_independent_windows(watched, monkeypatch, reverse):
+    from app import cli
+    rules = [rule(watched, media_types=[kind]) for kind in ("series", "movie", "music")]
+    if reverse:
+        rules.reverse()
+    rules.extend([dict(rules[1]), dict(rules[1])])
+    monkeypatch.setattr(main, "load_watches", lambda: rules)
+    batches = counted_match(monkeypatch, score=LOW_SCORE)
+    video(watched, "Alpha.2001.mkv")
+    video(watched)
+    for _ in range(main._watch_settle_polls()):
+        asyncio.run(cli._watch_once(0))
+        assert not batches
+    for _ in range(3):
+        asyncio.run(cli._watch_once(0))
+    assert sorted(batches) == [["Alpha.2001.mkv"], ["Show.S01E01.mkv"]]
+    assert len(main._watch_state) == 3 and len(main._watch_status) == 2
+
+
+def test_edited_filter_starts_a_new_window(watched, monkeypatch):
+    batches = counted_match(monkeypatch, score=LOW_SCORE)
+    video(watched)
+    settle(rule(watched, media_types=["movie"]))
+    edited = rule(watched, media_types=["series"])
+    poll(edited, main._watch_settle_polls())
+    assert not batches
+    poll(edited)
+    assert batches == [["Show.S01E01.mkv"]]
+
+
+def test_bad_saved_rules_are_isolated_and_empty_new_filters_refused(watched):
+    import json
+    from app.core.watches import watches_file
+    valid = rule(watched)
+    bad = [dict(valid, **fields) for fields in ({"action": []}, {"datasource": {}},
+                                                {"media_types": 3}, {"media_types": []})]
+    watches_file().parent.mkdir(parents=True, exist_ok=True)
+    watches_file().write_text(json.dumps([*bad, valid]))
+    assert load_watches() == [valid]
+    with pytest.raises(ValueError, match="media type"):
+        save_watches([dict(valid, media_types=[])])
+    assert load_watches() == [valid]
+
+
+def test_watch_edit_during_lookup_cannot_execute_the_old_rule(watched, monkeypatch):
+    stub_match(monkeypatch)
+    match = main._match_files_impl
+    media = video(watched)
+
+    async def change(req, **kwargs):
+        await main.post_watches(main.WatchListRequest(watches=[rule(watched, media_types=["movie"])]))
+        return await match(req, **kwargs)
+
+    monkeypatch.setattr(main, "_match_files_impl", change)
+    settle(rule(watched))
+    assert media.exists() and not (watched / "organized").exists()
+
+
+def test_rule_reload_and_reorder_keep_unchanged_decisions(watched, monkeypatch):
+    batches = counted_match(monkeypatch, score=LOW_SCORE)
+    video(watched)
+    rules = [rule(watched, media_types=[kind]) for kind in ("movie", "series")]
+    for order in (rules, rules[::-1]):
+        asyncio.run(main.post_watches(main.WatchListRequest(watches=order)))
+        for config in main._active_watches(load_watches()):
+            settle(config)
+    assert batches == [["Show.S01E01.mkv"]]
+
+
+@pytest.mark.parametrize("action", ["move", "copy", "hardlink", "symlink", "keeplink"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_recursive_output_stays_put_across_restart(watched, monkeypatch, action, nested):
+    source = watched / "Incoming.2001.mkv"
+    source.write_bytes(b"first")
+    library = watched / "Library" if nested else watched
+    library.mkdir(exist_ok=True)
+    config = rule(watched, action=action, output_dir=str(library) if nested else "",
+                  template="{n}/{n}")
+    seen = []
+
+    def render(file):
+        original = Path(file["path"])
+        seen.append(original)
+        name = "Other" if original.read_bytes() == b"later" else "Film"
+        return str(main.build_new_path(original, config["template"], {"n": name},
+                                       library if nested else original.parent))
+
+    stub_match(monkeypatch, destination=render)
+    output = library / "Film/Film.mkv"
+    for _ in range(2):
+        poll(config, 3 * (main._watch_settle_polls() + 1))
+        assert output.read_bytes() == b"first"
+        assert len(main.history.get_recent()) == 1
+        main._watch_state.clear()
+    assert seen == [source]
+    output.unlink()
+    output.write_bytes(b"later")
+    settle(config)
+    assert (output in seen) is (not nested)
+    if not nested:
+        assert (output.parent / "Other/Other.mkv").read_bytes() == b"later"
+
+
+@pytest.mark.parametrize("layout", ["Film/Film.mkv", "Show/Season 1/Episode.mkv",
+                                     "Artist/Album/Song.mp3"])
+def test_existing_complete_layout_remains_in_place(watched, monkeypatch, layout):
+    original = watched / "collection" / layout
+    original.parent.mkdir(parents=True)
+    original.write_bytes(b"first")
+    base = original.parent.parent if layout.startswith("Show") else original.parent
+    stub_match(monkeypatch, destination=lambda _: str(base / layout), naming={"base": str(base)})
+    settle(rule(watched))
+    assert original.exists() and not main.history.get_recent()
+    assert "already organized" in messages()[-1]
+
+
+def test_copy_outlives_history_without_repeating_operation(watched, monkeypatch):
+    source = video(watched)
+    output = watched / "organized" / source.name
+    stub_match(monkeypatch)
+    config = rule(watched, action="copy")
+    settle(config)
+    assert output.is_file()
+    main.history.clear_history()
+    main._watch_state.clear()
+    settle(config)
+    assert not main.history.get_recent()
+    assert "occupied" in messages()[-1]
+    output.unlink()
+    settle(config)
+    assert output.is_file()
+
+
+def test_watch_keeps_match_naming_for_replay(watched, monkeypatch):
+    destination = watched.parent / "library"
+    destination.mkdir()
+    video(watched)
+    stub_match(monkeypatch, destination=lambda _: str(destination / "Film.mkv"),
+               naming=main._naming_snapshot({"n": "Film", "vf": "1080p"}, destination, "{n}"))
+    settle(rule(watched, output_dir=str(destination)))
+    entry = main.history.get_recent()[0]
+    assert entry.naming["bindings"]["vf"] == "1080p"
+    assert asyncio.run(main.reapply_template(main.ReapplyRequest(id=entry.id, template="{n}")))["unchanged"]
+
+
+@pytest.mark.parametrize("seasons", [(1, 2), (1, 2, 3)])
+def test_absolute_watch_retries_only_until_season_recovers(watched, monkeypatch, seasons):
+    from tests.test_season_fetch import OutageTMDb, NoOMDb
+    provider = OutageTMDb(fail_on={2}, season_numbers=seasons)
+    monkeypatch.setattr(main, "tmdb", provider)
+    monkeypatch.setattr(main, "omdb", NoOMDb())
+    source = video(watched, "[Group] Anime Show - 03 [1080p].mkv")
+    target = watched.parent / "organized"
+    target.mkdir()
+    watch = rule(watched, output_dir=str(target), template="{n} - {s00e00}")
+    settle(watch)
+    state = main._watch_state[main.rule_key(watch)]
+    assert state["retry"][str(source)]["attempts"] == 1
+    assert source.exists() and not main.history.get_recent()
+    provider.fail_on.clear()
+    poll(watch, 8)
+    assert (target / "Anime Show - S02E01.mkv").is_file()
+    assert len(main.history.get_recent()) == 1
+
+
+@pytest.mark.parametrize("failed", ["First", "Second"])
+def test_music_watch_only_retries_the_timed_out_track(watched, monkeypatch, failed):
+    import httpx
+
+    async def recording(artist, title):
+        if failed in title:
+            raise httpx.ReadTimeout("track")
+        return []
+
+    async def releases(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(main.mb, "search_recording", recording)
+    monkeypatch.setattr(main.mb, "search_releases", releases)
+    files = {name: str(video(watched, f"Band - {name}.mp3")) for name in ("First", "Second")}
+    watch = rule(watched, media_types=["music"])
+    settle(watch)
+    state = main._watch_state[main.rule_key(watch)]
+    assert set(state["done"]) == set(files.values()) - {files[failed]}
+    assert set(state["retry"]) == {files[failed]}
+    assert state["retry"][files[failed]]["attempts"] == 1
+    poll(watch, 3)
+    assert state["retry"][files[failed]]["attempts"] == 2
+
+
+def test_duplicate_targets_wait_for_review(watched, monkeypatch):
+    target = watched.parent / "shared.mkv"
+    batches = counted_match(monkeypatch, destination=lambda _: str(target))
+    video(watched, "One.mkv")
+    video(watched, "Two.mkv")
+    poll(rule(watched), 20)
+    assert len(batches) == 1 and not target.exists()
+    assert "same destination" in messages()[-1]
+
+
+def test_deferred_lookup_waits_and_replacement_resets_attempts(watched, monkeypatch):
+    clock = [0]
+    monkeypatch.setattr(main.retry, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(main, "_watch_interval", lambda: 60)
+    batches = counted_match(monkeypatch, forced={
+        "decision": decision.UNMATCHED, "reason_codes": [decision.PROVIDER_FAILED]},
+        matched=False, new_path=None, score=0, reason="provider deferred", retry_after=600)
+    path = video(watched)
+    watch = rule(watched)
+    poll(watch, main._watch_settle_polls())
+    [outcome] = asyncio.run(main._watch_one(watch))
+    assert outcome["attempts"] == 1 and outcome["next_poll"] == outcome["poll"] + 10
+    assert outcome["reason"] == "provider deferred"
+    poll(watch, 12)
+    assert len(batches) == 1
+    clock[0] = 600
+    poll(watch)
+    assert state_of(watched)["retry"][str(path)]["attempts"] == 2
+    path.write_bytes(b"new version")
+    settle(watch)
+    assert state_of(watched)["retry"][str(path)]["attempts"] == 1
+
+
+def test_oversized_ready_set_is_held_before_detection(watched, monkeypatch):
+    monkeypatch.setattr(main, "MAX_BATCH_FILES", 1)
+    for name in ("A.mkv", "B.mkv"):
+        (watched / name).write_bytes(b"movie")
+    monkeypatch.setattr(main, "_watch_detect_sync", lambda *args: pytest.fail("partial watch"))
+    settle(rule(watched))
+    assert any("subfolder" in message for message in messages())
+
+
+def test_watch_does_not_retry_a_gap_in_a_successful_catalogue(watched, monkeypatch):
+    from tests.test_season_fetch import OutageTMDb, NoOMDb
+    monkeypatch.setattr(main, "tmdb", OutageTMDb(season_numbers=(1, 3)))
+    monkeypatch.setattr(main, "omdb", NoOMDb())
+    source = video(watched, "[Group] Anime Show - 03 [1080p].mkv")
+    watch = rule(watched, template="{n} - {s00e00}")
+    settle(watch)
+    state = main._watch_state[main.rule_key(watch)]
+    assert str(source) not in state["retry"]
+    assert source.exists() and not main.history.get_recent()

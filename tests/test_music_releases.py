@@ -893,3 +893,132 @@ def test_a_file_the_edition_cannot_place_for_certain_is_held_and_the_rest_are_no
     assert sorted(row["metadata"]["title"] for row in held) == ["Song D", "Song D"]
     assert all("track_claimed_twice" in row["reason_codes"] for row in held)
     assert sum(row["decision"] == "confirmed" for row in rows) == 10
+
+
+def test_manual_release_members_use_the_automatic_album_identity(client):
+    def track(path, artist, **tags):
+        return {"path": path, "media_type": "music", "artist": artist,
+                "tags": {"album": "Hits", **tags}}
+
+    files = [track("/A/CD1/a.flac", "One"), track("/A/Disc 2/b.flac", "Two"),
+             track("/B/c.flac", "One"), track("/A/d.flac", "One", album_artist="Other"),
+             track("/A/e.flac", "One", musicbrainz_album_id=RELEASE_ID),
+             track("/B/f.flac", "Two", musicbrainz_album_id=RELEASE_ID.upper()),
+             track("/A/g.flac", "One", musicbrainz_album_id="0" * 8 + RELEASE_ID[8:])]
+    for i, members in [(0, [0, 1]), (2, [2]), (3, [3]), (4, [4, 5]), (6, [6])]:
+        response = client.post("/api/music/release/members",
+                               json={"path": files[i]["path"], "files": files})
+        assert response.status_code == 200
+        assert response.json()["files"] == [files[j]["path"] for j in members]
+        if len(members) > 1:
+            assert response.json()["artist"] is None
+
+
+@pytest.mark.parametrize("reply", ["missing", "wrong", "empty", "timeout", "valid", "tag"])
+def test_explicit_recording_requires_its_own_response(tmp_path, monkeypatch, reply):
+    from app.api.musicbrainz import MBRecording
+    selected = RECORDING_PAYLOAD["id"]
+    file = tracks_on_disk(tmp_path / "Album", musicbrainz_recording_id=selected)[0]
+    searched = []
+
+    async def lookup(identifier):
+        if reply == "timeout":
+            raise httpx.ReadTimeout("timeout")
+        if reply in ("missing", "tag"):
+            return None
+        returned = {"valid": selected.upper(), "wrong": RELEASE_ID, "empty": None}[reply]
+        return MBRecording(artist="Artist", title="Picked", exact=True, recording_id=returned)
+
+    async def search(*args):
+        searched.append(args)
+        return [MBRecording(artist="Artist", title="Old", score=100, recording_id=RELEASE_ID)]
+
+    monkeypatch.setattr(main, "cached", lambda key, factory: factory())
+    monkeypatch.setattr(main.mb, "lookup_recording", lookup)
+    monkeypatch.setattr(main.mb, "search_recording", search)
+    row = match_music([file], selected_recording_id=None if reply == "tag" else selected)["results"][0]
+    assert bool(searched) == (reply == "tag")
+    assert row["matched"] == (reply in ("valid", "tag"))
+    if row["matched"]:
+        assert row["metadata"]["recording_id"].lower() == (RELEASE_ID if reply == "tag" else selected)
+        if reply == "valid":
+            assert row["metadata"]["artist"] == "Artist"
+    else:
+        assert not row["new_path"]
+        assert row["reason_codes"] == ["provider_failed" if reply == "timeout" else "no_candidate"]
+
+
+def test_provider_cannot_confirm_a_recording_without_returning_its_id(transport):
+    transport({**RECORDING_PAYLOAD, "id": None})
+    result = asyncio.run(main.mb.lookup_recording(RECORDING_PAYLOAD["id"]))
+    assert not result or not result.recording_id
+
+
+def test_release_track_identity_is_specific_to_the_edition(client, tmp_path, monkeypatch):
+    release = two_disc_release()
+    release.media[0].tracks[1].release_track_id = OTHER_RELEASE_ID
+
+    async def get_release(identifier):
+        return release
+
+    monkeypatch.setattr(main.mb, "get_release", get_release)
+    file = audio(tmp_path, "unknown.flac", musicbrainz_release_track_id=OTHER_RELEASE_ID)
+    row = apply(client, [file])["results"][0]
+    assert row["metadata"]["track"] == 2
+    assert row["metadata"]["release_track_id"] == OTHER_RELEASE_ID
+    assert row["metadata"]["recording_id"] == recording_of(2)
+    file["tags"].update(musicbrainz_recording_id=recording_of(2), disc=1, track=2,
+                        musicbrainz_release_track_id=GROUP_ID)
+    assert "track_conflict" in apply(client, [file])["results"][0]["reason_codes"]
+
+
+def test_known_recording_does_not_erase_a_contradictory_tagged_title(client, tmp_path):
+    file = audio(tmp_path, "01.flac", musicbrainz_recording_id=recording_of(1),
+                 title="Entirely Different Song")
+    row = apply(client, [file], release_id=OTHER_RELEASE_ID)["results"][0]
+    assert row["decision"] == "review" and "track_conflict" in row["reason_codes"]
+
+
+def test_musicbrainz_medium_keeps_release_track_and_recording_separate():
+    from app.api.musicbrainz import _medium_from
+    medium = _medium_from({"tracks": [{"id": OTHER_RELEASE_ID,
+                                       "recording": {"id": recording_of(1)}}]}, with_tracks=True)
+    assert medium.tracks[0].release_track_id == OTHER_RELEASE_ID
+    assert medium.tracks[0].recording_id == recording_of(1)
+
+
+def test_inferred_recording_with_contradictory_title_stays_held(tmp_path, monkeypatch):
+    from app.api.musicbrainz import MBRecording
+
+    async def lookup(identifier):
+        return MBRecording(artist="Band", title="Wrong Song", recording_id=identifier, exact=True)
+
+    monkeypatch.setattr(main.mb, "lookup_recording", lookup)
+    monkeypatch.setattr(main, "cached", lambda key, factory: factory())
+    file = audio(tmp_path, "01.flac", title="Airbag", musicbrainz_recording_id=recording_of(1))
+    row = match_music([file])["results"][0]
+    assert row["decision"] == "review" and "track_conflict" in row["reason_codes"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_track_outage_is_local_even_after_album_failure(tmp_path, monkeypatch, reverse):
+    catalogue = Catalogue(monkeypatch)
+    catalogue.fail = httpx.ReadTimeout("album")
+
+    async def recording(artist, title):
+        if title == "First":
+            raise httpx.ReadTimeout("track")
+        return []
+
+    monkeypatch.setattr(main.mb, "search_recording", recording)
+    album = tracks_on_disk(tmp_path / "album")
+    singles = [tracks_on_disk(tmp_path / name, [name], album=name)[0]
+               for name in ("First", "Second")]
+    files = album + singles
+    data = match_music(files[::-1] if reverse else files)
+    reasons = {row["original"]: row["reason_codes"] for row in data["results"]}
+    for item in album + singles[:1]:
+        assert reasons[item["path"]] == ["provider_failed"]
+    assert reasons[singles[1]["path"]] == ["no_candidate"]
+    assert len(data["provider_failures"]) == 2
+    assert "musicbrainz" in data["source_errors"]

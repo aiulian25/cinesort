@@ -55,6 +55,8 @@ YEAR = "year"
 DATE = "date"
 RECORDING_ID = "musicbrainz_recording_id"
 RELEASE_ID = "musicbrainz_album_id"
+RELEASE_TRACK_ID = "musicbrainz_release_track_id"
+RECORDING_SOURCE = "musicbrainz_recording_source"
 # How long the audio is, where the container says so in the header this
 # module already reads. Absent for every other file: nothing is decoded and
 # no external tool is run to find out.
@@ -98,7 +100,7 @@ _ID3_FRAMES = {
 
 # ID3v2 TXXX descriptions, upper-cased.
 _ID3_USER_FRAMES = {
-    "MUSICBRAINZ RELEASE TRACK ID": RECORDING_ID,
+    "MUSICBRAINZ RELEASE TRACK ID": RELEASE_TRACK_ID,
     "MUSICBRAINZ ALBUM ID": RELEASE_ID,
 }
 
@@ -329,12 +331,14 @@ def _read_id3_frame(tags: dict, frame_id: str, payload: bytes) -> None:
         description, _, value = _decode_id3_text(payload).partition("\x00")
         field = _ID3_USER_FRAMES.get(description.strip().upper())
         if field:
-            _store(tags, field, value)
+            _store(tags, field, value.lstrip("\ufeff"))
         return
     if frame_id == "UFID":
         owner, separator, identifier = payload.partition(b"\x00")
         if separator and owner.decode("latin-1", "replace") == _MUSICBRAINZ_OWNER:
             _store(tags, RECORDING_ID, identifier.decode("ascii", "replace"))
+            if RECORDING_ID in tags:
+                _store(tags, RECORDING_SOURCE, "UFID")
         return
     field = _ID3_FRAMES.get(frame_id)
     if field:

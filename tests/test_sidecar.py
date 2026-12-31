@@ -632,3 +632,35 @@ def test_a_sidecar_that_contradicts_the_name_holds_the_match_and_says_which(tmp_
 
     assert result["reason_codes"] == ["id_conflict"]
     assert "its .nfo file carries a different id" in result["reason"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_one_conflicting_nfo_does_not_change_another_film(tmp_path, monkeypatch, reverse):
+    from app.core.cache import provider_cache
+
+    clean = touch(tmp_path / "clean" / "Heat (1995) [tmdbid-949].mkv")
+    held = touch(tmp_path / "held" / clean.name)
+    nfo(held.with_suffix(".nfo"), "<movie><uniqueid type='tmdb'>1000</uniqueid></movie>")
+    monkeypatch.setenv("CINESORT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(main, "tmdb", OnlyById())
+    monkeypatch.setattr(main.omdb, "enabled", False, raising=False)
+    provider_cache.clear()
+    files = main._scan_dir_sync(str(tmp_path), True, {"seen": 0, "media": 0})["files"]
+    request = main.MatchRequest(files=sorted(files, key=lambda f: f["path"], reverse=reverse),
+                                datasource="tmdb")
+    rows = asyncio.run(main._match_files_impl(request, progress={}))["results"]
+    by_path = {r["original"]: r for r in rows}
+    assert by_path[str(clean)]["decision"] == "confirmed"
+    assert by_path[str(held)]["reason_codes"] == ["id_conflict"]
+    assert ".nfo file" in by_path[str(held)]["reason"]
+    provider_cache.clear()
+
+
+def test_same_stem_audio_cannot_claim_a_standalone_caption(tmp_path):
+    audio = touch(tmp_path / "Movie.mp3")
+    caption = touch(tmp_path / "Movie.en.srt")
+    sub = {"path": str(caption), "filename": caption.name}
+    results = [{"original": str(audio), "matched": True, "score": 1,
+                "new_path": str(tmp_path / "Song.mp3")}]
+    assert main._pair_subtitles([sub], [], results) == [sub]
+    assert len(results) == 1

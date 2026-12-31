@@ -2,7 +2,10 @@
 set -e
 
 # Remove the CLI shim postinst generated (not tracked by the package manager).
-rm -f /usr/bin/cinesort-cli
+# The previous package can be removed after its replacement installed the shim.
+case "${1:-}" in
+    remove|purge|0|"") rm -f /usr/bin/cinesort-cli ;;
+esac
 
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -f -t /usr/share/icons/hicolor/ 2>/dev/null || true

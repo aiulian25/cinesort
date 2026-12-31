@@ -149,16 +149,20 @@ directory under `$TMPDIR`; nothing outside that directory is touched.
 
 ## Runtime matrix
 
-What the checks actually run on, as opposed to what the app supports:
+The workflow defines the following checks. Consult the run logs for actual platform results.
 
-| | Covered here | Not covered |
+| Target | Check | Limits |
 |---|---|---|
-| Python | The developer's `.venv` (currently 3.14) and, in CI, 3.11 — the image default | 3.9, 3.10, 3.12, 3.13, which `Dockerfile` accepts |
-| Architecture | x86_64 | aarch64 is built and published but no suite runs on it |
-| Packaging | The Docker image: built in CI, then the CLI and the backend are started with throwaway state, and `test_entrypoint.sh` exercises its identity and state handling | deb/rpm/AppImage are built but not started by any gate |
-| Browser | A Node harness that executes the real `app/static/app.js` | No real browser, and no screen reader |
+| Python regressions | Local project environment and CI Python 3.11 | Image smoke checks do not run the entire suite |
+| Linux containers | x64 and ARM64 jobs for 3.11, 3.12 and 3.13 run `tools/smoke_image.sh IMAGE` and `tests/test_entrypoint.sh IMAGE` | Pre-publish checks use the default 3.11 only |
+| Linux desktop | Each native runner builds deb, rpm and AppImage with system Python 3.11+ and runs `npm run verify:desktop -- --arch x64` or the arm64 equivalent | Extracted backend and CLI only. No package-manager installation, window or screen reader |
+| Browser | Node harness executing the production renderer | Real browser checks are separate |
+
+The desktop report compares the target manifest, Python tree, ELF architecture and installed distribution metadata with the release lock. Add `--strict` to reject version differences. The image smoke script prints its external log path, uses temporary in-memory data and removes its own container and any image it built on exit. With an existing image it preserves that image. The entrypoint suite also checks the sign-in path and user IDs.
 
 ## State isolation
+
+Pytest collection, the release report and the benchmark command call `tests/_isolation.py` before importing the app. Each process gets a private home, empty history and clean settings. Live HTTP transports accept only loopback requests. Unexpected external requests fail verification even if a provider catches the error. Use in-memory transports for synthetic provider replies.
 
 Nothing in the suite may touch the developer's own data, and a test that
 reaches `$HOME` has already done damage by the time it is noticed. The
@@ -199,6 +203,8 @@ PYTHONPATH=.devtools .venv/bin/python3 -m tests.release_report          # add --
 
 Matches two sets of files whose right answer is known and counts, by media type, what happened to each: renamed unattended and right, renamed unattended and **wrong**, right record under a wrong name, held as it should be, held when it need not have been, or missed. Exit status 1 if anything is in a box a release must not contain. `tests/test_release_verification.py` asserts the same on every run.
 
+- Version 2 adds `fixtures/matching/labels-v2.json` alongside the original sets. It checks submitted paths, recording IDs, edition and position when applicable, and counts incorrect held answers separately. The 19 development files and 27 holdout files include 25 automatic decisions (23 watch submissions and two eligible matches). Historical results use the original criteria.
+- The v2 runner gives the already organized `album-folder` control a separate destination. This exercises all three watch submissions while preserving the historical fixture and its expected answers.
 - `fixtures/matching/corpus.json` — the cases the matching work was developed against.
 - `fixtures/matching/holdout.json` — written before it was run. **Do not tune it**: an answer the app gets wrong stays in the file and shows up as a failure, and a correction to the fixture itself is recorded in its `about.corrections`. Add new cases the same way — write the right answer first, then run.
 
@@ -226,6 +232,10 @@ PYTHONPATH=.devtools .venv/bin/python3 -m tests.benchmarks.run \
 node tests/benchmarks/browser.js --rows 2000 --repeat 5 --out browser.json
 ```
 
+Use `--workdir` to choose a parent directory. Each invocation creates a private
+temporary folder beneath it and removes that folder even on failure. Existing
+runs are left alone. Relative `--out` paths are relative to your current directory.
+
 | Workload | What it is | The count to watch |
 |---|---|---|
 | `explicit_position_present` / `_absent` | 30 files naming one position of a cached 600-episode show | `measured.scored` |
@@ -235,12 +245,14 @@ node tests/benchmarks/browser.js --rows 2000 --repeat 5 --out browser.json
 | `watch_scan` | 2,000 empty videos: scan, then readiness | stage timings |
 | `audio_second_poll` | 100 unchanged audio files, second settling poll | `second_poll.tags.reads` |
 | `album_tracks` | 12 tracks of one album | `musicbrainz.search_recording` |
-| `recordings_repeat` | 300 recordings matched twice (cache holds 256) | `repeat.musicbrainz.search_recording` |
+| `recordings_repeat` | 300 recordings matched twice (lookup cache capped at 2,048 entries or 8 MiB) | `repeat.musicbrainz.search_recording` |
 | `large_review` | 2,000 episode rows: warm match, plan with 10 conflicts, capacity forecast | `plan.fs.stat`, `capacity.fs.stat` |
 | `cancellation` | a match cancelled after 10 lookups | requests after the cancel |
 
+The `fresh-review-v2` browser series needs at least eight rows and five repetitions. Each run starts with fresh matches. The unchanged redraw and unchanged plan must replace zero rows. Editing the eighth row replaces one, and the changed plan restores that row with one more replacement. The report lists these separately under `draws_by_stage`. Earlier `plan_refresh` samples mixed workloads. Keep the historical figures separate. The default timeout is 180 seconds. Use `--timeout-ms` for a shorter deadline.
+
 Reading a report: counts and decisions are compared across every run, and a
-workload whose runs disagree is marked NOT DETERMINISTIC instead of averaged.
+workload whose runs disagree is marked NOT DETERMINISTIC. Its JSON contains the warmup followed by each measured run in `runs`, with individual stage times in seconds and no aggregate.
 A p95 appears only from twenty observations. `fs.stat` depends on how deep the
 work directory is, so compare it between runs that use the same `--workdir`.
 The report records the Python version, OS, storage type, revision, sample
@@ -249,3 +261,33 @@ for 1.7.2 and a line on why a current number differs. When an item changes a
 count on purpose, update the pinned figure in `test_benchmarks.py` and the
 `since` line in `baseline.json` in the same change.
 
+
+### FIX-076 measurements
+
+Local Linux runs on the same working tree before and after the change, Python 3.14 and Chrome 159. Times are milliseconds, p50 / p95. These are observations on a shared host. No pass threshold or general speedup is implied.
+
+For each size, use one active map with one position per episode and the same number of remembered, unchanged single-episode files. Run 20 match jobs with the provider cache cleared before each (cold), then 20 retaining it (warm). The OS file cache stays enabled. Check every episode and order stamp. Count order loads per job and poll GET /api/health through the in-process ASGI transport with 1 ms sleeps. Probe time includes the sleep and scheduling.
+
+| Files and mode | Worker reads before → after | Job before → after | Probe before → after |
+|---|---|---|---|
+| 6 cold | 6 → 1 | 7.14 / 8.70 → 5.11 / 8.07 | 2.36 / 3.15 → 2.31 / 2.98 |
+| 6 warm | 6 → 1 | 7.03 / 10.22 → 4.48 / 5.32 | 2.38 / 2.88 → 2.12 / 2.84 |
+| 200 cold | 200 → 1 | 291 / 363 → 95 / 208 | 2.36 / 3.22 → 2.14 / 5.02 |
+| 200 warm | 200 → 1 | 335 / 609 → 95 / 150 | 2.56 / 3.99 → 2.10 / 4.74 |
+
+The large jobs consistently made fewer reads. Large-job probe p95 rose in this run. An earlier run without HTTP polling also showed variation for six files (warm median 4.2 → 6.1), so the small-job benefit is uncertain.
+
+Use the browser benchmark's Orbit rows in a 900 × 620 headless window. For 24 samples per setting alternate 0 and 2,400 pixels, dispatch scroll, force layout and record the following animation frame interval. Cold samples start from a reset review at the top, warm samples retain the view. Filter `e0` keeps episodes 01–09. Full pane redraw counts were equal before and after. Ten forward focus steps landed on index 9 unfiltered and 20 filtered in both versions.
+
+| Rows and filter | Mode | Handler + layout before → after | Frame before → after | Full pane draws |
+|---|---|---|---|---|
+| 120 all | cold | 0.2 / 0.5 → 0.2 / 0.4 | 16.7 / 16.7 → 16.7 / 16.8 | 0 |
+| 120 all | warm | 0.6 / 0.9 → 0.5 / 0.6 | 16.7 / 16.7 → 16.7 / 16.7 | 0 |
+| 120 filtered | cold | 0.4 / 0.6 → 0.3 / 0.5 | 16.7 / 16.8 → 16.7 / 16.7 | 0 |
+| 120 filtered | warm | 0.6 / 0.9 → 0.4 / 0.4 | 16.7 / 16.7 → 16.7 / 16.7 | 0 |
+| 10,000 all | cold | 9.0 / 15.1 → 4.4 / 7.3 | 16.7 / 16.7 → 16.6 / 16.7 | 24 |
+| 10,000 all | warm | 11.3 / 14.0 → 5.7 / 6.8 | 16.7 / 16.7 → 16.7 / 16.7 | 48 |
+| 10,000 filtered | cold | 17.5 / 29.0 → 4.7 / 7.0 | 16.7 / 33.3 → 16.7 / 16.7 | 24 |
+| 10,000 filtered | warm | 24.0 / 28.4 → 6.3 / 9.4 | 16.7 / 33.4 → 16.7 / 16.7 | 48 |
+
+Buffered steps (30–90 pixels) caused no full redraws. Warm filtered handler + layout with 10,000 rows measured 2.2 / 2.8 → 0.1 / 0.2. These scroll samples exclude setup and filter application.

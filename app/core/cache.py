@@ -192,6 +192,14 @@ class TTLCache:
 provider_cache = TTLCache()
 
 
+def configure_provider_cache() -> None:
+    """Apply the loaded configuration without replacing imported references."""
+    ttl = _ttl_env()
+    if ttl != provider_cache.ttl:
+        provider_cache.ttl = ttl
+        provider_cache.clear()
+
+
 # ── what one running match keeps for itself ───────────────────────────────
 
 @dataclass
@@ -295,6 +303,8 @@ async def cached(key, coro_factory, cache: TTLCache = provider_cache):
     if hit is not None:
         _remember_for_job(cache, key, hit)
         return hit
+    generation = cache.generation
     value = await _shared(cache, key, coro_factory)
-    _remember_for_job(cache, key, value)
+    if generation == cache.generation:
+        _remember_for_job(cache, key, value)
     return value

@@ -41,6 +41,11 @@ exports.default = async function beforePack(context) {
     const detected = runtime.detectVenvArch(VENV_DIR);
     const python = runtime.readVenvPythonVersion(VENV_DIR);
 
+    if (fs.existsSync(runtime.venvPython(VENV_DIR)) &&
+        runtime.probeImports(runtime.venvPython(VENV_DIR), { requirementsFile: REQUIREMENTS }) !== true) {
+        throw new Error("Rebuild .venv with Python 3.11+ and the pinned requirements before packaging.");
+    }
+
     const manifest = runtime.writeRuntimeManifest(VENV_DIR, {
         // What the runtime IS, read off the compiled extensions — never what
         // this build wishes it were.

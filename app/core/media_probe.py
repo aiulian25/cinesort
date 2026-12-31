@@ -9,8 +9,7 @@ deletes the other one — a release tag is a claim, not a measurement.
 
 So this reads the container: duration, dimensions, codecs, audio tracks and
 their languages, bitrates. Read-only, bounded, and **off unless ffprobe is
-installed**; it is not bundled, because adding ffmpeg to the Docker image
-takes it from 276 MB to 895 MB (measured) and most people never need this.
+installed**. Install FFmpeg separately for this optional feature.
 
 The answer is always labelled as measured. A value from here and a value
 from a filename are different kinds of thing, and the UI says which is
@@ -18,6 +17,7 @@ which rather than merging them into one number nobody can account for.
 """
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -48,8 +48,7 @@ class ProbeFailed(RuntimeError):
     """ffprobe ran and could not read this file."""
 
 
-# (path, size, mtime_ns) → result. Identity, not time: a file that has not
-# changed has not changed.
+# Keyed by file identity and selected tool.
 _cache: dict[tuple, dict] = {}
 
 
@@ -69,7 +68,7 @@ def _identity(path: Path) -> Optional[tuple]:
         st = path.stat()
     except OSError:
         return None
-    return (str(path), st.st_size, st.st_mtime_ns)
+    return (str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
 def clear_cache() -> None:
@@ -93,6 +92,7 @@ def probe(path: Path, *, timeout: float = PROBE_TIMEOUT, use_cache: bool = True)
     key = _identity(path)
     if key is None:
         raise ProbeFailed(f"{path.name} is not there any more.")
+    key = (binary, key)
     if use_cache and key in _cache:
         return _cache[key]
 
@@ -119,10 +119,10 @@ def probe(path: Path, *, timeout: float = PROBE_TIMEOUT, use_cache: bool = True)
         raise ProbeFailed(f"ffprobe returned an implausible amount of data for {path.name}.")
     try:
         payload = json.loads(raw.decode("utf-8", "replace"))
-    except ValueError as exc:
+        result = _summarize(payload)
+    except (ValueError, RecursionError) as exc:
         raise ProbeFailed(f"ffprobe returned something unreadable for {path.name}.") from exc
 
-    result = _summarize(payload)
     if not result.get("video") and not result.get("audio"):
         raise ProbeFailed(f"{path.name} has no readable media streams.")
 
@@ -136,29 +136,54 @@ def probe(path: Path, *, timeout: float = PROBE_TIMEOUT, use_cache: bool = True)
 def _as_int(value) -> Optional[int]:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
 def _as_float(value) -> Optional[float]:
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _check_text(record, *fields):
+    for field in fields:
+        value = record.get(field)
+        if value is not None:
+            if not isinstance(value, str):
+                raise ValueError(f"Invalid {field}")
+            value.encode("utf-8")  # Reject unpaired surrogates before JSON response encoding.
 
 
 def _summarize(payload: dict) -> dict:
     """ffprobe's answer, reduced to what a person comparing two files needs."""
-    container = payload.get("format") or {}
-    streams = (payload.get("streams") or [])[:MAX_STREAMS]
-
+    if not isinstance(payload, dict):
+        raise ValueError("Expected a probe object")
+    container = payload.get("format", {})
+    streams = payload.get("streams", [])
+    if not isinstance(container, dict) or not isinstance(streams, list):
+        raise ValueError("Invalid probe structure")
+    _check_text(container, "format_name")
     video, audio, subtitles = None, [], []
+    truncated = False
     for stream in streams:
+        if not isinstance(stream, dict):
+            raise ValueError("Invalid stream")
         kind = stream.get("codec_type")
-        tags = stream.get("tags") or {}
+        tags = stream.get("tags", {})
+        flags = stream.get("disposition", {})
+        if not isinstance(tags, dict) or not isinstance(flags, dict):
+            raise ValueError("Invalid stream metadata")
+        _check_text(tags, "language", "title")
+        _check_text(stream, "codec_type", "codec_name", "profile", "pix_fmt", "channel_layout")
         if kind == "video" and video is None:
-            # The first video stream is the film; the rest are cover art and
-            # thumbnails, which are not what anybody is comparing.
+            if any(flags.get(flag, 0) not in (0, "0", False)
+                   for flag in ("attached_pic", "timed_thumbnails", "still_image")):
+                continue
+            if any((_as_int(stream.get(field)) or 0) <= 0 for field in ("width", "height")):
+                continue
             video = {
                 "codec": stream.get("codec_name"),
                 "profile": stream.get("profile"),
@@ -169,6 +194,9 @@ def _summarize(payload: dict) -> dict:
                 "pixel_format": stream.get("pix_fmt"),
             }
         elif kind == "audio":
+            if len(audio) >= MAX_STREAMS:
+                truncated = True
+                continue
             audio.append({
                 "codec": stream.get("codec_name"),
                 "channels": _as_int(stream.get("channels")),
@@ -178,6 +206,9 @@ def _summarize(payload: dict) -> dict:
                 "bitrate": _as_int(stream.get("bit_rate")),
             })
         elif kind == "subtitle":
+            if len(subtitles) >= MAX_STREAMS:
+                truncated = True
+                continue
             subtitles.append({"codec": stream.get("codec_name"),
                               "language": tags.get("language"),
                               "title": tags.get("title")})
@@ -189,8 +220,9 @@ def _summarize(payload: dict) -> dict:
         "size": _as_int(container.get("size")),
         "bitrate": _as_int(container.get("bit_rate")),
         "video": video,
-        "audio": audio[:MAX_STREAMS],
-        "subtitles": subtitles[:MAX_STREAMS],
+        "audio": audio,
+        "subtitles": subtitles,
+        "streams_truncated": truncated,
         "resolution": _resolution_label(video),
     }
 
@@ -203,7 +235,7 @@ def _frame_rate(value) -> Optional[float]:
     top, bottom = _as_float(numerator), _as_float(denominator)
     if not top or not bottom:
         return None
-    return round(top / bottom, 3)
+    return _as_float(round(top / bottom, 3))
 
 
 # The labels release names use, so a measured height can be compared with

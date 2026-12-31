@@ -249,3 +249,59 @@ def test_template_presets_are_a_separate_store_and_are_untouched(client):
     assert client.get("/api/prefs").json()["custom_presets"] == [
         {"label": "Mine", "template": "{n}"}]
     assert names(client) == ["Movies"]
+
+
+def test_profile_list_rechecks_instance_without_rewriting_profile(client, monkeypatch):
+    save(client, dict(MOVIES, review_confidence=.9))
+    before = profiles.profiles_file().read_bytes()
+    for threshold in (.95, .6):
+        monkeypatch.setenv("CINESORT_REVIEW_CONFIDENCE", str(threshold))
+        current = client.get("/api/profiles").json()["profiles"][0]
+        assert current["review_confidence"] == .9
+        assert current["effective_review_confidence"] == max(.9, threshold)
+        assert profiles.profiles_file().read_bytes() == before
+
+
+@pytest.mark.parametrize("document", ['{"version": 2, "profiles": []}', '{"version":1}', '{broken', 'unreadable'])
+def test_unsafe_profiles_preserve_bytes(client, monkeypatch, document):
+    path = profiles.profiles_file()
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_text(document)
+    if document == 'unreadable':
+        original = Path.read_text
+
+        def deny(self, *args, **kwargs):
+            if self == path:
+                raise PermissionError("offline")
+            return original(self, *args, **kwargs)
+        monkeypatch.setattr(Path, "read_text", deny)
+    assert client.get("/api/profiles").json()["profiles"] == []
+    for response in (client.post("/api/profiles", json=MOVIES), client.delete("/api/profiles/Music")):
+        assert response.status_code == 400 and "profiles.json" in response.json()["detail"]
+        assert path.read_bytes() == document.encode()
+
+
+def test_malformed_neighbor_and_temporarily_hidden_root_survive_edits(client, monkeypatch, tmp_path):
+    path = profiles.profiles_file()
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    save(client, MUSIC)
+    bad = [{"name": "Bad", "datasource": [1]}, {"name": "Broken", "destination": "a\x00b"},
+           {"name": "Unsafe", "subfolders": "false"}, {"name": "Unknown", "action": []}]
+    doc = json.loads(path.read_text())
+    doc["profiles"].extend(bad)
+    doc["other"] = "kept"
+    path.write_text(json.dumps(doc))
+    monkeypatch.setenv(SCOPE_FLAG, "1")
+    monkeypatch.setenv(BROWSE_ROOTS_VAR, str(allowed))
+    save(client, dict(MOVIES, destination=str(allowed)))
+    assert [p["name"] for p in profiles.load_profiles()] == [MOVIES["name"]]
+    before = path.read_bytes()
+    assert client.post("/api/profiles", json={"name": "music"}).status_code == 400
+    assert client.delete("/api/profiles/Music").status_code == 400
+    assert path.read_bytes() == before
+    assert client.delete("/api/profiles/" + MOVIES["name"]).status_code == 200
+    monkeypatch.delenv(SCOPE_FLAG)
+    assert [p["name"] for p in profiles.load_profiles()] == ["Music"]
+    stored = json.loads(path.read_text())
+    assert stored["other"] == "kept" and all(row in stored["profiles"] for row in bad)

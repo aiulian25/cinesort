@@ -65,7 +65,7 @@ button, .seg-btn, svg { user-select: none; }
 .reset-hint {
     display: inline-block;
     font-size: 10px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase;
-    color: var(--accent); background: var(--accent-t);
+    color: var(--accent-text); background: var(--accent-t);
     padding: 2px 8px; border-radius: 20px; margin-left: 6px; vertical-align: 1px;
     opacity: 0; transform: translateX(-4px);
     transition: opacity .15s var(--ease), transform .15s var(--ease);
@@ -111,7 +111,7 @@ button, .seg-btn, svg { user-select: none; }
 .btn-primary svg, .btn-rename svg { opacity: 1; }
 
 .btn-danger { background: var(--red-t); border-color: var(--red); color: var(--red); }
-.btn-danger:hover { background: var(--red); color: var(--on-accent); }
+.btn-danger:hover { background: var(--red); color: var(--canvas); }
 
 /* ─── Inputs & selects ────────────────────────────────────────── */
 .glass-select, .glass-input {
@@ -181,15 +181,14 @@ button, .seg-btn, svg { user-select: none; }
 .tokens-link {
     background: none; border: 0; padding: 0; cursor: pointer;
     font: 550 10.5px var(--font); text-transform: none; letter-spacing: 0;
-    color: var(--accent); text-decoration: underline; text-underline-offset: 2px;
+    color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px;
 }
-.tokens-link:hover { color: var(--accent-hover); }
+.tokens-link:hover { text-decoration-thickness: 2px; }
 .field .glass-select, .field .glass-input { width: 100%; }
 
 .template-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .row-label { font-size: 10.5px; color: var(--txt3); flex-shrink: 0; }
 .presets-label { margin-left: auto; }
-.template-tokens { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .token-btn {
     font-family: var(--mono); font-size: 10.5px; font-weight: 550; line-height: 1;
     padding: 3px 7px; border: 1px solid var(--border); border-radius: 6px;
@@ -211,7 +210,7 @@ button, .seg-btn, svg { user-select: none; }
 /* The active preset (or custom preset) the current template matches — so it's
    obvious at a glance whether you're renaming Film, TV, Anime, or Music. */
 .preset-btn.active {
-    color: var(--accent); border-color: var(--accent);
+    color: var(--accent-text); border-color: var(--accent);
     background: var(--accent-t); font-weight: 700;
 }
 
@@ -230,7 +229,7 @@ button, .seg-btn, svg { user-select: none; }
 .preview-kind {
     flex-shrink: 0;
     font: 700 9.5px var(--font); text-transform: uppercase; letter-spacing: .05em;
-    color: var(--accent); background: var(--accent-t);
+    color: var(--accent-text); background: var(--accent-t);
     padding: 1px 7px; border-radius: 10px;
 }
 .template-preview .preview-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
@@ -271,10 +270,20 @@ button, .seg-btn, svg { user-select: none; }
 /* ─── Dual-pane ───────────────────────────────────────────────── */
 .dual-pane {
     flex: 1; min-height: 0;
-    display: grid; grid-template-columns: 1fr 1fr;
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: auto auto minmax(0, 1fr);
     overflow: hidden;
 }
-.pane { min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+/* Headers and capacity take the same space on both sides, even when
+   the filter or action chips wrap. Only the lists scroll. */
+.pane {
+    min-width: 0; min-height: 0; overflow: hidden;
+    display: grid; grid-row: 1 / -1;
+    grid-template-rows: subgrid; grid-template-columns: minmax(0, 1fr);
+}
+.pane-header { grid-row: 1; flex-wrap: wrap; }
+.capacity-bar { grid-row: 2; }
+.pane-list { grid-row: 3; min-height: 0; }
 .pane-left { border-right: 1px solid var(--border); }
 
 .pane-header {
@@ -488,16 +497,20 @@ body.dragging-over .pane-left { box-shadow: inset 0 0 0 2px var(--accent-t); }
 /* ─── Context menu ────────────────────────────────────────────── */
 .context-menu {
     position: fixed; z-index: 300;
-    min-width: 190px;
+    min-width: min(190px, 100vw); max-width: 100vw;
+    max-height: 100vh; overflow: auto; overflow-wrap: anywhere;
     padding: 4px 0;
     box-shadow: var(--shadow-lg);
 }
 .ctx-item {
+    width: 100%; background: transparent; border: none; color: var(--txt);
+    font-family: inherit; text-align: left;
     padding: 8px 14px; font-size: 12.5px; cursor: pointer;
     transition: background .1s;
     display: flex; align-items: center; justify-content: space-between; gap: 16px;
 }
-.ctx-item:hover { background: var(--surface-2); }
+.ctx-item:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
+.ctx-item:hover, .ctx-item:focus-visible { background: var(--surface-2); }
 .ctx-item.ctx-disabled { opacity: .35; cursor: not-allowed; pointer-events: none; }
 .ctx-item kbd {
     font-family: var(--mono); font-size: 10px;
@@ -516,7 +529,7 @@ body.dragging-over .pane-left { box-shadow: inset 0 0 0 2px var(--accent-t); }
     font-size: 11.5px; font-family: var(--font); font-weight: 600; opacity: 0;
     transition: opacity .15s, background .12s, color .12s;
 }
-.row-item:hover .row-edit-btn { opacity: 1; }
+.row-item:hover .row-edit-btn, .row-edit-btn:focus-visible { opacity: 1; }
 .row-edit-btn:hover { background: var(--surface-3); color: var(--txt); }
 
 .row-edit-btn-cta {
@@ -609,7 +622,7 @@ body.dragging-over .pane-left { box-shadow: inset 0 0 0 2px var(--accent-t); }
    managed there, not removable from the UI. */
 .settings-envnote { margin-left: auto; font-size: 10.5px; color: var(--txt3); font-style: italic; }
 .settings-hint { font-size: 11.5px; color: var(--txt3); margin-bottom: 8px; line-height: 1.6; }
-.settings-hint a { color: var(--accent); text-decoration: none; }
+.settings-hint a { color: var(--accent-text); text-decoration: none; }
 .settings-hint a:hover { text-decoration: underline; }
 .settings-input-row { display: flex; gap: 6px; align-items: center; }
 .settings-input-row .glass-input { flex: 1; font-size: 11.5px; }
@@ -651,10 +664,10 @@ body.dragging-over .pane-left { box-shadow: inset 0 0 0 2px var(--accent-t); }
 }
 .banner-link {
     background: none; border: none; padding: 0;
-    color: var(--accent); font-size: 12.5px; font-weight: 650;
+    color: var(--accent-text); font-size: 12.5px; font-weight: 650;
     cursor: pointer; text-decoration: underline;
 }
-.banner-link:hover { color: var(--accent-hover); }
+.banner-link:hover { text-decoration-thickness: 2px; }
 .banner-dismiss {
     margin-left: auto; flex-shrink: 0;
     background: none; border: none; font-size: 16px; line-height: 1;
@@ -694,7 +707,7 @@ body.dragging-over .pane-left { box-shadow: inset 0 0 0 2px var(--accent-t); }
     flex-shrink: 0;
 }
 .update-chip.ok { color: var(--green); background: var(--green-t); }
-.update-chip.new { color: var(--accent-hover); background: var(--accent-t); }
+.update-chip.new { color: var(--accent-text); background: var(--accent-t); }
 .update-bar { height: 7px; background: var(--surface-3); border-radius: 99px; overflow: hidden; margin: 10px 0 6px; }
 .update-bar > i { display: block; height: 100%; width: 0; background: var(--accent); border-radius: 99px; transition: width .3s var(--ease); }
 .update-bar.indet > i { width: 32%; animation: upd-slide 1.4s ease-in-out infinite alternate; }
@@ -785,7 +798,7 @@ body.dragging-over .pane-left { box-shadow: inset 0 0 0 2px var(--accent-t); }
 .browse-tray { font-size: 11px; color: var(--txt2); margin-bottom: 8px; min-height: 14px; }
 .browse-tray-empty { color: var(--txt3); }
 .linklike {
-    border: none; background: transparent; color: var(--accent);
+    border: none; background: transparent; color: var(--accent-text);
     font-size: 11px; cursor: pointer; padding: 0; text-decoration: underline;
 }
 .browse-actions { display: flex; gap: 8px; }
@@ -864,7 +877,7 @@ input[type="checkbox"]:focus-visible,
     position: fixed; right: 22px; bottom: 76px; z-index: 60;
     width: 42px; height: 42px; border-radius: 50%;
     display: flex; align-items: center; justify-content: center;
-    background: var(--surface-1); color: var(--accent);
+    background: var(--surface-1); color: var(--accent-text);
     border: 1px solid var(--border-strong);
     box-shadow: var(--shadow-md);
     cursor: pointer;

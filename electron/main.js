@@ -22,7 +22,7 @@ const runtime = require("./runtime.js");
     if (cliAt !== -1) {
         const { spawnSync } = require("child_process");
         const { resolveExistingRuntime } = require("./runtime.js");
-        const cwd = fs.existsSync(path.join(process.resourcesPath || "", "app", "app", "main.py"))
+        const appRoot = fs.existsSync(path.join(process.resourcesPath || "", "app", "app", "main.py"))
             ? path.join(process.resourcesPath, "app")
             : path.join(__dirname, "..");
 
@@ -33,6 +33,7 @@ const runtime = require("./runtime.js");
         // died on an import error.
         const resolved = resolveExistingRuntime({
             resourcesPath: process.resourcesPath || "",
+            requirementsFile: requirementsFile(),
             projectRoot: path.join(__dirname, ".."),
         });
         if (!resolved || !resolved.python) {
@@ -46,8 +47,8 @@ const runtime = require("./runtime.js");
             process.exit(1);
         }
         const { status } = spawnSync(resolved.python,
-            ["-m", "app.cli", ...process.argv.slice(cliAt + 1)],
-            { cwd, stdio: "inherit" });
+            ["-I", "-B", path.join(appRoot, "app", "cli.py"), ...process.argv.slice(cliAt + 1)],
+            { stdio: "inherit" });
         process.exit(status === null ? 1 : status);
     }
 }
@@ -330,6 +331,23 @@ ipcMain.handle("shell:openExternal", (event, url) => {
     return true;
 });
 
+const HELP_LINKS = Object.freeze({
+    tmdb: "https://www.themoviedb.org/settings/api",
+    omdb: "https://www.omdbapi.com/apikey.aspx",
+    acoustid: "https://acoustid.org/new-application",
+    releases: "https://github.com/aiulian25/cinesort/releases",
+});
+
+ipcMain.handle("shell:openHelp", async (event, key, version) => {
+    if (!fromOwnPage(event)) return false;
+    if (typeof key !== "string" || !Object.hasOwn(HELP_LINKS, key)) return false;
+    let url = HELP_LINKS[key];
+    if (key === "releases" && typeof version === "string" && /^\d+\.\d+\.\d+$/.test(version))
+        url += "/tag/v" + version;
+    await shell.openExternal(url);
+    return true;
+});
+
 // ── Update download + install (desktop builds only) ───────────────────────────
 // One click in Settings downloads the CORRECT package for this install —
 // deb/rpm/AppImage × x64/arm64 — into this user's PRIVATE staging directory
@@ -351,7 +369,7 @@ ipcMain.handle("shell:openExternal", (event, url) => {
 // is 0700 and the staged file read-only.
 const {
     pickAsset, downloadAsset, verifyFile, stagingDir, requireSignedRelease,
-    replaceExecutable, restoreExecutable,
+    replaceExecutable, restoreExecutable, confirmLaunch, superviseLaunch,
     desktopExecArg, needsRestage, stageStable,
 } = require("./updater");
 
@@ -376,32 +394,6 @@ function restartMarkerPath() {
     return path.join(updatesDir(), "pending-restart.json");
 }
 
-/** Settle the previous AppImage replacement, if there was one.
- *
- *  Running at all is the health check: if this process IS the version the
- *  replacement installed, the new executable starts, and the old one is no
- *  longer worth keeping. If it is not — the new image failed to launch and
- *  the user started the old one some other way, or the target vanished — the
- *  backup is put back so the menu entry points at something that runs.
- */
-function reconcileAppImageBackup() {
-    let marker;
-    try { marker = JSON.parse(fs.readFileSync(restartMarkerPath(), "utf8")); }
-    catch { return; }
-    if (!marker || !marker.target) return;
-    const healthy = marker.version === app.getVersion() && fs.existsSync(marker.target);
-    if (healthy) {
-        fs.rmSync(marker.backup || "", { force: true });
-        fs.rmSync(restartMarkerPath(), { force: true });
-        console.log("[main] Update confirmed running; removed the previous executable backup.");
-        return;
-    }
-    if (!fs.existsSync(marker.target) && restoreExecutable(marker.backup, marker.target)) {
-        fs.rmSync(restartMarkerPath(), { force: true });
-        console.warn("[main] The updated AppImage was missing; restored the previous one.");
-    }
-}
-
 // polkit's pkexec is how the user authorizes the package-manager step. Present
 // on effectively every desktop distro; when absent we fall back to the old
 // "here is the verified file + install command" flow instead of failing later.
@@ -418,6 +410,14 @@ function detectPackageType() {
     // Unpackaged (dev run, manual extract): AppImage is the universal fallback.
     return "appimage";
 }
+
+// Display hint only. Downloads still obtain the actual assets from the backend.
+ipcMain.handle("update:supports", (event, names) => {
+    if (!fromOwnPage(event)) return false;
+    if (!Array.isArray(names)) return false;
+    return !!pickAsset(names.map(name => ({ name })), detectPackageType(),
+                       process.arch === "arm64" ? "arm64" : "x64");
+});
 
 ipcMain.handle("update:download", async (evt) => {
     if (!fromOwnPage(evt)) return { ok: false, error: "Request refused." };
@@ -440,7 +440,10 @@ ipcMain.handle("update:download", async (evt) => {
                 });
             }).on("error", reject);
         });
-        if (!info || !info.update) return { ok: false, state: "none", error: "No update available." };
+        if (info?.check_disabled) return { ok: false, state: "disabled", error: "Update checks are disabled." };
+        if (info?.check_failed || (!info?.update && info?.check_state !== "current"))
+            return { ok: false, state: "failed", error: "Update check failed." };
+        if (!info.update) return { ok: false, state: "none", error: "No update available." };
 
         const pkgType = detectPackageType();
         const arch = process.arch === "arm64" ? "arm64" : "x64";
@@ -507,6 +510,7 @@ ipcMain.handle("update:download", async (evt) => {
 // (see trust model above).
 ipcMain.handle("update:install", async (event) => {
     if (!fromOwnPage(event)) return { ok: false, error: "Request refused." };
+    if (pendingRestart) return { ok: false, state: "busy", error: "Finish the pending restart first." };
     if (installInFlight) return { ok: false, state: "busy", error: "An install is already in progress." };
     if (downloadInFlight) return { ok: false, state: "busy", error: "A download is still in progress." };
     if (!pendingUpdate) {
@@ -520,25 +524,18 @@ ipcMain.handle("update:install", async (event) => {
         await verifyFile(file, { expectedSize: size, digest });
 
         if (pkgType === "appimage") {
-            // Replace the file this install actually runs from ($APPIMAGE).
-            // replaceExecutable stages beside the target under an exclusive
-            // random name and commits with a rename, so the menu entry never
-            // points at a half-written image and no predictable `.new` path
-            // can be squatted; the old executable is MOVED aside, not
-            // overwritten, so until the new one starts it is still there.
-            // The new version's first launch re-stages ~/.local/bin and the
-            // desktop entry, and settles the backup (reconcileAppImageBackup).
-            // Unpackaged fallback (no $APPIMAGE): just start the staged file.
-            const target = process.env.APPIMAGE || file;
-            let backup = null;
-            if (target !== file) {
-                backup = replaceExecutable(file, target);
-                try {
-                    fs.writeFileSync(restartMarkerPath(),
-                        JSON.stringify({ version: latest, target, backup }), { mode: 0o600 });
-                } catch (err) {
-                    console.warn("[main] Could not record the update backup note:", err.message);
-                }
+            const marker = restartMarkerPath();
+            if (fs.existsSync(marker)) throw new Error("Finish the previous update first.");
+            // Keep the verified download read-only even in unpackaged builds.
+            const target = process.env.APPIMAGE || file + ".AppImage";
+            const backup = replaceExecutable(file, target);
+            try {
+                fs.writeFileSync(marker, JSON.stringify({ version: latest, target, backup }),
+                    { flag: "wx", mode: 0o600 });
+            } catch (err) {
+                if (backup && !restoreExecutable(backup, target))
+                    throw new Error("Restore the previous executable from " + backup);
+                throw err;
             }
             pendingUpdate = null;
             // The renderer shows the themed "Start CineSort vX" prompt —
@@ -601,7 +598,7 @@ ipcMain.handle("update:install", async (event) => {
         pendingUpdate = null;
         // The focus/interval watcher would notice within a minute; fire the
         // familiar "Restart to finish" prompt right away instead.
-        setImmediate(checkInstalledVersionChanged);
+        checkInstalledVersionChanged(latest);
         return { ok: true, state: "installed", installed: true, pkgType, latest };
     } catch (err) {
         console.error("[main] update install failed:", err.message);
@@ -616,45 +613,54 @@ ipcMain.handle("update:install", async (event) => {
 // "Restart CineSort" button only expresses consent — what actually happens
 // (app.relaunch vs spawning the replaced AppImage) was decided when the
 // install landed.
-ipcMain.handle("update:restart", (event) => {
+let handingOff = false;
+ipcMain.handle("update:restart", async (event) => {
     if (!fromOwnPage(event)) return { ok: false, error: "Request refused." };
     if (!pendingRestart) return { ok: false, state: "none", error: "No update awaiting a restart." };
+    if (handingOff || quitting || recovering) return { ok: false, error: "Restart already in progress." };
     if (pendingRestart.mode === "spawn") {
-        // Extract-and-run only where FUSE2 is unavailable (same policy as the
-        // .desktop entry). Drop an inherited flag so a FUSE-capable system
-        // isn't stuck extracting forever just because THIS instance was
-        // launched that way.
+        const { target, backup, latest } = pendingRestart;
+        const marker = restartMarkerPath();
         const env = { ...process.env };
         if (hasFuse2()) delete env.APPIMAGE_EXTRACT_AND_RUN;
         else env.APPIMAGE_EXTRACT_AND_RUN = "1";
+        handingOff = true;
+        backendUp = false;
+        await drainBackend();
+        app.releaseSingleInstanceLock();
         try {
-            const child = spawn(pendingRestart.target, [], {
-                detached: true,
-                stdio: "ignore",
-                env,
-            });
-            child.unref();
+            await superviseLaunch(spawn, target, env, marker);
         } catch (err) {
-            // The replacement cannot even be launched. Put the old executable
-            // back and stay running: quitting here would leave the user with
-            // a menu entry that starts nothing.
-            const restored = restoreExecutable(pendingRestart.backup, pendingRestart.target);
-            if (restored) fs.rmSync(restartMarkerPath(), { force: true });
-            console.error("[main] Updated AppImage would not start:", err.message);
-            return {
-                ok: false,
-                state: "restart-failed",
-                restored,
-                error: restored
-                    ? `The updated CineSort would not start (${err.message}). The previous `
-                      + `version has been put back and is still running.`
-                    : `The updated CineSort would not start (${err.message}), and the previous `
-                      + `version could not be restored. Download the AppImage again from the `
-                      + `release page.`,
-            };
+            const restored = restoreExecutable(backup, target);
+            pendingRestart = null;
+            if (restored || !backup) {
+                try { fs.unlinkSync(marker); } catch (e) { console.warn(e.message); }
+            }
+            handingOff = false;
+            if (!app.requestSingleInstanceLock()) {
+                app.quit();
+                return { ok: false, error: "Another CineSort instance took over." };
+            }
+            let error = "Update failed: " + err.message + ". " + (restored
+                ? "Previous executable restored. Download the update again."
+                : backup ? "Recover the previous executable from " + backup
+                         : "Download the AppImage again.");
+            try {
+                startPython(currentPython);
+                await waitForServer(20000);
+                backendUp = true;
+            } catch (e) {
+                error += " Reopen CineSort to restart the backend: " + e.message;
+            }
+            dialog.showErrorBox("CineSort restart failed", error);
+            if (backendUp && mainWindow) mainWindow.reload();
+            return { ok: false, state: "restart-failed", restored, error };
         }
+        handingOff = false;
+        try { confirmLaunch(marker, target, latest); }
+        catch (err) { console.warn("[main] Backup cleanup deferred:", err.message); }
     } else {
-        app.relaunch();   // re-executes /opt/CineSort/cinesort — now the new build
+        app.relaunch();
     }
     app.quit();
     return { ok: true, state: "restarting" };
@@ -695,12 +701,15 @@ function runtimeStateDir() {
 }
 
 function requirementsFile() {
-    return path.join(process.resourcesPath || "", "requirements.txt");
+    const resources = process.resourcesPath || "";
+    return path.join(fs.existsSync(path.join(resources, "venv")) ? resources
+        : path.join(__dirname, ".."), "requirements.txt");
 }
 
 function runtimeContext() {
     return {
         appVersion: app.getVersion(),
+        requirementsFile: requirementsFile(),
         requirements: runtime.readRequirementsFingerprint(requirementsFile()),
         stateDir: runtimeStateDir(),
     };
@@ -756,16 +765,11 @@ async function findOrCreatePython() {
     const venvDir = path.join(process.resourcesPath, "venv");
     const isPackaged = fs.existsSync(venvDir);
 
-    if (!isPackaged) {
-        // Development mode
-        return { python: path.join(__dirname, "..", ".venv", "bin", "python3"), firstRun: false };
-    }
-
     const context = runtimeContext();
 
     // ── Fast path: any runtime that actually works ───────────────────────────
     // Health is cached per interpreter + app version + requirements
-    // fingerprint, so this costs one stat on a normal launch and re-proves
+    // fingerprint, so this avoids Python startup on a normal launch and re-proves
     // itself after an upgrade or a dependency change.
     const existing = runtime.resolveExistingRuntime({
         resourcesPath: process.resourcesPath,
@@ -780,6 +784,12 @@ async function findOrCreatePython() {
         console.warn(`[main] No usable runtime yet — ${existing.problems.join("; ")}`);
     }
 
+    if (!isPackaged) {
+        dialog.showErrorBox("Python environment unavailable",
+            "Create .venv with Python 3.11+ and install requirements.txt.");
+        app.quit();
+        return { python: null, firstRun: false };
+    }
     const venvVer = runtime.readVenvPythonVersion(venvDir);
     const preferMinor = venvVer ? venvVer.minor : null;
     const sysPy = runtime.probeSystemPython(preferMinor);
@@ -788,10 +798,10 @@ async function findOrCreatePython() {
         await dialog.showMessageBox({
             type: "error",
             title: "Python not found",
-            message: "CineSort requires Python 3.9 or later.",
+            message: "CineSort requires Python 3.11 or later.",
             detail:
                 "No compatible Python installation was found on this system.\n\n" +
-                "Install Python 3.9+ from your distribution's package manager:\n" +
+                "Install Python 3.11+ from your distribution's package manager:\n" +
                 "  sudo apt install python3        (Debian / Ubuntu)\n" +
                 "  sudo dnf install python3        (Fedora / RHEL)\n\n" +
                 "Then relaunch CineSort.",
@@ -882,17 +892,28 @@ function installedVersion() {
     }
 }
 
-function checkInstalledVersionChanged() {
-    if (updatePromptShown || !mainWindow) return;
-    const disk = installedVersion();
+function restartStatus() {
+    if (!pendingRestart) return null;
+    const { latest, mode } = pendingRestart;
+    return { latest, mode, running: app.getVersion() };
+}
+
+ipcMain.handle("update:pending", (event) => {
+    if (!fromOwnPage(event)) return null;
+    return restartStatus();
+});
+
+function checkInstalledVersionChanged(installed) {
+    if (pendingRestart?.mode === "spawn") return;
+    const disk = typeof installed === "string" ? installed : installedVersion();
     if (!disk || disk === app.getVersion()) return;
-    updatePromptShown = true;   // announce once per session; "Restart later" isn't nagged
+    pendingRestart = { mode: "relaunch", latest: disk };
+    if (updatePromptShown || !mainWindow) return;
+    updatePromptShown = true;
     // Themed in-app prompt instead of a native dialog — the OS chrome made
     // "Restart now" read like a system reboot. The Settings update card keeps
     // a persistent restart affordance for anyone who dismissed the prompt.
-    if (!pendingRestart) pendingRestart = { mode: "relaunch", latest: disk };
-    mainWindow.webContents.send("update:restart-pending",
-        { latest: disk, running: app.getVersion(), mode: "relaunch" });
+    mainWindow.webContents.send("update:restart-pending", restartStatus());
 }
 
 function findCwd() {
@@ -978,36 +999,8 @@ function startPython(python) {
     const cwd = findCwd();
     console.log(`[main] Starting uvicorn: ${python} in ${cwd}`);
 
-    // ── Load user API keys from ~/.config/cinesort/keys.env ──────────────────
-    // This ensures deb/AppImage users who set keys via the Settings UI have
-    // them available to the Python process from the very first request.
-    // Keys already present in process.env (e.g. from systemd or a wrapper
-    // script) are never overwritten — they always take priority.
-    // The backend requires this on every /api request; see attachBackendToken.
+    // Python reads keys.env after identifying genuine deployment overrides.
     const childEnv = { ...process.env, CINESORT_TOKEN: BACKEND_TOKEN };
-    try {
-        const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
-        const keysFile  = path.join(xdgConfig, "cinesort", "keys.env");
-        if (fs.existsSync(keysFile)) {
-            const lines = fs.readFileSync(keysFile, "utf8").split(/\r?\n/);
-            for (const line of lines) {
-                const trimmed = line.trim();
-                if (!trimmed || trimmed.startsWith("#")) continue;
-                const eq = trimmed.indexOf("=");
-                if (eq < 1) continue;
-                const key   = trimmed.slice(0, eq).trim();
-                const value = trimmed.slice(eq + 1).trim();
-                // Only inject managed keys; never overwrite existing env vars
-                if (["TMDB_API_KEY", "OMDB_API_KEY", "TMDB_LANGUAGE"].includes(key) && !(key in childEnv) && value) {
-                    childEnv[key] = value;
-                    console.log(`[main] Loaded ${key} from keys.env`);
-                }
-            }
-        }
-    } catch (err) {
-        console.warn("[main] Could not read keys.env:", err.message);
-    }
-    // ─────────────────────────────────────────────────────────────────────────
 
     pyProc = spawn(python, ["-m", "uvicorn", "app.main:app", "--port", String(PORT), "--host", "127.0.0.1"], {
         cwd,
@@ -1017,7 +1010,11 @@ function startPython(python) {
 
     pyProc.stdout.on("data", d => { console.log("[py]", d.toString().trim()); pushPyLog(d); });
     pyProc.stderr.on("data", d => { console.log("[py]", d.toString().trim()); pushPyLog(d); });
-    pyProc.on("exit", (code) => {
+    pyProc.on("error", err => {
+        console.error("[py]", err.message);
+        pushPyLog(Buffer.from(err.message));
+    });
+    pyProc.on("close", (code) => {
         console.log(`[py] exited with code ${code}`);
         pyProc = null;
         handleBackendExit();   // no-op on normal quit (quitting / closed window)
@@ -1126,8 +1123,6 @@ function installDesktopEntry() {
     }
 
     try {
-        const iconsDir = path.join(homeDir, ".local", "share", "icons", "hicolor", "512x512", "apps");
-
         // ── Stable launcher path ─────────────────────────────────────────────
         // Point Exec at a copy in ~/.local/bin instead of wherever the AppImage
         // was double-clicked from, so moving/deleting the original file doesn't
@@ -1163,24 +1158,23 @@ function installDesktopEntry() {
         const iconSrc = iconCandidates.find(p => fs.existsSync(p));
 
         fs.mkdirSync(appsDir, { recursive: true });
-        fs.mkdirSync(iconsDir, { recursive: true });
+
 
         // Install all available icon sizes
         const hicolorBase = path.join(homeDir, ".local", "share", "icons", "hicolor");
         const iconSizes = ["16x16", "24x24", "32x32", "48x48", "64x64", "96x96", "128x128", "256x256", "512x512"];
         for (const size of iconSizes) {
-            const sizeSrc = path.join(__dirname, "..", "build", "icons", `${size}.png`);
-            if (fs.existsSync(sizeSrc)) {
+            const sizeSrc = [
+                path.join(process.resourcesPath, "..", "usr", "share", "icons", "hicolor", size, "apps", "cinesort.png"),
+                path.join(__dirname, "..", "build", "icons", size + ".png"),
+                size === "256x256" && iconSrc,
+            ].find(file => file && fs.existsSync(file));
+            if (sizeSrc) {
                 const sizeDir = path.join(hicolorBase, size, "apps");
                 fs.mkdirSync(sizeDir, { recursive: true });
                 fs.copyFileSync(sizeSrc, path.join(sizeDir, "cinesort.png"));
             }
         }
-        // Also install the highest-res source icon
-        if (iconSrc) {
-            fs.copyFileSync(iconSrc, path.join(iconsDir, "cinesort.png"));
-        }
-
         // FUSE mounting when available (fast); extract-and-run only when it
         // isn't (Ubuntu 22.04+ without libfuse2). The entry is rewritten on
         // every launch, so installing/removing libfuse2 self-corrects on the
@@ -1227,15 +1221,7 @@ const SPLASH_URL = "data:text/html;charset=utf-8," + encodeURIComponent(
     @keyframes s{to{transform:rotate(1turn)}}
     </style><div><i></i>Starting CineSort…</div>`);
 
-app.whenReady().then(async () => {
-    // Set app name for proper window class matching
-    app.setName("CineSort");
-
-    // ── Window first, backend second ─────────────────────────────────────────
-    // The window used to be created only after Python was probed, spawned AND
-    // serving — the user stared at nothing for the entire backend boot (plus
-    // the AppImage self-staging copy on first launch). Show the shell with a
-    // splash immediately; the real UI replaces it the moment the server answers.
+function createMainWindow() {
     const iconPath = getIconPath();
     console.log("[main] Icon path:", iconPath);
     const icon = iconPath ? nativeImage.createFromPath(iconPath) : null;
@@ -1270,20 +1256,34 @@ app.whenReady().then(async () => {
         mainWindow.setIcon(icon);
     }
 
-    mainWindow.loadURL(SPLASH_URL);
+    const created = mainWindow;
 
     // In tray mode the window is hidden, not destroyed: "closed" then never
     // fires, mainWindow stays valid, and re-opening from the tray is instant.
     mainWindow.on("close", (event) => {
-        if (trayEnabled && !app.isQuitting) {
+        if (handingOff || (trayEnabled && !quitting)) {
             event.preventDefault();
             mainWindow.hide();
         }
     });
 
     mainWindow.on("closed", () => {
-        mainWindow = null;
+        if (mainWindow === created) mainWindow = null;
     });
+
+    return created;
+}
+
+app.whenReady().then(async () => {
+    // Set app name for proper window class matching
+    app.setName("CineSort");
+
+    // ── Window first, backend second ─────────────────────────────────────────
+    // The window used to be created only after Python was probed, spawned AND
+    // serving — the user stared at nothing for the entire backend boot (plus
+    // the AppImage self-staging copy on first launch). Show the shell with a
+    // splash immediately; the real UI replaces it the moment the server answers.
+    createMainWindow().loadURL(SPLASH_URL);
 
     // Resolve a free port BEFORE starting Python so a stale instance holding
     // 47299 can never block this launch.
@@ -1337,7 +1337,14 @@ app.whenReady().then(async () => {
     backendUp = true;
     if (!mainWindow) return;  // splash closed during backend boot
 
-    mainWindow.loadURL(`http://127.0.0.1:${PORT}`);
+    try {
+        await mainWindow.loadURL(`http://127.0.0.1:${PORT}`);
+    } catch (err) {
+        console.error("[main] Page load failed:", err.message);
+        app.quit();
+        return;
+    }
+    if (!mainWindow || !pyProc || quitting) return;
 
     // Restart-to-finish-update watcher (see checkInstalledVersionChanged).
     // Registered only now: firing it against the splash page would consume the
@@ -1345,16 +1352,19 @@ app.whenReady().then(async () => {
     mainWindow.on("focus", checkInstalledVersionChanged);
     setInterval(checkInstalledVersionChanged, 60_000);
 
-    // AppImage self-registration (desktop entry, icons, ~/.local/bin staging).
-    // Synchronous fs work — on first launch it copies the whole AppImage — so
-    // it runs deliberately AFTER the UI is up, off the perceived-startup path.
-    installDesktopEntry();
-
-    // Running IS the health check for the last AppImage replacement: this
-    // process either is the new version (drop the backup) or is not and the
-    // new executable is gone (put the backup back).
-    try { reconcileAppImageBackup(); }
-    catch (err) { console.warn("[main] Could not settle the update backup:", err.message); }
+    // A different copy must not re-stage the menu target during recovery.
+    const attempt = process.env.CINESORT_RESTART_ATTEMPT;
+    delete process.env.CINESORT_RESTART_ATTEMPT;
+    try {
+        if (confirmLaunch(restartMarkerPath(), process.env.APPIMAGE, app.getVersion(), attempt)) {
+            installDesktopEntry();
+        } else if (attempt) {
+            app.quit();
+        }
+    } catch (err) {
+        console.warn("[main] Could not settle update:", err.message);
+        if (attempt) app.quit();
+    }
 });
 
 // ── Tray mode ────────────────────────────────────────────────────────────────
@@ -1372,7 +1382,16 @@ let watchPollTimer = null;
 const WATCH_POLL_MS = 60_000;
 
 function showMainWindow() {
-    if (!mainWindow) { createWindow(); return; }
+    if (quitting || handingOff) return;
+    if (!mainWindow || mainWindow.isDestroyed()) {
+        if (!trayEnabled || !backendUp || !pyProc) return;
+        const win = createMainWindow();
+        win.on("focus", checkInstalledVersionChanged);
+        win.loadURL(`http://127.0.0.1:${PORT}`).catch(err => {
+            console.error("[main] Could not reopen window:", err.message);
+            if (!win.isDestroyed()) win.destroy();
+        });
+    }
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
@@ -1401,7 +1420,7 @@ function buildTrayMenu() {
             },
         },
         { type: "separator" },
-        { label: "Quit CineSort", click: () => { app.isQuitting = true; app.quit(); } },
+        { label: "Quit CineSort", click: () => { app.quit(); } },
     ]));
     tray.setToolTip(watchesPaused ? "CineSort — watching paused" : `CineSort — ${watching}`);
 }
@@ -1471,22 +1490,12 @@ ipcMain.handle("tray:set", (event, enabled) => {
     return trayEnabled;
 });
 
-app.on("second-instance", () => {
-    // Whatever the user double-clicked, what they wanted was this window.
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (!mainWindow.isVisible()) mainWindow.show();
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
-});
+app.on("second-instance", showMainWindow);
 
 app.on("window-all-closed", () => {
     // In tray mode the app deliberately outlives its window: quitting here
     // would kill the very watch loop the feature exists to keep running.
     if (trayEnabled) return;
-    quitting = true;   // the backend's SIGTERM exit below is expected — no recovery
-    if (pyProc) {
-        pyProc.kill("SIGTERM");
-    }
     app.quit();
 });
 
@@ -1495,26 +1504,26 @@ app.on("window-all-closed", () => {
 // waits for the job in flight and closes its provider connections. Quitting
 // out from under that turns a finishing batch into an interrupted one.
 const BACKEND_STOP_TIMEOUT_MS = 12_000;
-let stoppingBackend = false;
+let draining = null;
+function drainBackend() {
+    if (!pyProc) return Promise.resolve();
+    if (draining) return draining;
+    const child = pyProc;
+    draining = new Promise(resolve => {
+        const deadline = setTimeout(() => child.kill("SIGKILL"), BACKEND_STOP_TIMEOUT_MS);
+        child.once("close", () => {
+            clearTimeout(deadline);
+            resolve();
+        });
+        child.kill("SIGTERM");
+    }).finally(() => { draining = null; });
+    return draining;
+}
 
 app.on("before-quit", (event) => {
+    if (handingOff) return event.preventDefault();
     quitting = true;
     if (!pyProc) return;
-    if (stoppingBackend) return;        // second pass: let the quit through
-    stoppingBackend = true;
     event.preventDefault();
-
-    const child = pyProc;
-    const finish = () => {
-        clearTimeout(deadline);
-        app.quit();                     // now unopposed
-    };
-    const deadline = setTimeout(() => {
-        console.warn("[main] backend did not stop in time; killing it");
-        try { child.kill("SIGKILL"); } catch (err) { /* already gone */ }
-        finish();
-    }, BACKEND_STOP_TIMEOUT_MS);
-
-    child.once("exit", finish);
-    child.kill("SIGTERM");
+    if (!draining) drainBackend().then(() => app.quit());
 });

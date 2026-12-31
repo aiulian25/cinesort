@@ -299,3 +299,64 @@ def test_the_root_of_a_symlinked_root_offers_no_way_up(client, symlinked_root):
     body = client.get("/api/browse", params={"path": str(link)}).json()
 
     assert ".." not in [item["name"] for item in body["items"]]
+
+
+@pytest.mark.parametrize("case", ["roots", "browse", "scan", "match", "missing"])
+def test_health_during_path_checks(root, monkeypatch, case):
+    import httpx
+
+    target = root / ("absent" if case == "missing" else "library")
+    if case != "missing":
+        target.mkdir()
+    route = {"roots": "browse-roots", "missing": "match"}.get(case, case)
+    endpoint = "/api/" + route
+    obj, name = ((main, "browse_roots") if case == "roots" else
+                 ((Path, "resolve") if case in ("browse", "match") else (os, "stat")))
+    original = getattr(obj, name)
+    started = []
+
+    def delayed(*args, **kwargs):
+        if not started and (case == "roots" or str(args[0]) == str(target)):
+            started.append(time.monotonic())
+            time.sleep(.3)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(obj, name, delayed)
+
+    async def run():
+        transport = httpx.ASGITransport(app=main.app, client=LOOPBACK_CLIENT)
+        async with httpx.AsyncClient(transport=transport, base_url=LOOPBACK_BASE_URL) as api:
+            before = time.monotonic()
+            assert (await api.get("/api/health")).status_code == 200
+            control = time.monotonic() - before
+            if route == "match":
+                call = api.post(endpoint, json={"files": [{"path": str(root / "Film.2020.mkv")}],
+                                                  "output_dir": str(target)})
+            elif route == "scan":
+                call = api.post(endpoint, json={"path": str(target)})
+            else:
+                call = api.get(endpoint, params={"path": str(target)})
+            task = asyncio.create_task(call)
+            while not started and not task.done():
+                await asyncio.sleep(.005)
+            assert (await api.get("/api/health")).status_code == 200
+            elapsed = time.monotonic() - started[0] if started else float("inf")
+            cancel = None
+            if case in ("scan", "match"):
+                busy = await api.post("/api/scan", json={"path": str(root)})
+                cancel = await api.post(endpoint + "-cancel")
+            response = await task
+            print(case, "control and delayed health (ms)", round(control*1000, 2),
+                  round(elapsed*1000, 2))
+            assert response.status_code == (422 if case == "missing" else 200), response.text
+            if case == "missing":
+                assert response.json()["detail"][0]["loc"] == ["body", "output_dir"]
+            assert elapsed < .2
+            if cancel is not None:
+                assert busy.status_code == 409 and cancel.json()["ok"]
+                if case == "scan":
+                    assert response.json()["cancelled"]
+                else:
+                    assert "Cancelled" in response.json()["results"][0]["reason"]
+
+    asyncio.run(run())

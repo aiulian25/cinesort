@@ -27,11 +27,15 @@ FOREIGN_UID=4242
 # Containers write into the workspace as other uids, so the host user cannot
 # always remove what they left. Clear it from inside the image first, where
 # we are root.
+CONTAINER=""
+BUILT_IMAGE=""
 cleanup() {
+    [ -z "$CONTAINER" ] || docker rm -f -v "$CONTAINER" >/dev/null 2>&1
     [ -n "${WORKSPACE:-}" ] || return 0
     [ -z "${IMAGE:-}" ] || docker run --rm -v "$WORKSPACE:/workspace" \
         --entrypoint sh "$IMAGE" -c 'rm -rf /workspace/..?* /workspace/.[!.]* /workspace/*' >/dev/null 2>&1
     rm -rf "$WORKSPACE"
+    [ -z "$BUILT_IMAGE" ] || docker image rm "$BUILT_IMAGE" >/dev/null
 }
 trap cleanup EXIT
 
@@ -81,9 +85,10 @@ status_of() {
 }
 
 if [ -z "$IMAGE" ]; then
-    IMAGE="cinesort:entrypoint-test"
+    IMAGE="cinesort:entrypoint-${WORKSPACE##*.}"
     echo "building $IMAGE…"
     docker build -q -t "$IMAGE" "$REPO_ROOT" >/dev/null || { echo "build failed"; exit 1; }
+    BUILT_IMAGE="$IMAGE"
 fi
 echo "image: $IMAGE"
 echo
@@ -226,9 +231,20 @@ check "an operator's own CINESORT_TOKEN is used as given" "operator-secret" \
 
 RUNTIME_STATE="$WORKSPACE/runtime"
 mkdir -p "$RUNTIME_STATE"
-CONTAINER="cinesort-entrypoint-$$"
-docker run -d --rm --name "$CONTAINER" -p 18888:8888 \
-    -e "PUID=$ALT_UID" -e "PGID=$ALT_GID" -v "$RUNTIME_STATE:/data" "$IMAGE" >/dev/null
+# Seed private state using the actual stores before changing the service UID.
+docker run --rm -i -v "$RUNTIME_STATE:/data" "$IMAGE" python - <<'PY' || exit 1
+from app.core import profiles, prefs, sessions
+from app.core import config
+config.save_config({"TMDB_LANGUAGE": "de"})
+profiles.save_profile({"name": "kept-profile"})
+prefs.save_prefs({"custom_presets": [{"label": "kept-preset", "template": "{n}"}]})
+sessions.save_session({"name": "kept-session", "files": [{"path": "/media/keep.mkv"}]})
+PY
+check "explicit user cannot silently replace inaccessible state" "1" \
+    "$(status_of 'true' --user "$ALT_UID:$ALT_GID" -v "$RUNTIME_STATE:/data")"
+CONTAINER="$(docker run -d --rm -p 127.0.0.1::8888 \
+    -e "PUID=$ALT_UID" -e "PGID=$ALT_GID" -v "$RUNTIME_STATE:/data" "$IMAGE")" || exit 1
+PORT="$(docker port "$CONTAINER" 8888/tcp | head -1 | cut -d: -f2)"
 # The health check is probed from INSIDE, as the image's HEALTHCHECK does.
 # From the host the request arrives from the bridge gateway, which is not
 # loopback, and is refused — that is the C-1 fix, not a failure.
@@ -239,24 +255,58 @@ done
 check "the backend answers with the requested ids" "200" \
     "$(docker exec "$CONTAINER" curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8888/api/health)"
 check "the health check refuses a caller outside the container" "403" \
-    "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18888/api/health)"
+    "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/api/health)"
 check "the host's browser has to sign in" "401" \
-    "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18888/api/prefs)"
+    "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/api/prefs)"
 RUNTIME_PASSWORD="$(docker logs "$CONTAINER" 2>&1 | sed -n 's/.*Sign-in password.*: //p' | tail -1)"
 RUNTIME_TOKEN="$(curl -s -H 'Content-Type: application/json' \
-    -d "{\"password\": \"$RUNTIME_PASSWORD\"}" http://127.0.0.1:18888/api/login \
+    -d "{\"password\": \"$RUNTIME_PASSWORD\"}" http://127.0.0.1:$PORT/api/login \
     | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
 check "the password from the log signs it in" "200" \
-    "$(curl -s -o /dev/null -w '%{http_code}' -H "X-CineSort-Token: $RUNTIME_TOKEN" http://127.0.0.1:18888/api/prefs)"
+    "$(curl -s -o /dev/null -w '%{http_code}' -H "X-CineSort-Token: $RUNTIME_TOKEN" http://127.0.0.1:$PORT/api/prefs)"
 check "a wrong password does not" "403" \
     "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
-        -d '{"password": "not-the-password"}' http://127.0.0.1:18888/api/login)"
+        -d '{"password": "not-the-password"}' http://127.0.0.1:$PORT/api/login)"
 check "a spoofed Host does not get in without signing in" "401" \
-    "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: 127.0.0.1' http://127.0.0.1:18888/api/prefs)"
-check "the server process runs as the requested account" "$ALT_UID" \
-    "$(docker exec "$CONTAINER" id -u cinesort 2>/dev/null)"
-docker stop "$CONTAINER" >/dev/null 2>&1
-
+    "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: 127.0.0.1' http://127.0.0.1:$PORT/api/prefs)"
+check "PID 1 effective UID and GID" "$ALT_UID:$ALT_GID" \
+    "$(docker exec "$CONTAINER" cat /proc/1/status | awk '/^Uid:/{u=$3} /^Gid:/{print u ":" $3}')"
+for store in profiles prefs sessions; do
+    contains "server retains $store after account change" "kept-" \
+        "$(curl -fsS -H "X-CineSort-Token: $RUNTIME_TOKEN" "http://127.0.0.1:$PORT/api/$store")"
+done
+docker exec --user cinesort:cinesort -i "$CONTAINER" python - <<'PY' || fail "rewrite private state"
+from app.core import profiles, prefs, sessions
+from app.core import config
+with config.store_lock(config.config_file()).hold(1) as locked:
+    assert locked
+config.save_config({"TMDB_LANGUAGE": "fr"})
+profiles.save_profile(profiles.load_profiles()[0])
+prefs.save_prefs({})
+sessions.save_session({"name": "kept-session", "files": [{"path": "/media/keep.mkv"}]})
+PY
+check_cli() {
+    docker exec --user cinesort:cinesort "$CONTAINER" sh -ec '
+        mkdir -p /data/fixture-$(id -u)
+        echo film > /data/fixture-$(id -u)/Movie.2020.mkv
+        python -m app.cli scan /data/fixture-$(id -u) --json > /data/scan-$(id -u).json
+        grep -q Movie.2020.mkv /data/scan-$(id -u).json
+        stat -c %u:%g /data/scan-$(id -u).json'
+}
+check "CLI runs as the remapped service account" "$ALT_UID:$ALT_GID" "$(check_cli)"
+docker stop "$CONTAINER" >/dev/null || exit 1
+CONTAINER=""
+check "previous owner can resume the migrated session" "kept-session" \
+    "$(entrypoint 'python -c "from app.core.sessions import list_sessions; print(list_sessions()[0][\"name\"])"' \
+        -v "$RUNTIME_STATE:/data" | tail -1)"
+CONTAINER="$(docker run -d --rm -v "$RUNTIME_STATE:/data" "$IMAGE")" || exit 1
+for _ in $(seq 1 30); do
+    docker exec "$CONTAINER" curl -fsS http://127.0.0.1:8888/api/health >/dev/null 2>&1 && break
+    sleep 1
+done
+check "CLI runs as the default service account" "1000:1000" "$(check_cli)"
+docker stop "$CONTAINER" >/dev/null || exit 1
+CONTAINER=""
 echo
 echo "passed: $PASSED  failed: $FAILED"
 [ "$FAILED" -eq 0 ]

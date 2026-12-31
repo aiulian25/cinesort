@@ -32,9 +32,14 @@ class Element {
     querySelector() { return new Element(); }
     querySelectorAll() { return []; }
     closest() { return new Element(); }
-    append() {}
-    appendChild() {}
+    children = [];
+    append(...items) { this.children.push(...items); }
+    appendChild(item) { this.children.push(item); }
+    async dispatch(type) {
+        for (const cb of this.listeners.get(type) || []) await cb({ target: this });
+    }
     setAttribute() {}
+    getAttribute() { return null; }
     focus() {}
     select() {}
     scrollIntoView() {}
@@ -44,10 +49,10 @@ class Element {
 /* `stored` seeds localStorage the way a returning browser would have it, so
  * restorePrefs() fills the card before the GET resolves — which is the state
  * the race actually happens in. */
-function app({ stored = {}, presets = [] } = {}) {
+function app({ stored = {}, presets = [], initial } = {}) {
     const elements = new Map(), timeouts = new Map();
     const requests = [];
-    let clockId = 0, handler = () => new Promise(() => {});
+    let clockId = 0, handler = initial || (() => new Promise(() => {}));
     const storage = new Map(Object.entries({
         'cinesort.prefs.v1': JSON.stringify(stored),
         'cinesort.customPresets': JSON.stringify(presets),
@@ -92,7 +97,17 @@ function app({ stored = {}, presets = [] } = {}) {
     const end = source.lastIndexOf('})();');
     vm.runInContext(source.slice(0, end) + `
         window.fixture = {
-            syncPrefsFromServer, pushSharedPrefs, loadCustomPresets, sharedPrefsPayload,
+            syncPrefsFromServer, pushSharedPrefs, applyTheme, saveCustomPresets, loadCustomPresets, sharedPrefsPayload,
+            adoptEffectiveSettings, renderWatchesCard, needsReview, reviewRevision,
+            profiles(list) { _profiles = list; renderProfileSelect(); },
+            planned(row) {
+                scannedFiles = [{ path: "/a.mkv", filename: "a.mkv" }];
+                matchResults = [row];
+                selectedSet = new Set([0]);
+                const selected = planRow(0).selected;
+                scannedFiles = []; matchResults = []; selectedSet.clear();
+                return selected;
+            },
             revision() { return sharedRevision; },
         };
     ` + source.slice(end), context);
@@ -186,8 +201,138 @@ test('the revision the server reports is the one the next save carries', async (
     await a.syncPrefsFromServer();
     assert.equal(a.revision(), SERVER.revision);
 
+    a.el("template").value = "{year}";
     a.pushSharedPrefs();
     await a.tick();
     assert.equal(a.sent('/api/prefs').at(-1).revision, SERVER.revision);
     assert.equal(a.revision(), 8);
+});
+
+test('interactive profile floor survives settings and stays separate from watches', async () => {
+    let startup;
+    const a = app({ initial: req => new Promise(resolve => {
+        if (req.url === '/api/settings') startup = resolve;
+    }) });
+    const select = a.el('profile-select');
+    const strict = { name: 'Strict', review_confidence: .9, effective_review_confidence: .9 };
+    const row = { matched: true, decision: 'confirmed', score: .75 };
+    a.profiles([strict]);
+    select.value = strict.name;
+    await select.dispatch('change');
+    assert.equal(a.planned(row), false);
+    assert.equal(a.planned({ ...row, approved: true }), true);
+    a.adoptEffectiveSettings({ review_confidence: .6 });
+    assert.equal(a.planned(row), false);
+    a.route(() => ({ body: { watches: [{ folder: '/media' }] } }));
+    await a.renderWatchesCard();
+    const collect = el => [el, ...(el.children || []).flatMap(collect)];
+    const card = collect(a.el('watches-card-slot'));
+    assert.ok(card.some(el => /app-wide floor of 60%/.test(el.textContent)));
+    assert.ok(card.some(el => /app-wide floor of 60%/.test(el.title)));
+    const revision = a.reviewRevision();
+    a.adoptEffectiveSettings({ review_confidence: .95 });
+    startup({ body: { review_confidence: .6 } });
+    await flush();
+    assert.notEqual(a.reviewRevision(), revision);
+    assert.equal(a.planned({ ...row, score: .92 }), false);
+    a.adoptEffectiveSettings({ review_confidence: .6 });
+    select.value = '';
+    await select.dispatch('change');
+    assert.equal(a.planned(row), true);
+    select.value = strict.name;
+    await select.dispatch('change');
+    a.profiles([{ ...strict, review_confidence: .5 }]);
+    assert.equal(a.planned(row), true);
+    a.profiles([strict]);
+    assert.equal(a.planned(row), false);
+    a.profiles([]);
+    assert.equal(a.planned(row), true);
+});
+
+test('unsafe shared file reports a refused sync without conflict retries', async () => {
+    const a = app();
+    a.route(() => ({ body: SERVER }));
+    await a.syncPrefsFromServer();
+    a.route(() => ({ status: 400, body: { detail: 'Restore prefs.json before saving.' } }));
+    a.el('template').value = '{n}/{t}';
+    a.pushSharedPrefs();
+    await a.tick();
+    await a.tick();
+    assert.equal(a.sent('/api/prefs').length, 1);
+    assert.match(a.el('status-text').textContent, /not synced.*Restore prefs.json/);
+    assert.equal(a.el('template').value, '{n}/{t}');
+});
+
+test('startup waits for revision and coalesces only user edits across debounce', async () => {
+    let read;
+    const a = app({ initial: req => new Promise(resolve => {
+        if (req.url === '/api/prefs' && req.method === 'GET') read = resolve;
+    }) });
+    await a.tick();
+    assert.equal(a.sent('/api/prefs').length, 0);
+    a.applyTheme('light');
+    a.saveCustomPresets([{ label: 'Mine', template: '{y}' }]);
+    a.el('action').value = 'move';
+    await a.el('action').dispatch('change');
+    await a.tick();
+    assert.equal(a.sent('/api/prefs').length, 0);
+    a.route(() => ({ body: { revision: 8 } }));
+    read({ body: SERVER });
+    await flush();
+    await a.tick();
+    assert.deepEqual(a.sent('/api/prefs'), [{ revision: 7, action: 'move',
+        custom_presets: [...SERVER.custom_presets, { label: 'Mine', template: '{y}' }] }]);
+    a.applyTheme('dark');
+    await a.tick();
+    assert.equal(a.sent('/api/prefs').length, 1);
+});
+
+test('deleting one preset through a conflict keeps an unrelated addition', async () => {
+    const a = app();
+    a.route(() => ({ body: SERVER }));
+    await a.syncPrefsFromServer();
+    a.saveCustomPresets([]);
+    a.el('action').value = 'move';
+    await a.el('action').dispatch('change');
+    const other = { label: 'Other', template: '{t}' };
+    a.route(() => ({ status: 409, body: { detail: { current: {
+        ...SERVER, revision: 8, custom_presets: [...SERVER.custom_presets, other] } } } }));
+    await a.tick();
+    await a.tick();
+    assert.deepEqual(a.sent('/api/prefs')[1], { revision: 8, custom_presets: [other], action: 'move' });
+});
+
+test('edits during a save wait for its revision and send only newer fields', async () => {
+    const a = app();
+    a.route(() => ({ body: SERVER }));
+    await a.syncPrefsFromServer();
+    let reply;
+    a.route(() => new Promise(resolve => { reply = resolve; }));
+    a.el('template').value = '{y}';
+    a.pushSharedPrefs();
+    await a.tick();
+    a.el('template').value = '{t}';
+    a.pushSharedPrefs();
+    await a.tick();
+    assert.deepEqual(a.sent('/api/prefs'), [{ revision: 7, template: '{y}' }]);
+    reply({ body: { revision: 8 } });
+    await flush();
+    await a.tick();
+    assert.deepEqual(a.sent('/api/prefs')[1], { revision: 8, template: '{t}' });
+});
+
+test('unreadable initial preferences stay local until a successful read', async () => {
+    const a = app({ initial: req => req.url === '/api/prefs' ? { body: {} } : new Promise(() => {}) });
+    await flush();
+    assert.match(a.el('status-text').textContent, /prefs.json/);
+    a.el('template').value = '{t}';
+    a.pushSharedPrefs();
+    await a.tick();
+    assert.equal(a.sent('/api/prefs').length, 0);
+    a.route(() => ({ body: SERVER }));
+    a.el('action').value = 'move';
+    a.pushSharedPrefs();
+    await flush();
+    await a.tick();
+    assert.deepEqual(a.sent('/api/prefs'), [{ revision: 7, template: '{t}', action: 'move' }]);
 });

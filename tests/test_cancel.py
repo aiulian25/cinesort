@@ -444,3 +444,42 @@ def test_a_cancel_between_albums_keeps_the_album_already_matched(monkeypatch, tm
     assert all(row["matched"] for row in rows["First"]) and len(rows["First"]) == 3
     assert [row["reason"] for row in rows["Second"]] == ["Cancelled before matching"] * 3
     assert [request[0] for request in catalogue.requests] == ["search_releases", "get_release"]
+
+
+@pytest.mark.parametrize("kind", ["scan", "duplicates"])
+def test_progress_correlates_the_admitted_request(tmp_path, monkeypatch, kind):
+    import threading
+    started, release = threading.Event(), threading.Event()
+
+    def blocked(*args):
+        started.set()
+        assert release.wait(5)
+        if kind == "scan":
+            raise main.ScanCancelled()
+        raise main.checksums.HashCancelled()
+
+    if kind == "scan":
+        monkeypatch.setattr(main, "_scan_dir_sync", blocked)
+        payload = {"path": str(tmp_path)}
+    else:
+        monkeypatch.setattr(main.checksums, "find_identical", blocked)
+        payload = {"files": [{"path": str(tmp_path / "file.mkv"), "size": 12}]}
+
+    from concurrent.futures import ThreadPoolExecutor
+    client = TestClient(main.app, base_url=LOOPBACK_BASE_URL, client=LOOPBACK_CLIENT)
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(client.post, f"/api/{kind}", json=payload,
+                              headers={"X-CineSort-Request": "first-tab"})
+        try:
+            assert started.wait(5)
+            other = client.post(f"/api/{kind}", json=payload,
+                                headers={"X-CineSort-Request": "second-tab"})
+            assert other.status_code == 409
+            progress = client.get(f"/api/{kind}-progress").json()
+            assert progress["request_id"] == "first-tab"
+            assert not client.post(f"/api/{kind}-cancel?job_id=old").json()["ok"]
+            assert client.post(f"/api/{kind}-cancel", params={"job_id": progress["job_id"]}).json()["ok"]
+        finally:
+            release.set()
+        assert pending.result().json()["cancelled"]
+    assert not client.get(f"/api/{kind}-progress").json().get("request_id")

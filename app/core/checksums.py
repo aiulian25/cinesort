@@ -21,6 +21,7 @@ Nothing here deletes, moves or selects anything. It answers a question.
 """
 
 import hashlib
+from stat import S_ISREG
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
@@ -49,11 +50,14 @@ def _identity(path: Path) -> Optional[tuple]:
         stat = path.stat()
     except OSError:
         return None
-    return (str(path), stat.st_size, stat.st_mtime_ns)
+    if not S_ISREG(stat.st_mode):
+        return None
+    return (stat.st_dev, stat.st_ino or str(path), stat.st_size,
+            stat.st_mtime_ns, stat.st_ctime_ns, stat.st_nlink)
 
 
 def file_digest(path: Path, *, should_cancel: Optional[Callable[[], bool]] = None,
-                use_cache: bool = True) -> str:
+                use_cache: bool = True, on_read=None) -> str:
     """The sha256 of the whole file.
 
     `should_cancel` is consulted between chunks, so stopping a long hash
@@ -73,8 +77,12 @@ def file_digest(path: Path, *, should_cancel: Optional[Callable[[], bool]] = Non
             chunk = handle.read(CHUNK_BYTES)
             if not chunk:
                 break
+            if on_read:
+                on_read(len(chunk))
             digest.update(chunk)
 
+    if key != _identity(path):
+        raise OSError("File changed during comparison")
     value = digest.hexdigest()
     if use_cache:
         if len(_cache) >= MAX_CACHED:
@@ -119,38 +127,66 @@ def find_identical(files: Iterable[dict],
     Raises HashCancelled when the caller asked to stop — the caller keeps
     whatever it had, because this function changes nothing.
     """
-    candidates = candidates_by_size(files)
     groups, failures, read_bytes = [], [], 0
+    versions = {}
+    verified = []
 
-    for size, group in sorted(candidates.items(), reverse=True):
+    def count(amount):
+        nonlocal read_bytes
+        read_bytes += amount
+
+    def failed(entry, reason):
+        path = Path(entry["path"])
+        failures.append({"path": str(path), "filename": entry.get("filename") or path.name,
+                         "error": str(reason)})
+
+    for entry in files:
+        if should_cancel and should_cancel():
+            raise HashCancelled()
+        path = Path(entry["path"])
+        key = _identity(path)
+        if not key or not key[2] or key[2] != entry.get("size"):
+            failed(entry, "Missing, empty or changed since scan")
+        elif path not in versions:
+            versions[path] = key
+            verified.append(entry)
+
+    reclaimable = 0
+    for size, group in sorted(candidates_by_size(verified).items(), reverse=True):
         by_digest: dict[str, list[dict]] = {}
         for entry in group:
-            path = Path(entry.get("path") or "")
+            if should_cancel and should_cancel():
+                raise HashCancelled()
+            path = Path(entry["path"])
             try:
-                digest = file_digest(path, should_cancel=should_cancel)
-            except HashCancelled:
-                raise
+                digest = file_digest(path, should_cancel=should_cancel, on_read=count)
             except OSError as exc:
-                failures.append({"path": str(path),
-                                 "filename": entry.get("filename") or path.name,
-                                 "error": str(exc)})
+                failed(entry, exc)
                 continue
-            read_bytes += size
             by_digest.setdefault(digest, []).append(entry)
 
-        for digest, identical in by_digest.items():
+        for digest, entries in by_digest.items():
+            identical = []
+            copies = set()
+            for entry in entries:
+                path = Path(entry["path"])
+                key = versions[path]
+                if key != _identity(path):
+                    failed(entry, "File changed during comparison")
+                    continue
+                identical.append({"path": entry["path"], "filename": entry.get("filename")})
+                if not path.is_symlink():
+                    copies.add(key)
             if len(identical) < 2:
-                continue        # same size, different bytes — not a duplicate
-            groups.append({
-                "digest": digest,
-                "algorithm": ALGORITHM,
-                "size": size,
-                "files": [{"path": entry.get("path"),
-                           "filename": entry.get("filename")} for entry in identical],
-            })
+                continue
+            # Names on one inode share storage. Conservatively exclude any
+            # extra links, including those outside the scanned tree.
+            reclaimable += size * min(sum(key[-1] == 1 for key in copies),
+                                      max(0, len(copies) - 1))
+            groups.append({"digest": digest, "algorithm": ALGORITHM,
+                           "size": size, "files": identical})
 
     groups.sort(key=lambda group: (-group["size"], group["files"][0]["path"]))
     return {"groups": groups, "failures": failures, "bytes_read": read_bytes,
-            # What a user actually gets back by keeping one of each.
-            "reclaimable": sum(group["size"] * (len(group["files"]) - 1)
-                               for group in groups)}
+            "reclaimable": reclaimable,
+            "logical_duplicate_bytes": sum(g["size"] * (len(g["files"]) - 1) for g in groups)}

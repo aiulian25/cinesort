@@ -1233,12 +1233,12 @@ def _music_evidence(parsed: tuple, tags: dict) -> tuple[dict, dict, list]:
     return chosen, {k: v for k, v in from_filename.items() if v is not None}, conflicts
 
 
-def _detect_music(path: Path, filename: str) -> DetectionResult:
+def _detect_music(path: Path, filename: str, *, read_tags=True) -> DetectionResult:
     parsed = parse_music_info(path)
     folder_year = parsed[4]
     # Read-only, bounded, and never fatal: an unreadable or untagged file
     # simply has nothing to say and the filename parse stands alone.
-    tags = audio_tags.read_tags(path)
+    tags = audio_tags.read_tags(path) if read_tags else {}
     chosen, from_filename, conflicts = _music_evidence(parsed, tags)
 
     # The name the matcher scores against. With tags this is the real
@@ -1265,7 +1265,7 @@ def _detect_music(path: Path, filename: str) -> DetectionResult:
     )
 
 
-def detect(path: Path) -> DetectionResult:
+def detect(path: Path, *, read_tags=True) -> DetectionResult:
     """Full detection pipeline for a media file."""
     filename = path.name
     media_type = classify_file(path)
@@ -1273,7 +1273,7 @@ def detect(path: Path) -> DetectionResult:
     # Audio files get music parsing — the video pipeline's SxE/noise stripping
     # would mangle "Artist - Title" stems.
     if media_type == MediaType.MUSIC:
-        return _detect_music(path, filename)
+        return _detect_music(path, filename, read_tags=read_tags)
 
     ep = parse_episode_info(filename)
     name = clean_name(filename, ep)

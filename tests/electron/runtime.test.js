@@ -125,12 +125,12 @@ test("a missing interpreter is a reason, not a crash", () => {
     assert.strictEqual(runtime.runtimeHealth(path.join(tmpdir(), "nope"), context).ok, false);
 });
 
-test("every import the backend needs is checked in one statement", () => {
-    assert.deepStrictEqual(runtime.REQUIRED_IMPORTS,
-                           ["pydantic_core", "uvicorn", "httpx", "fastapi"]);
+test("the isolated probe receives the requested pins and architecture", () => {
     const asked = [];
-    runtime.probeImports("/usr/bin/python3", { run: (_py, args) => asked.push(args) });
-    assert.deepStrictEqual(asked, [["-c", "import pydantic_core, uvicorn, httpx, fastapi"]]);
+    runtime.probeImports("/usr/bin/python3", { run: (_py, args) => asked.push(args),
+        requirementsFile: "/pins", arch: "arm64" });
+    assert.deepStrictEqual(asked, [["-I", "-B", path.resolve(__dirname, "../../app/runtime_probe.py"),
+                                  "/pins", "aarch64"]]);
 });
 
 // ── the cached answer expires when it should ─────────────────────────────
@@ -386,19 +386,19 @@ test("the system interpreter search prefers the version the venv was built for",
     const present = new Set(["/usr/bin/python3.11", "/usr/bin/python3.14"]);
     const exists = p => present.has(p);
 
-    assert.deepStrictEqual(runtime.probeSystemPython(11, { exists }),
+    assert.deepStrictEqual(runtime.probeSystemPython(11, { exists, run: imports.ok }),
                            { path: "/usr/bin/python3.11", major: 3, minor: 11 });
     // No preference: the newest compatible one.
-    assert.strictEqual(runtime.probeSystemPython(null, { exists }).minor, 14);
+    assert.strictEqual(runtime.probeSystemPython(null, { exists, run: imports.ok }).minor, 14);
     // A preference that is not installed falls back rather than failing.
-    assert.strictEqual(runtime.probeSystemPython(12, { exists }).minor, 14);
+    assert.strictEqual(runtime.probeSystemPython(12, { exists, run: imports.ok }).minor, 14);
     assert.strictEqual(runtime.probeSystemPython(null, { exists: () => false }), null);
 });
 
 test("a venv below the supported floor is not offered", () => {
     const exists = p => p === "/usr/bin/python3.8";
-    assert.strictEqual(runtime.probeSystemPython(null, { exists }), null);
-    assert.strictEqual(runtime.PYTHON_MIN_MINOR, 9);
+    assert.strictEqual(runtime.probeSystemPython(null, { exists, run: imports.ok }), null);
+    assert.strictEqual(runtime.PYTHON_MIN_MINOR, 11);
 });
 
 test("the symlink repair points the venv at the given interpreter", () => {
@@ -555,4 +555,74 @@ test("an unreadable extension counts as foreign, never as native", () => {
 test("the build runs the hook for every target", () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "../../package.json"), "utf8"));
     assert.strictEqual(manifest.build.afterPack, "build/after-pack.js");
+});
+
+test("desktop launches Python with real overrides only", () => {
+    const source = fs.readFileSync(path.join(__dirname, "../../electron/main.js"), "utf8");
+    const launch = source.slice(source.indexOf("function startPython("), source.indexOf("function waitForServer("));
+    let child;
+    const pipe = { on() {} };
+    const env = { XDG_CONFIG_HOME: "/synthetic", OMDB_API_KEY: "deployment" };
+    require("node:vm").runInNewContext(launch + '\nstartPython("python")', {
+        process: { env }, path, PORT: 8000, BACKEND_TOKEN: "local", findCwd: () => "/app",
+        fs: { existsSync: () => true, readFileSync: () => "TMDB_LANGUAGE=de\nTMDB_API_KEY=synthetic" },
+        spawn(command, args, options) {
+            child = options.env;
+            return { stdout: pipe, stderr: pipe, on() {} };
+        },
+    });
+    assert.deepStrictEqual({ ...child }, { ...env, CINESORT_TOKEN: "local" });
+});
+
+test("unsupported preferences and mislabeled interpreters are skipped", () => {
+    const attempted = [];
+    const candidates = { exists: () => true, run: file => {
+        attempted.push(file);
+        if (!file.endsWith("3.11")) throw new Error("actual version mismatch");
+    }};
+    assert.equal(runtime.probeSystemPython(9, candidates).minor, 11);
+    assert.equal(runtime.probeSystemPython(14, candidates).minor, 11);
+    assert.ok(!attempted.some(file => file.endsWith("3.9")));
+    assert.equal(runtime.probeSystemPython(9, { exists: p => p.endsWith("3.9"), run: imports.ok }), null);
+});
+
+test("importable stale pins fail across GUI, CLI and warm cache", t => {
+    const dir = tmpdir();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const resourcesPath = path.join(dir, "resources");
+    const root = path.resolve(__dirname, "../..");
+    const user = runtime.userVenvDir(dir);
+    const bundled = path.join(resourcesPath, "venv");
+    const pins = path.join(resourcesPath, "requirements.txt");
+    const python = fs.realpathSync(path.join(root, ".venv/bin/python3"));
+    const minor = execFileSync(python, ["-c", "import sys;print(sys.version_info.minor)"]).toString().trim();
+    const site = venv => path.join(venv, "lib", "python3." + minor, "site-packages");
+    for (const venv of [user, bundled]) {
+        fs.mkdirSync(site(venv), { recursive: true });
+        fs.mkdirSync(path.join(venv, "bin"));
+        fs.symlinkSync(python, runtime.venvPython(venv));
+        fs.writeFileSync(path.join(venv, "pyvenv.cfg"), "home = " + path.dirname(python) + "\n");
+        for (const name of ["pydantic_core", "fastapi", "httpx", "uvicorn", "pydantic"]) {
+            fs.writeFileSync(path.join(site(venv), name + ".py"), "");
+            const dist = path.join(site(venv), name + "-1.dist-info");
+            fs.mkdirSync(dist);
+            fs.writeFileSync(path.join(dist, "METADATA"), "Name: " + name + "\nVersion: 1\n");
+        }
+    }
+    fs.writeFileSync(pins, "fastapi==1\nuvicorn[standard]==1\nhttpx==1\npydantic==1\n");
+    const options = { resourcesPath, requirementsFile: pins, homeDir: dir, stateDir: dir };
+    assert.equal(runtime.resolveExistingRuntime(options).source, "user");
+    assert.ok(runtime.resolveExistingRuntime(options).health.cached);
+    fs.writeFileSync(path.join(site(user), "fastapi-1.dist-info/METADATA"), "Name: fastapi\nVersion: 0\n");
+    assert.equal(runtime.resolveExistingRuntime(options).source, "bundled");
+    assert.equal(runtime.resolveExistingRuntime({ ...options, stateDir: null }).source, "bundled");
+
+    const appDir = path.join(resourcesPath, "app/app");
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.copyFileSync(path.join(root, "app/runtime_probe.py"), path.join(appDir, "runtime_probe.py"));
+    fs.writeFileSync(path.join(appDir, "cli.py"), "import sys;print(sys.prefix)");
+    const shim = fs.readFileSync(path.join(root, "build/cinesort-cli"), "utf8")
+        .replaceAll("/opt/CineSort/resources", resourcesPath);
+    assert.equal(execFileSync("/bin/sh", ["-c", shim], { env: { ...process.env, HOME: dir } })
+        .toString().trim(), bundled);
 });

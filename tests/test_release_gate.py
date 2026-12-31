@@ -122,3 +122,56 @@ def test_every_test_file_is_listed_in_the_tests_readme():
                      for p in (ROOT / "tests").glob("*/*.test.js"))
     missing = [name for name in suites if name not in documented]
     assert not missing, f"undocumented test files: {missing}"
+
+
+def test_staged_transitive_drift_is_reported(tmp_path):
+    from tools.verify_desktop import inventory
+
+    venv = tmp_path / "resources/venv"
+    site = venv / "lib/python3.11/site-packages"
+    site.mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("version = 3.11.9\n")
+    (venv / "cinesort-runtime.json").write_text(json.dumps({
+        "arch": "arm64", "builtFor": "arm64", "python": {"major": 3, "minor": 11}}))
+    for name, version in re.findall(r"^([\w.-]+)==(\S+)", REQUIREMENTS_LOCK.read_text(), re.M):
+        path = site / f"{name}-{version}.dist-info"
+        path.mkdir()
+        (path / "METADATA").write_text(f"Name: {name}\nVersion: {version}\n")
+    for binary in (tmp_path / "cinesort", site / "example.so"):
+        binary.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + bytes([183, 0]))
+    assert not inventory(venv.parent, "arm64")["problems"]
+    next(site.glob("anyio-*/METADATA")).write_text("Name: anyio\nVersion: 0.0\n")
+    problems = inventory(venv.parent, "arm64")["problems"]
+    assert len(problems) == 1 and "anyio" in problems[0] and "0.0" in problems[0]
+    assert "wrong runtime target" in inventory(venv.parent, "x64")["problems"]
+
+
+def test_unhealthy_backend_stops_and_is_reaped(tmp_path, monkeypatch):
+    import sys
+    from tools import verify_desktop as gate
+
+    resources = tmp_path / "resources"
+    (resources / "app/app").mkdir(parents=True)
+    (resources / "app/app/cli.py").write_text(f"print('CineSort {gate.VERSION}')")
+    (resources / "venv/bin").mkdir(parents=True)
+    (resources / "venv/bin/python3").symlink_to(sys.executable)
+    (resources / "app/uvicorn.py").write_text("import time; time.sleep(60)")
+    processes = []
+
+    def unhealthy(process, url, timeout):
+        processes.append(process)
+        return False
+
+    monkeypatch.setattr(gate, "healthy", unhealthy)
+    with pytest.raises(RuntimeError, match="unhealthy"):
+        gate.smoke(resources, tmp_path)
+    assert processes[0].returncode is not None
+
+
+def test_artifact_checks_precede_publication(scripts):
+    assert scripts["gh:upload"].startswith("npm run verify:desktop && gh release upload")
+    assert "npm run verify:images && docker buildx build" in scripts["docker:release"]
+    assert "npm run verify:desktop && npm run release:sign" in scripts["release"]
+    assert "--smoke" in scripts["verify:desktop"]
+    for arch in ("amd64", "arm64"):
+        assert f"tools/smoke_image.sh --build {arch} 3.11" in scripts["verify:images"]

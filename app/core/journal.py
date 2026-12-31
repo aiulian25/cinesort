@@ -113,7 +113,7 @@ class Journal:
 
     # ── reading ──────────────────────────────────────────────────────────
 
-    def _read(self) -> list:
+    def _read(self, *, all_versions: bool = False) -> list:
         """Every intact line of this version, oldest first.
 
         A line that will not parse is skipped, not fatal: the last line of an
@@ -131,7 +131,7 @@ class Journal:
                     record = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(record, dict) and record.get("v") == JOURNAL_VERSION:
+                if isinstance(record, dict) and (all_versions or record.get("v") == JOURNAL_VERSION):
                     records.append(record)
         return records
 
@@ -155,9 +155,11 @@ class Journal:
             if state == STARTED:
                 batch["started"][record.get("op")] = record
             elif state in TERMINAL_STATES:
-                batch["started"].pop(record.get("op"), None)
-                if isinstance(record.get("entry"), dict):
-                    batch["entries"].append(record["entry"])
+                entry = record.get("entry")
+                required = {"id", "timestamp", "action", "original", "destination", "success"}
+                if isinstance(entry, dict) and required <= entry.keys() and entry["id"] == record.get("op"):
+                    batch["started"].pop(record.get("op"), None)
+                    batch["entries"].append(entry)
         for batch in batches.values():
             batch["interrupted"] = list(batch.pop("started").values())
         return [b for b in batches.values() if b["entries"] or b["interrupted"]]
@@ -168,10 +170,9 @@ class Journal:
             return
         if self.unfinished():
             return
-        # ponytail: truncate rather than rewrite the surviving lines — there
-        # are none by definition. Rewriting would be needed only if batches
-        # ran concurrently AND one finished mid-flight; FIX-007 serializes
-        # mutations, and until then the next saved() compacts instead.
+        # An older reader cannot decide whether another version is spent.
+        if any(r.get("v") != JOURNAL_VERSION for r in self._read(all_versions=True)):
+            return
         try:
             self.path.unlink()
         except OSError:

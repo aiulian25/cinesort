@@ -48,7 +48,7 @@ MAX_SESSION_BYTES = 32 << 20
 # dropped rather than written — the store holds review state, and an
 # allow-list is what keeps that true as the payload shape grows.
 FILE_FIELDS = frozenset({
-    "path", "filename", "size", "media_type", "clean_name", "season", "episode",
+    "path", "filename", "size", "file_version", "media_type", "clean_name", "season", "episode",
     "episode_end", "absolute", "date", "special", "year", "group", "source",
     "video_format", "codec", "audio", "edition", "part",
     "artist", "album", "track", "title", "tags", "filename_evidence",
@@ -64,15 +64,15 @@ FILE_FIELDS = frozenset({
     "identity",
 })
 MATCH_FIELDS = frozenset({
-    "original", "filename", "matched", "score", "score_detail", "metadata",
+    "original", "filename", "matched", "score", "score_detail", "metadata", "show_context",
     "new_path", "new_name", "preview", "naming", "reason", "manual", "stale",
-    "plan_error", "execution_error", "fixed_path", "needs_review",
-    "replace_existing", "conflict", "selected_show_id", "selected_show_source",
+    "plan_error", "execution_error", "fixed_path", "imported_path", "needs_review",
+    "conflict", "selected_show_id", "selected_show_source",
     # Whether a row may be renamed without a person, why not, and whether a
     # person has since approved it — a resumed review must not forget any of
     # the three, or a held suggestion comes back looking ready.
     "decision", "reason_codes", "approved", "runner_up", "title_evidence", "show_evidence",
-    "corrected", "decision_reason",
+    "corrected", "decision_reason", "unique", "is_subtitle", "companion", "pinned", "score_basis",
 })
 SETTING_FIELDS = frozenset({"template", "action", "destination", "subfolders",
                             "include_extras", "write_sidecars", "datasource"})
@@ -214,6 +214,11 @@ def load_session(session_id: str) -> Optional[dict]:
         # A record from a future version is not guessed at: a half-understood
         # review is worse than none.
         return None
+    # Older sessions persisted the decision even across destination edits.
+    for match in record.get("matches") or []:
+        if isinstance(match, dict):
+            match.pop("replace_existing", None)
+            match.pop("replacement_review", None)
     return record
 
 
@@ -264,7 +269,7 @@ def _read_all() -> list[dict]:
 
 def _evict_oldest(existing: dict, *, keep: str) -> None:
     """Hold the quota. Oldest goes, and the one just written never does."""
-    records = sorted(existing.values(), key=lambda r: r.get("saved_at") or 0, reverse=True)
+    others = (row for row in existing.values() if row["id"] != keep)
+    records = sorted(others, key=lambda r: r.get("saved_at") or 0, reverse=True)
     for record in records[MAX_SESSIONS - 1:]:
-        if record["id"] != keep:
-            delete_session(record["id"])
+        delete_session(record["id"])

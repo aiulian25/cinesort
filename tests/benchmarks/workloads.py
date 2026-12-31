@@ -269,8 +269,11 @@ def large_review(root: Path, latency: float, rows: int, per_season: int) -> dict
                                    output_dir=str(destination), action="move")
         first_plan = main._plan_operations(request, RenameAction.MOVE, destination)
         # Something already sitting at ten of the destinations: the conflicts.
-        create_files(Path("/"), [operation["new_path"].lstrip("/")
-                                 for operation in first_plan[1][:CONFLICTING_ROWS]])
+        # Validate every planned path against the synthetic library before writing.
+        organized = destination.resolve()
+        conflicts = [Path(op["new_path"]).resolve().relative_to(organized)
+                     for op in first_plan[1][:CONFLICTING_ROWS]]
+        create_files(organized, conflicts)
 
         meter.enter("plan")
         meter.counting_filesystem = True

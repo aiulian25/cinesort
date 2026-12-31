@@ -346,26 +346,30 @@ def test_a_sidecar_inside_the_roots_is_written(library, monkeypatch):
     assert written == inside / "Film (2010).nfo"
 
 
-def test_album_art_is_not_moved_outside_the_roots(library, monkeypatch):
+@pytest.mark.parametrize("allowed", [True, False])
+def test_album_art_obeys_roots_after_last_track_moves(library, monkeypatch, allowed):
     """Art travels with its tracks into a folder CineSort derived — the user
     never selected it, so it is checked like any other write."""
     from app.core.renamer import RenameAction
     inside, outside = library
     source_album = inside / "album"
     source_album.mkdir()
-    (source_album / "01 Track.flac").write_bytes(b"\0" * 8)
-    (source_album / "cover.jpg").write_bytes(b"\xff\xd8art")
+    target = (inside if allowed else outside) / "organized"
+    target.mkdir()
+    track = target / "01 Track.flac"
+    track.write_bytes(b"track")
+    cover = source_album / "cover.jpg"
+    cover.write_bytes(b"art")
     enable(monkeypatch)
 
     entries = main._move_album_art(
-        [{"original": str(source_album / "01 Track.flac"),
-          "new_path": str(outside / "album" / "01 Track.flac")}],
-        [{"success": True, "destination": str(outside / "album" / "01 Track.flac")}],
-        RenameAction.MOVE, "batch-1")
+        [{"original": str(source_album / track.name), "new_path": str(track)}],
+        [{"success": True, "destination": str(track)}], RenameAction.MOVE, "batch-1")
 
-    assert entries == []
-    assert (source_album / "cover.jpg").exists()
-    assert not (outside / "album" / "cover.jpg").exists()
+    assert len(entries) == int(allowed)
+    assert cover.exists() != allowed
+    assert (target / cover.name).exists() == allowed
+    assert ((target / cover.name) if allowed else cover).read_bytes() == b"art"
 
 
 # ── a legitimately symlinked root keeps working ──────────────────────────

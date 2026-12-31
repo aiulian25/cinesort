@@ -6,9 +6,8 @@ that measures 276 MB. A number in prose has nothing holding it to the thing
 it describes, so the ones that CAN be derived from a manifest are derived
 here instead of trusted.
 
-What this cannot check: whether the prose is *true* of the behaviour, and
-anything in docs/PROVENANCE.md beyond "every claimed source is recorded".
-Those need a person.
+The checks compare declarations. Artifact inspection, size measurements
+and licence review are separate steps.
 """
 
 import ast
@@ -45,14 +44,10 @@ def test_the_readme_names_the_electron_major_the_lock_resolves(readme):
     resolved = json.loads(PACKAGE_LOCK.read_text(encoding="utf-8"))
     major = resolved["packages"]["node_modules/electron"]["version"].split(".")[0]
 
-    claimed = re.findall(r"Electron (\d+)", readme)
-    assert claimed, "the README no longer states an Electron version"
-    wrong = sorted({version for version in claimed if version != major})
     # The changelog legitimately names older versions in past-tense entries,
     # so only the current-state table is checked.
     table_row = next(line for line in readme.splitlines() if "**Desktop shell**" in line)
     assert f"Electron {major}" in table_row, f"tech stack says {table_row.strip()}, lock resolves {major}"
-    assert major not in wrong
 
 
 def test_the_readme_names_the_python_the_image_is_built_on(readme):
@@ -105,8 +100,22 @@ def test_the_inventory_records_every_redistributed_dependency():
     resolved = json.loads(PACKAGE_LOCK.read_text(encoding="utf-8"))
     electron = resolved["packages"]["node_modules/electron"]["version"]
     assert electron in inventory, f"PROVENANCE does not name the shipped Electron {electron}"
-    for distribution in ("fastapi", "uvicorn", "httpx", "pydantic", "certifi"):
-        assert distribution in inventory
+    builder = resolved["packages"]["node_modules/electron-builder"]["version"]
+    assert f"`electron-builder` ({builder}," in inventory
+    assert not missing_distributions(PROVENANCE)
+
+
+def missing_distributions(path):
+    def normalize(name):
+        return re.sub(r"[-_.]+", "-", name.strip().lower())
+
+    section = path.read_text().split("### The Python tree", 1)[1].split("### Deliberately", 1)[0]
+    declared = {normalize(name) for row in section.splitlines() if row.startswith("| ")
+                for name in row.split("|")[1].split(",")}
+    lock = (ROOT / "requirements.lock").read_text()
+    pinned = re.findall(r"^([\w.-]+)==", lock, re.M)
+    assert pinned
+    return set(map(normalize, pinned)) - declared
 
 
 def test_the_build_instructions_create_the_environment_they_then_use(readme):
@@ -121,3 +130,9 @@ def test_the_build_instructions_create_the_environment_they_then_use(readme):
 
 def test_the_generated_token_table_is_documented_as_generated(readme):
     assert "tools/gen_token_table.py" in readme
+
+
+def test_missing_locked_declaration(tmp_path):
+    copy = tmp_path / "inventory.md"
+    copy.write_text(PROVENANCE.read_text().replace(", PyYAML,", ","))
+    assert missing_distributions(copy) == {"pyyaml"}

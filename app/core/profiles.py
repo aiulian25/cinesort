@@ -22,7 +22,7 @@ import re
 from pathlib import Path
 from typing import Optional
 
-from app.core.config import config_file, write_private
+from app.core.config import config_file, write_private, read_document, StoredDocumentError
 from app.core import scope
 from app.core.jobs import STORE_LOCK_TIMEOUT, store_lock
 
@@ -69,7 +69,7 @@ def _clean_threshold(value) -> Optional[float]:
         return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ProfileError("The review threshold must be a number from 0 to 1.")
     if not 0.0 <= number <= 1.0:
         raise ProfileError("The review threshold must be between 0 and 1.")
@@ -88,7 +88,11 @@ def _clean_destination(value) -> str:
     # deployment confines CineSort to its roots, a profile may not name a
     # path outside them — otherwise the restriction would last exactly until
     # somebody saved a profile.
-    if not scope.permits(Path(destination)):
+    try:
+        allowed = scope.permits(Path(destination))
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise ProfileError("That destination is unavailable.") from exc
+    if not allowed:
         raise ProfileError(
             f"{destination} is outside the folders this deployment allows "
             f"(CINESORT_SCOPE_TO_BROWSE_ROOTS is set).")
@@ -99,6 +103,15 @@ def clean_profile(raw: dict) -> dict:
     """One profile, validated. Raises ProfileError with a reason."""
     if not isinstance(raw, dict):
         raise ProfileError("A profile is an object.")
+
+    for key in ("media_type", "template", "action", "datasource"):
+        if raw.get(key) is not None and not isinstance(raw[key], str):
+            raise ProfileError(f"Invalid {key} in profile.")
+    for key in ("subfolders", "include_extras", "write_sidecars"):
+        if raw.get(key) is not None and not isinstance(raw[key], bool):
+            raise ProfileError(f"Invalid {key} in profile.")
+    if isinstance(raw.get("review_confidence"), bool):
+        raise ProfileError("A review threshold must be numeric.")
 
     media = raw.get("media_type") or "any"
     if media not in MEDIA_KINDS:
@@ -144,18 +157,22 @@ def effective_threshold(profile: Optional[dict], instance_review: float) -> floa
 
 # ── storage ──────────────────────────────────────────────────────────────
 
-def load_profiles() -> list[dict]:
-    path = profiles_file()
-    if not path.is_file():
-        return []
+def _document() -> dict:
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return []     # a malformed file is no profiles, never a crash
-    if not isinstance(document, dict) or document.get("version") != PROFILE_VERSION:
-        return []
-    stored = document.get("profiles")
-    if not isinstance(stored, list):
+        doc = read_document(profiles_file(), version=PROFILE_VERSION)
+    except StoredDocumentError as exc:
+        raise ProfileError(str(exc)) from exc
+    if doc is None:
+        return {"version": PROFILE_VERSION, "profiles": []}
+    if not isinstance(doc.get("profiles"), list):
+        raise ProfileError("Restore the profile list in profiles.json before saving.")
+    return doc
+
+
+def load_profiles() -> list[dict]:
+    try:
+        stored = _document()["profiles"]
+    except ProfileError:
         return []
     out = []
     for entry in stored:
@@ -166,32 +183,58 @@ def load_profiles() -> list[dict]:
     return out[:MAX_PROFILES]
 
 
-def _write(profiles: list[dict]) -> None:
+def _write(document: dict) -> None:
     path = profiles_file()
     path.parent.mkdir(parents=True, exist_ok=True)
-    write_private(path, json.dumps(
-        {"version": PROFILE_VERSION, "profiles": profiles}, indent=2))
+    write_private(path, json.dumps(document, indent=2))
+
+
+def _name(row) -> str:
+    try:
+        return clean_name(row.get("name")).casefold() if isinstance(row, dict) else ""
+    except ProfileError:
+        return ""
+
+
+def _target(rows: list, name: str) -> int | None:
+    """Never replace a hidden row or guess between duplicate names."""
+    matches = [i for i, row in enumerate(rows) if _name(row) == name.casefold()]
+    if not matches:
+        return None
+    if len(matches) > 1:
+        raise ProfileError("Resolve duplicate names in profiles.json before saving.")
+    try:
+        clean_profile(rows[matches[0]])
+    except ProfileError as exc:
+        raise ProfileError("Restore access to the unavailable profile in profiles.json first.") from exc
+    return matches[0]
 
 
 def save_profile(raw: dict) -> dict:
-    """Add or replace one profile by name. Returns the stored profile."""
+    """Edit only the named row. Keep hidden rows and unfamiliar fields intact."""
     profile = clean_profile(raw)
     with _write_lock():
-        profiles = [p for p in load_profiles()
-                    if p["name"].casefold() != profile["name"].casefold()]
-        if len(profiles) >= MAX_PROFILES:
+        document = _document()
+        rows = document["profiles"]
+        index = _target(rows, profile["name"])
+        if index is not None:
+            rows[index] = {**rows[index], **profile}
+        elif len(rows) >= MAX_PROFILES:
             raise ProfileError(f"At most {MAX_PROFILES} profiles are supported.")
-        profiles.append(profile)
-        profiles.sort(key=lambda p: p["name"].casefold())
-        _write(profiles)
+        else:
+            rows.append(profile)
+        rows.sort(key=_name)
+        _write(document)
     return profile
 
 
 def delete_profile(name: str) -> bool:
     with _write_lock():
-        profiles = load_profiles()
-        remaining = [p for p in profiles if p["name"].casefold() != (name or "").casefold()]
-        if len(remaining) == len(profiles):
+        document = _document()
+        rows = document["profiles"]
+        index = _target(rows, name)
+        if index is None:
             return False
-        _write(remaining)
+        rows.pop(index)
+        _write(document)
     return True

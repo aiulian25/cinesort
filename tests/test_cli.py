@@ -414,3 +414,134 @@ def test_rename_says_which_files_it_left_and_why(monkeypatch, tmp_path, capsys):
         ("weak.mkv", "Confidence 0.50 is below the review threshold 0.60."),
         ("conflict.mkv", "The file could not be placed for certain.")]
     assert payload["held"] == 2
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_failed_commit_reports_recovery_path(tmp_path, monkeypatch, capsys, as_json):
+    import argparse
+    import errno
+    from app import cli
+    from app.core.history import RenameHistory
+
+    row = three_results(tmp_path)[0]
+    Path(row["original"]).write_bytes(b"complete")
+    history = tmp_path / "history.json"
+    history.write_text("[]")
+    monkeypatch.setattr(cli.backend, "history", RenameHistory(history))
+    monkeypatch.setattr(cli, "_match", lambda args: ({"results": [row]}, EXIT_OK))
+    replace = os.replace
+
+    def deny(staged, destination):
+        if str(destination) == row["new_path"]:
+            raise OSError(errno.ENOSPC, "full")
+        replace(staged, destination)
+
+    monkeypatch.setattr(os, "replace", deny)
+    code = cli.cmd_rename(argparse.Namespace(
+        json=as_json, yes=True, action="move", min_confidence=0.5,
+        skip_conflicts=False, write_sidecars=False, datasource="tmdb", template=None))
+    assert code == EXIT_PARTIAL
+    text = capsys.readouterr().out
+    retained = next((tmp_path / "out").glob(".cinesort-partial-*"))
+    assert retained.read_bytes() == b"complete" and str(retained) in text
+    if as_json:
+        result = json.loads(text)["results"][0]
+        assert result["retained_path"] == str(retained) and result["failure_phase"] == "commit"
+
+
+def test_import_plan_blank_destination_and_held_name(library, tmp_path):
+    from app.core import plan_io
+    source = library / "Movie.2010.mkv"
+    target = library / "Manual.mkv"
+    doc = plan_io.build_plan([{"path": str(source)}], [
+        {"matched": True, "manual": True, "new_path": str(target)}], {}, library, None)
+    plan = tmp_path / "plan.json"
+    for name, code in [("Manual.mkv", EXIT_OK), (None, EXIT_PARTIAL)]:
+        doc["rows"][0]["destination"] = name
+        plan.write_text(json.dumps(doc))
+        result = run_cli("import-plan", str(plan), "--source-root", str(library), "--json", cwd=tmp_path)
+        assert result.returncode == code
+        data = json.loads(result.stdout)
+        if name:
+            assert data["matches"][0]["new_path"] == str(target)
+        else:
+            assert data["held"] == 1
+        assert source.exists() and not target.exists()
+
+
+@pytest.mark.parametrize("command,code", [
+    (["rename", "."], EXIT_OK), (["watch", "--once"], EXIT_OK),
+    (["scan", "missing"], EXIT_ERROR),
+    (["import-plan", "missing", "--source-root", "."], EXIT_ERROR),
+])
+def test_json_early_returns(tmp_path, command, code):
+    args = [str(tmp_path / arg) if arg in (".", "missing") else arg for arg in command]
+    proc = run_cli(*args, "--json", cwd=tmp_path)
+    assert proc.returncode == code
+    assert isinstance(json.loads(proc.stdout), dict)
+    if code:
+        assert proc.stderr
+
+
+@pytest.mark.parametrize("mode", ["held", "aborted", "busy", "ambiguous", "keeplink"])
+def test_json_rename_outcomes(tmp_path, monkeypatch, capsys, mode):
+    from app import cli
+    from app.core.history import RenameHistory
+
+    row = three_results(tmp_path)[1 if mode == "held" else 0]
+    Path(row["original"]).write_bytes(b"video")
+    monkeypatch.setattr(cli.backend, "history", RenameHistory(tmp_path / "history.json"))
+    code = EXIT_AMBIGUOUS if mode == "ambiguous" else EXIT_OK
+    monkeypatch.setattr(cli, "_match", lambda args: ({"results": [row]}, code))
+
+    def busy(*args, **kwargs):
+        raise cli.Busy("in use")
+
+    def refuse(*args, **kwargs):
+        raise OSError("link unavailable")
+
+    if mode == "busy":
+        monkeypatch.setattr(cli.backend, "_rename_sync", busy)
+    monkeypatch.setattr(os, "symlink", refuse)
+    monkeypatch.setattr(cli, "_confirm", lambda prompt: False)
+    args = ["rename", str(tmp_path), "--json", "--action", "keeplink"]
+    status = cli.main(args if mode == "aborted" else args + ["--yes"])
+    output = capsys.readouterr()
+    assert status == {"held": 2, "aborted": 1, "busy": 1, "ambiguous": 3, "keeplink": 2}[mode]
+    data = json.loads(output.out)
+    if mode == "keeplink":
+        assert data["success"] == data["failed"] == 0 and data["partial"] == 1
+        assert Path(row["new_path"]).read_bytes() == b"video"
+        assert "could not be created" in output.err
+    elif mode == "held":
+        assert data["held"] == 1 and data["total"] == 0
+
+
+def test_failed_watch_json(tmp_path, monkeypatch, capsys):
+    from app import cli
+    from tests.test_watches import rule
+    monkeypatch.setattr(cli.backend, "load_watches", lambda: [rule(tmp_path / "gone")])
+    status = cli.main(["watch", "--once", "--settle-seconds", "0", "--json"])
+    assert status == EXIT_ERROR
+    assert json.loads(capsys.readouterr().out)["outcomes"][0]["status"] == "error"
+
+
+def test_partial_export_json(library, tmp_path):
+    dest = tmp_path / "plan.json"
+    proc = run_cli("export-plan", str(library), "--out", str(dest), "--json", cwd=tmp_path)
+    assert proc.returncode == EXIT_PARTIAL, proc.stderr
+    summary = json.loads(proc.stdout)
+    assert summary["counts"] == json.loads(dest.read_text())["counts"]
+    assert "rows" not in summary
+
+
+@pytest.mark.parametrize("command", ["scan", "match", "rename"])
+def test_cli_rejects_expanded_batch(tmp_path, monkeypatch, capsys, command):
+    from app import cli
+    monkeypatch.setattr(cli.backend, "MAX_BATCH_FILES", 1)
+    for name in ("A.mkv", "B.mkv"):
+        (tmp_path / name).touch()
+    monkeypatch.setattr(cli.backend, "_file_entry", lambda p: pytest.fail("partial scan"))
+    args = [command, str(tmp_path), "--json"]
+    assert cli.main(args + (["--yes"] if command == "rename" else [])) == cli.EXIT_ERROR
+    assert "subfolder" in json.loads(capsys.readouterr().out)["error"]

@@ -159,3 +159,69 @@ def test_a_writer_and_a_clearer_never_leave_a_broken_store(data_dir):
     stored = __import__("json").loads(match_store.store_file().read_text(encoding="utf-8"))
     assert stored["schema"] == match_store.SCHEMA_VERSION
     assert len(match_store.load()) == len(stored["entries"]) <= 60
+
+
+def test_config_process_merge(data_dir):
+    script = """
+import sys, time
+from pathlib import Path
+from app.core import config
+write = config.write_private
+def delayed(*args):
+    time.sleep(.15)
+    write(*args)
+config.write_private = delayed
+ready = Path(sys.argv[1])
+ready.touch()
+while not ready.with_name("start").exists():
+    time.sleep(.01)
+config.save_config({sys.argv[2]:sys.argv[3]})
+"""
+    updates = {"TMDB_LANGUAGE": "de", "CINESORT_TRAY": "1"}
+    processes = [subprocess.Popen([sys.executable, "-c", script, str(data_dir / key), key, value],
+                                  cwd=REPO) for key, value in updates.items()]
+    import time
+    for _ in range(500):
+        if all((data_dir / key).exists() for key in updates):
+            break
+        time.sleep(.01)
+    (data_dir / "start").touch()
+    assert [p.wait(timeout=20) for p in processes] == [0, 0]
+    saved = (data_dir / "config/keys.env").read_text()
+    for key, value in updates.items():
+        assert f"{key}={value}" in saved
+
+
+def test_preferences_busy_keeps_health_responsive(data_dir, monkeypatch):
+    import asyncio
+    from fastapi import HTTPException
+    from app.core.jobs import store_lock
+
+    monkeypatch.setattr(prefs, "STORE_LOCK_TIMEOUT", .25)
+
+    async def run():
+        with store_lock(prefs.prefs_file()).hold(1):
+            request = asyncio.create_task(main.put_prefs(main.PrefsRequest(template="{n}")))
+            await asyncio.sleep(.05)
+            assert (await main.health())["status"] == "ok"
+            pending = not request.done()
+            with pytest.raises(HTTPException) as caught:
+                await request
+            assert pending and caught.value.status_code == 503
+            assert caught.value.headers["Retry-After"]
+    asyncio.run(run())
+
+
+def test_config_unsupported_lock(data_dir, monkeypatch, capsys):
+    import errno
+    import fcntl
+    from app.core import config
+
+    def unsupported(*args):
+        raise OSError(errno.ENOLCK, "unavailable")
+
+    monkeypatch.setattr(fcntl, "flock", unsupported)
+    monkeypatch.delenv("TMDB_LANGUAGE", raising=False)
+    config.save_config({"TMDB_LANGUAGE": "de"})
+    assert "TMDB_LANGUAGE=de" in config.config_file().read_text()
+    assert "does not support locking" in capsys.readouterr().out

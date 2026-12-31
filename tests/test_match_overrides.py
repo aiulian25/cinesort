@@ -91,6 +91,9 @@ def stub_providers(monkeypatch, tmp_path):
     monkeypatch.setenv("CINESORT_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(main, "tmdb", StubTMDb())
     monkeypatch.setattr(main, "omdb", StubOMDb())
+    from tests.test_matching_corpus import FakeTVmaze, FakeMusicBrainz
+    monkeypatch.setattr(main, "tvmaze", FakeTVmaze({}, []))
+    monkeypatch.setattr(main, "mb", FakeMusicBrainz({}, []))
     yield
     provider_cache.clear()
 
@@ -1469,14 +1472,20 @@ class SeasonsTMDb(StubTMDb):
 
 
 @pytest.fixture
-def seasons(monkeypatch):
+def seasons(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     stub = SeasonsTMDb()
     monkeypatch.setattr(main, "tmdb", stub)
     return stub
 
 
 def numbered(episode, season=1, size=1000, **extra):
-    path = f"/media/tv/Breaking.Bad.S{season:02d}E{episode:02d}.mkv"
+    media = Path.cwd() / f"Breaking.Bad.S{season:02d}E{episode:02d}.mkv"
+    if not media.exists():
+        media.write_bytes(b"x" * size)
+    path = str(media)
+    if "correction" in extra and isinstance(extra["correction"], dict):
+        extra["correction"] = {**extra["correction"], "version": corrections.file_version(media.stat())}
     return {"path": path, "filename": Path(path).name, "media_type": "series",
             "clean_name": "Breaking Bad", "season": season, "episode": episode,
             "year": None, "size": size, **extra}
@@ -1497,7 +1506,7 @@ def test_one_of_three_episodes_is_corrected_and_its_siblings_are_untouched(seaso
     files = [numbered(1), numbered(2), numbered(3)]
     before = by_name(run_match(files=files, datasource="tmdb"))
 
-    files[1] = {**files[1], "correction": choice((2, 1))}
+    files[1] = numbered(2, correction=choice((2, 1)))
     after = by_name(run_match(files=files, datasource="tmdb"))
 
     fixed = after["Breaking.Bad.S01E02.mkv"]
@@ -1634,7 +1643,7 @@ def test_the_shows_active_order_is_neither_applied_to_nor_changed_by_a_correctio
 
 def test_a_subtitle_follows_the_corrected_video(seasons):
     video = numbered(2, correction=choice((2, 1)))
-    subtitle = {**numbered(2), "path": "/media/tv/Breaking.Bad.S01E02.en.srt",
+    subtitle = {**numbered(2), "path": str(Path(video["path"]).with_suffix(".en.srt")),
                 "filename": "Breaking.Bad.S01E02.en.srt"}
 
     rows = by_name(run_match(files=[video, subtitle], datasource="tmdb"))
@@ -1757,10 +1766,146 @@ def test_picking_the_show_does_not_confirm_an_episode_it_does_not_have(seasons):
 
 def test_a_held_video_explains_its_subtitle_too(seasons):
     video = numbered(9)
-    subtitle = {**numbered(9), "path": "/media/tv/Breaking.Bad.S01E09.en.srt",
+    subtitle = {**numbered(9), "path": str(Path(video["path"]).with_suffix(".en.srt")),
                 "filename": "Breaking.Bad.S01E09.en.srt"}
 
     rows = by_name(run_match(files=[video, subtitle], datasource="tmdb", selected_show_id=1396))
 
     assert rows["Breaking.Bad.S01E09.en.srt"]["decision"] != decision.CONFIRMED
     assert rows["Breaking.Bad.S01E09.en.srt"]["decision_reason"]
+
+
+@pytest.mark.parametrize("series", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("local", ["folder", "nfo"])
+@pytest.mark.parametrize("stored", [False, True])
+def test_local_id_disagreements_follow_only_their_video(monkeypatch, tmp_path, series, reverse, local, stored):
+    stub = ShowById() if series else matrix_catalogue()
+    monkeypatch.setattr(main, "tmdb", stub)
+    monkeypatch.setenv(main.match_store.ENABLE_KEY, "1" if stored else "0")
+    monkeypatch.delenv("TMDB_LANGUAGE", raising=False)
+    videos, subtitles = [], []
+    for name in ("clean", "held"):
+        folder = tmp_path / name
+        folder.mkdir()
+        path = folder / ("Breaking.Bad.S01E01.mkv" if series else "The.Matrix.1999.mkv")
+        path.write_bytes(name.encode())
+        video = (dict(episode_file(str(path)), provider_ids={"tmdb": 1396})
+                 if series else id_file(str(path), tmdb=603))
+        videos.append(video)
+        sub = path.with_suffix(".en.srt")
+        sub.touch()
+        subtitles.append({"path": str(sub), "filename": sub.name})
+    template = "{n} - {s00e00} - {t}" if series else "{n} ({y})"
+    if stored:
+        clean = run_match(files=videos, datasource="tmdb", template=template)["results"]
+        records = [{"path": r["original"], "metadata": r["metadata"],
+                    "fingerprint": main.describe_path(Path(r["original"]))} for r in clean]
+        assert main.match_store.remember(records, "") == 2
+        provider_cache.clear()
+    videos[1].update(provider_id_conflict={"tmdb": 111}, provider_id_conflict_source=local)
+    files = videos + subtitles
+    rows = run_match(files=files[::-1] if reverse else files, datasource="tmdb",
+                     template=template)["results"]
+    assert len(rows) == 4
+    for row in rows:
+        held = Path(row["original"]).parent.name == "held"
+        assert row["decision"] == ("review" if held else "confirmed")
+        assert ("id_conflict" in row["reason_codes"]) == held
+        assert main.decision.eligible(row, 0) != held
+        if row.get("is_subtitle"):
+            assert ("companion_held" in row["reason_codes"]) == held
+        elif stored:
+            assert row.get("reused")
+    assert stub.searches == 0
+    if not series:
+        assert stub.detail_requests == [603]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("local", ["Movie", "OtherRelease", "missing"])
+def test_local_video_owns_captions_even_without_a_destination(reverse, local):
+    stem = "Movie" if local == "missing" else local
+    a, held = video(f"/A/{stem}.mkv", "Show", None, 1, 2)
+    held.update(matched=False, reason="No candidate", score=0)
+    b, found = video("/B/Movie.mkv", "Show", "/B/B.mkv", 1, 2)
+    subs = [subtitle(f"/A/Movie.{lang}.srt", "Show", 1, 2) for lang in ("eng", "fr")]
+    results = [found] if local == "missing" else [held, found]
+    if reverse:
+        results.reverse()
+    rows, unpaired = paired(subs, [b, a] if reverse else [a, b], results)
+    main._apply_decisions(results)
+    assert not unpaired and len(rows) == 2
+    for row in rows.values():
+        assert row["companion"] == a["path"] and row["new_path"] is None
+    assert [r["original"] for r in results if main.decision.eligible(r, 0.60)] == [b["path"]]
+
+
+def test_held_and_matched_local_videos_tie():
+    a, held = video("/A/Movie.mkv", "Movie", None)
+    held.update(matched=False)
+    b, found = video("/A/Movie.avi", "Movie", "/B/B.avi")
+    rows, _ = paired([subtitle("/A/Movie.en.srt", "Movie")], [a, b], [held, found])
+    assert rows["/A/Movie.en.srt"]["reason_codes"] == [main.decision.COMPETING_CANDIDATES]
+
+
+def test_default_film_template_cli_api_and_browser(tmp_path):
+    import re
+    from app import cli
+    folder = tmp_path / "films"
+    folder.mkdir()
+    for suffix in ("", ".CD1", ".CD2"):
+        (folder / f"Inception.2010{suffix}.mkv").touch()
+    html = (Path(main.__file__).parent / "static/index.html").read_text()
+    fresh = re.search(r'id="template"[^>]*value="([^"]+)"', html)[1]
+    film = re.search(r'data-template="([^"]+)"[^>]*>Film</button>', html)[1]
+    api = asyncio.run(main.get_templates())["movie"]
+    for template in (None, api, fresh, film):
+        args = ["match", str(folder), "--movie-id", "tt1375666", "--movie-source", "omdb", "--json"]
+        if template:
+            args.extend(["--template", template])
+        data, code = cli._match(cli.build_parser().parse_args(args))
+        assert code == cli.EXIT_OK
+        assert sorted(r["new_name"] for r in data["results"]) == [
+            "Inception (2010) - Part 1.mkv", "Inception (2010) - Part 2.mkv",
+            "Inception (2010).mkv"]
+
+
+@pytest.mark.parametrize("change", ["same-size", "no-size", "missing-row-size", "legacy", "unchanged"])
+def test_open_correction_checks_disk_at_rematch(tmp_path, seasons, change):
+    path = tmp_path / "Breaking.Bad.S01E02.mkv"
+    path.write_bytes(b"first")
+    entry = main._file_entry(path)
+    entry["correction"] = choice((2, 1), size=5)
+    if change != "legacy":
+        entry["correction"]["version"] = entry.get("file_version")
+    if change == "same-size":
+        other = tmp_path / "other"
+        other.write_bytes(b"other")
+        other.replace(path)
+    if change == "no-size":
+        entry["correction"].pop("size")
+    if change == "missing-row-size":
+        entry.pop("size")
+    row = run_match(files=[entry], datasource="tmdb")["results"][0]
+    if change == "unchanged":
+        assert row["corrected"]["positions"] == [[2, 1]]
+    else:
+        assert row["correction_outdated"] and "corrected" not in row
+        assert row["metadata"]["season"] == 1
+
+
+def test_replaced_corrected_video_holds_paired_subtitle_on_rematch(tmp_path, seasons):
+    video = tmp_path / "Breaking.Bad.S01E02.mkv"
+    sub = video.with_suffix(".en.srt")
+    video.write_bytes(b"first")
+    sub.write_text("subtitles")
+    entry = main._file_entry(video)
+    entry["correction"] = {**choice((2, 1), size=5), "version": entry["file_version"]}
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"other")
+    replacement.replace(video)
+    results = run_match(files=[entry, main._file_entry(sub)], datasource="tmdb")["results"]
+    subtitle = next(row for row in results if row["original"] == str(sub))
+    assert subtitle["companion"] == str(video)
+    assert subtitle.get("stale") and subtitle.get("plan_error")

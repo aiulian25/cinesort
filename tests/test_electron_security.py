@@ -31,8 +31,9 @@ MAIN_JS = ELECTRON / "main.js"
 JS_TESTS = Path(__file__).resolve().parent / "electron" / "security.test.js"
 
 # Every privileged bridge the preload exposes, by channel.
-IPC_CHANNELS = ("dialog:open", "shell:showItem", "shell:openExternal",
-                "update:download", "update:install", "update:restart", "tray:set")
+IPC_CHANNELS = ("dialog:open", "shell:showItem", "shell:openExternal", "shell:openHelp",
+                "update:supports",
+                "update:download", "update:install", "update:pending", "update:restart", "tray:set")
 
 
 def test_the_shell_trust_rules_actually_run():

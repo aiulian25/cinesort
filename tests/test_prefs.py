@@ -41,7 +41,7 @@ def client():
 # ── storage ──────────────────────────────────────────────────────────────
 
 def test_a_missing_file_is_no_prefs_not_a_crash():
-    assert load_prefs() == {}
+    assert load_prefs() == {"revision": INITIAL_REVISION}
 
 
 def test_it_lives_beside_the_other_config(tmp_path):
@@ -226,3 +226,42 @@ def test_device_local_preferences_are_not_stored_server_side(client):
     client.put("/api/prefs", json={"template": "{n}"})
     stored = client.get("/api/prefs").json()
     assert "theme" not in stored and "scanPath" not in stored
+
+
+@pytest.mark.parametrize("document", ['{"version": 2}', '[]', '{broken', 'unreadable'])
+def test_unsafe_preferences_preserve_bytes(client, monkeypatch, document):
+    path = prefs_file()
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_text(document)
+    if document == 'unreadable':
+        original = Path.read_text
+
+        def deny(self, *args, **kwargs):
+            if self == path:
+                raise PermissionError("offline")
+            return original(self, *args, **kwargs)
+        monkeypatch.setattr(Path, "read_text", deny)
+    assert client.get("/api/prefs").json() == {}
+    response = client.put("/api/prefs", json={"action": "move"})
+    assert response.status_code == 400 and "prefs.json" in response.json()["detail"]
+    assert path.read_bytes() == document.encode()
+
+
+def test_malformed_neighbor_keeps_valid_preference_and_hidden_data(client):
+    write_legacy({"version": 1, "datasource": ["bad"], "template": "{n}",
+                  "custom_presets": [42], "extra": "keep"})
+    assert client.get("/api/prefs").json()["template"] == "{n}"
+    assert client.put("/api/prefs", json={"action": "move"}).status_code == 200
+    stored = json.loads(prefs_file().read_text())
+    assert stored["custom_presets"] == [42] and stored["extra"] == "keep"
+
+
+def test_two_new_clients_start_at_same_revision_and_stale_put_is_refused(client):
+    first, second = [client.get("/api/prefs").json() for _ in range(2)]
+    assert first == second == {"revision": INITIAL_REVISION}
+    assert not prefs_file().exists()
+    won = client.put("/api/prefs", json={**first, "template": "{n}"}).json()
+    lost = client.put("/api/prefs", json={**second, "action": "move"})
+    assert lost.status_code == 409 and lost.json()["detail"]["current"] == won
+    assert client.put("/api/prefs", json={"revision": won["revision"], "action": "move"}).json() == {
+        "revision": won["revision"] + 1, "template": "{n}", "action": "move"}

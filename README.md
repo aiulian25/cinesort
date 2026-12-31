@@ -7,7 +7,7 @@ CineSort automatically detects, matches, and renames your movies, TV shows, and 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Docker Pulls](https://img.shields.io/docker/pulls/aiulian25/cinesort)
 ![Docker Image Size](https://img.shields.io/docker/image-size/aiulian25/cinesort/latest)
-![Version](https://img.shields.io/badge/version-1.7.3-green.svg)
+![Version](https://img.shields.io/badge/version-1.8.0-green.svg)
 
 ---
 
@@ -112,20 +112,20 @@ Every format ships for both **x86_64** (`amd64`/`x86_64`) and **arm64** (`arm64`
 
 **Debian / Ubuntu:**
 ```bash
-sudo dpkg -i cinesort_1.7.3_amd64.deb # arm64: cinesort_1.7.3_arm64.deb
+sudo dpkg -i cinesort_1.8.0_amd64.deb # arm64: cinesort_1.8.0_arm64.deb
 cinesort # or launch from your application menu
 ```
 
 **Fedora / RHEL / openSUSE:**
 ```bash
-sudo dnf install ./cinesort-1.7.3.x86_64.rpm # arm64: cinesort-1.7.3.aarch64.rpm
+sudo dnf install ./cinesort-1.8.0.x86_64.rpm # arm64: cinesort-1.8.0.aarch64.rpm
 cinesort
 ```
 
 **AppImage (any distro):**
 ```bash
-chmod +x CineSort-1.7.3.AppImage # arm64: CineSort-1.7.3-arm64.AppImage
-./CineSort-1.7.3.AppImage
+chmod +x CineSort-1.8.0.AppImage # arm64: CineSort-1.8.0-arm64.AppImage
+./CineSort-1.8.0.AppImage
 ```
 Unless a system installation already provides the launcher, on first launch the app **automatically** installs itself into your application launcher (writes a `.desktop` entry and all icon sizes). No installer script needed — just double-click or right-click → Open.
 
@@ -1117,7 +1117,7 @@ docker exec --user 1507:1508 cinesort python -m app.cli scan /media/incoming --j
 cinesort-cli match ~/Downloads
 
 # AppImage
-./CineSort-1.7.3.AppImage --cli match ~/Downloads
+./CineSort-1.8.0.AppImage --cli match ~/Downloads
 ```
 
 `CINESORT_SCOPE_TO_BROWSE_ROOTS=1` confines the CLI to the same allow-list it confines the HTTP API to — including the destinations a template generates, not just the path you type. It is not a way around that setting.
@@ -1502,6 +1502,29 @@ MIT License — see [LICENSE](LICENSE) for details.
 ---
 
 ## Changelog
+
+### v1.8.0
+
+**A reliability release: every file operation is journalled, Undo refuses what it cannot prove, and the settings you used to set in the launcher are in the app.** It follows a module-by-module review of v1.7.3; most of what changed is behaviour at the edges — an interrupted rename, two writers on one library, a damaged store, a provider that is down — rather than new screens.
+
+**Read this first.** CineSort now requires **Python 3.11 or later**; the deb and rpm declare it and the Docker image refuses to build on anything older. Update the browser page and the server together (reload the tab after upgrading), because a Replace approved by an older page is ignored. Before upgrading, stop every writer and back up the history file together with `journal.jsonl`.
+
+- **Each operation is journalled at its own boundary.** `journal.jsonl` beside the history file records an operation before it touches a file and again when it is done. Moving a previous file aside, restoring it after a failed upgrade and each album image get their own records, and an interrupted row is reported on the next start instead of being forgotten.
+- **Undo checks the file, not the name.** Undoing a copy, reflink or hard link requires the original to be unchanged and verifiable; otherwise the destination stays where it is. A failed final rename keeps its staged file and offers **Copy recovery path** in Results and History; the CLI and API report `failure_phase` and `retained_path`.
+- **One library, one writer at a time.** Rename, recovery, Undo and clearing history take a lock file in the data directory, so the CLI and the app no longer interleave. On filesystems without `flock` CineSort warns and continues.
+- **Replace is approved for exactly what you reviewed.** The approval covers that action, source and occupied destination; changing the plan, resuming a session or changing either file asks again. **Rename (in-place)** never overwrites a different occupied name.
+- **History can be exported and reapplied.** **Export CSV** adds an `outcome` column (`success`, `partial`, `failed`, `noop`, `undone`), and Re-apply shows full paths and uses the recorded action, folder, subtitle tag and suffix.
+- **Settings → Matching & performance.** Five controls, including the review thresholds and the watch interval (2 to 86400 seconds), are saved as one checked configuration instead of launcher environment variables.
+- **Damaged or unknown stores are kept, never overwritten.** Malformed remembered matches, aliases and episode orders are skipped while healthy entries load, and anything a save would drop is first copied to an owner-only `.recovery-` file. Unreadable `profiles.json` or `prefs.json` refuse saves until repaired.
+- **Episodes and anime.** A run such as `E01E02` without a season must fit exactly one season; absolute numbers are held with the missing season named when an earlier season failed to download; an episode CineSort cannot place opens the picker directly.
+- **Films in parts.** `CD1`, `Part1`, `pt2`, `Disc 1` and `Disk 2` are detected and exposed as `{part}` / `{partN}`, so two halves of one film no longer collide on one destination.
+- **Music.** The MusicBrainz UFID identifies the recording and Picard's Release Track Id is used only for edition matching; a clearly conflicting tagged title holds the match for review. **Use this release** applies to that group alone.
+- **Providers.** A provider asking for more than five seconds of waiting defers new requests to that provider for the running process and reports the remaining delay; cached answers and other providers stay available. Automatic film matching asks TMDb and OMDb concurrently.
+- **Desktop runtime and CLI.** `cinesort-cli` and `--cli` choose the Python runtime the same way the window does, so a machine whose window works has a working CLI; the deb and rpm install the launcher themselves. The bundled runtime is proven against its manifest once and cached.
+- **Updates.** The AppImage keeps `CineSort.AppImage.backup` until the new build has started and puts it back if it does not. Settings tells a disabled or failed check apart from a confirmed current version.
+- **Keyboard.** `Shift+F10` or `Menu` opens every action for the focused file.
+- **Limits that say so.** An oversized selection fails before metadata detection, on the CLI too; an inventory past 50,000 files is marked incomplete; names are shortened to fit the 255-byte limit including conflict markers.
+- **Docker.** The entrypoint repairs ownership of its private directories, known stores and locks only — other files on the volume are left alone.
 
 ### v1.7.3
 

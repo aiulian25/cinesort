@@ -42,7 +42,7 @@ jobs:
         run: pip install --target .devtools "pytest>=8.0"
 
       - name: Python regressions
-        run: npm run test:python
+        run: PYTHONPATH=.devtools .venv/bin/python3 -m pytest tests/ -q
 
       - name: Node regressions
         run: node --test tests/electron/*.test.js tests/frontend/*.test.js
